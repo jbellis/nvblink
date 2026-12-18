@@ -1,0 +1,23 @@
+[project]
+name = "nvblink"
+version = "0.1.0"
+description = "Fast heterogeneous multi-GPU C++20/CUDA inference engine and OpenAI serving backend for Muse 1.5 Glimmer"
+requires-python = ">=3.12,<3.14"
+dependencies = ["aiohttp", "jinja2", "tokenizers"]
+
+[project.scripts]
+nvblink-serve = "nvblink.serve:main"
+
+[dependency-groups]
+dev = ["pytest", "pytest-asyncio"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/nvblink"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
