@@ -1,6 +1,6 @@
 # nvblink
 
-Fast, heterogeneous multi-GPU C++20/CUDA inference engine and OpenAI-compatible serving backend for **Muse 1.5 Glimmer** (`meta-models/Muse-Glimmer-1.5-30B-NVFP4` + `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` DFlash-2 speculative drafter).
+Fast, heterogeneous multi-GPU C++20/CUDA inference engine and OpenAI-compatible serving backend for **Muse 1.5 Glimmer 30B** (`Muse-Glimmer-1.5-30B-NVFP4` on Blackwell + automatic `Muse-Glimmer-1.5-30B-INT4` on Ada/Ampere, paired with DFlash-2 + lossless **Zero Entropy Speculative Decoding**).
 
 Zero PyTorch / vLLM / CUTLASS / NCCL runtime dependencies: links only `cudart`, `cublas`, `cublasLt`, `cuda_driver`, and `pthread`, paired with an async `aiohttp` OpenAI router that plans and load-balances across mixed-architecture NVIDIA GPUs (Ampere `sm_86`, Ada `sm_89`, Blackwell `sm_120a`, etc.).
 
@@ -11,62 +11,52 @@ Zero PyTorch / vLLM / CUTLASS / NCCL runtime dependencies: links only `cudart`, 
 - **Exact Muse 1.5 Glimmer Forward Pass**
   - 52 layers (39 sliding-window `2048` RoPE `theta=500000` + 13 global NoPE layers at `3, 7, ..., 51`), `hidden=6656`, `intermediate=19968`, GQA `32Q / 2KV` (`head_dim=128`), untied `vocab=202048`.
   - Weightless embedding RMSNorm (`eps=1e-5`), 4 centered `(1+w)` sandwich RMSNorms per layer (`1e-5` pre / `1e-8` post), weightless pre-RoPE per-head QK-norm + `Q × 3.87`, sigmoid-gated attention output (`self_attn.gate_proj`), plain final RMSNorm, and FP32 logit softcap `20 * tanh(raw * output_multiplier / 20)`.
-- **Native ModelOpt NVFP4 Tensor Core Kernels (`sm_86`, `sm_89`, `sm_120a`)**
-  - Swap-AB `mma_f16_m16n8k16` direct register-dequant NVFP4 kernel (`M <= 96`) with hardware `cvt.rn.f16x2.e2m1x2` / `cvt.rn.f16x2.e4m3x2` on Blackwell (`sm_120a`), hardware FP8 + bitwise E2M1 on Ada (`sm_89`), and bitwise E2M1/E4M3 on Ampere (`sm_86`).
-  - Chunked NVFP4→BF16 dequant + FP32-accumulating `cuBLASLt` BF16 GEMM for large-`M` prefill.
-  - Fused `q_proj + k_proj + v_proj + self_attn.gate_proj` (`qkvg_proj`) and `mlp.gate_proj + mlp.up_proj` (`mlp_gate_up`) with exact per-segment `weight_scale_2`.
-- **GQA-16 FlashAttention-2 & Hybrid 3-Tier Prefix Cache**
-  - Tensor Core `mma_f16_m16n8k16` FlashAttention-2 prefill (`BQ=4 × 16Q = 64` rows, `BK=32`) with zero-overwrite contiguous chunk staging for arbitrary sliding-window prefill lengths, and GQA-16 Tensor Core decode with SM-aware split-K.
-  - Split hybrid KV cache in exact FP16:
-    - **13 global layers**: paged 32-token blocks (`416 KiB` TP1 / `208 KiB` TP2 — naturally 4 KiB aligned).
-    - **39 sliding-window layers**: per-slot `2080`-stride ring buffers with chronological `2048`-token tail snapshots (`78.0 MiB` TP1 / `39.0 MiB` TP2).
-  - 3-tier prefix caching: GPU VRAM → pinned host RAM → `O_DIRECT` unlinked disk slabs.
-- **Heterogeneous Multi-GPU Execution**
-  - **Auto Replica Planner (`nvblink-serve`)**: places `>=24 GB` GPUs as independent TP=1 replicas and pairs smaller mixed GPUs (`16–20 GB`) as TP=2 replicas, with online latency-cost + sticky-prefix + KV-pressure routing.
-  - **Bandwidth-Weighted Heterogeneous TP=2**: probes HBM/GDDR bandwidth of both ranks at startup and splits `intermediate_size` and `vocab_size` proportionally (e.g., `0.451 / 0.549` across RTX 4000 Ada 335 GB/s + RTX A4000 406 GB/s) so both cards finish every layer together.
-  - **Graph-Safe Custom 2-GPU AllReduce (`DualGpuComm`)**: direct PCIe posted-write spin P2P (`3.51 µs` for `T=1`, `8.63 µs` for `T=16` on Blackwell Gen5 P2P) with automatic zero-copy mapped-pinned-host fallback when P2P is unavailable (Ada + A4000).
-- **Lossless DFlash-2 Speculative Decoding + CUDA Graphs**
-  - Full CUDA implementation of `Muse-Glimmer-1.5-30B-NVFP4-assistant` (5 sliding-window layers, target features `[1, 13, 25, 37, 49]`, dynamic width-2 grouped convolutions, raw un-normed target embeddings, single-pass top-16 candidate extraction, and GPU `CandidateSelector`).
-  - Exact greedy verification and exact Leviathan et al. residual-distribution (`norm(max(0, p - q))`) stochastic rejection sampling backed by a zero-spill 2-pass histogram top-64 kernel.
-  - Shape-keyed CUDA Graphs for decode and DFlash-2 verification steps (TP=1 and TP=2).
+- **Dual Quantization Backends Tailored to Each GPU Generation**
+  - **Blackwell (`sm_120a`) — Native CUDA 13.5 cuBLASLt NVFP4 (`CUDA_R_4F_E2M1` + `VEC16_UE4M3`)**: `128×4` swizzled block scales, CUDA-Graph-safe device-pointer alpha/beta, achieving **1,039–1,064 TFLOPS** (99% of silicon peak) on prefill and **671–711 TFLOPS** at `M=192` speculative verification, paired with direct register-dequant `mma_f16_m16n8k16` GEMV for `M <= 64`.
+  - **Zero-Copy Elementwise-to-NVFP4 Pipeline**: fused `swiglu → swizzled NVFP4` and `post_attn + pre_ff → swizzled NVFP4` using ModelOpt calibrated static `input_scale` (eliminating BF16 HBM round-trips), pre-computed `d_amax` tracking folded into `attention_gate` and fused inter-layer `post_ff + next_pre_attn` single-pass register-cached norms, plus intermediate prefill `lm_head` skip (`num_logits=0`).
+  - **Ada (`sm_89`) & Ampere (`sm_86`) — Automatic Meta QAT INT4-g256 W4A8 Backend**: automatically selects `Muse-Glimmer-1.5-30B-INT4` + INT4 DFlash-2 on `< sm_120` replicas, executing 4-stage `cp.async` INT8 Tensor Core MMA (`mma.m16n8k32.s8`) for prefill, coalesced `GEMV-MMA` (`M=5..64`) for verify, and `__dp4a` GEMV for small-batch decode with 256-column-aligned asymmetric TP=2 splits (`0.57 / 0.43` across RTX 4000 Ada + RTX A4000).
+- **Native Pre-Transposed FP8 KV Cache & Bank-Free FlashAttention-2**
+  - **`sm_89+` Replicas (`kv=FP8`)**: scale-free E4M3 KV cache (`global_pool` + `local_ring` + arbitrary-`start_pos` sliding chunks) with pre-transposed 16-token permuted `V` blocks and race-free double-buffered `cp.async.cg.16` `BK=64` FP8 Tensor Core (`mma.m16n8k32.f32.e4m3`) FlashAttention-2 (`BQ=1/4/8`), delivering **2× faster attention**, **2× KV capacity**, and **2× smaller 39.6 MiB raw-DMA tail snapshots**.
+  - **`sm_86` Replicas (`kv=FP16`)**: bank-free XOR-swizzled `BK=32` K/V ping-pong `cp.async` FP16 FlashAttention-2 with branchless interior masking and hardware `exp2f`.
+  - 3-tier prefix caching (GPU VRAM → pinned host RAM → `O_DIRECT` Optane/SSD slabs) with vectorized target + DFlash-2 draft ring snapshots for continuous multi-turn speculation.
+- **Lossless Zero Entropy Speculative Decoding (`arXiv:2612.25280`, Algorithm 1) + DFlash-2 Turbo**
+  - Full CUDA DFlash-2 drafter with GQA-4 Tensor Core FlashAttention, vectorized single-pass top-16 selection, batched context ingestion, and per-batch CUDA Graphs.
+  - **Zero Entropy Speculation (ZE, `beta=0.25`, `K=16`)**: fixes per-position exponential-race randomness (`argmax_k ln(U) / p_k`, mathematically 100% lossless), builds a 16-node best-first draft tree via $\Phi_\beta(q; u_t)_i \propto u_{t,i}^{\beta/q_i}$ directly inside `selector_kernel` with zero extra drafter passes, verifies all 16 tree nodes in parallel via CUDA-Graph-safe FP8/FP16 masked tree attention, and commits only the accepted path's KV + draft features (`mean_accept_len` `5.17 → 6.05`, up to `8.2` on mid-context turns).
+- **Heterogeneous Multi-GPU Serving & Adaptive Router**
+  - **Auto Replica Planner (`nvblink-serve`)**: places `>=24 GB` GPUs as independent TP=1 replicas and pairs smaller mixed GPUs (`16–20 GB`) as TP=2 replicas, with EMA prefill/decode tracking, warm-prefix hysteresis, and soft prompt capping so older cards drain short/mid-context turns while Blackwells process 30K–98K contexts.
+  - **Graph-Safe Custom 2-GPU AllReduce (`DualGpuComm`)**: direct PCIe posted-write spin P2P (`3.5 µs` at `T=1`, `8.6 µs` at `T=16` on Blackwell Gen5 P2P) with automatic zero-copy mapped-pinned-host fallback when P2P is unavailable.
 
 ---
 
 ## Measured Benchmarks
 
-Hardware: **2× RTX PRO 5000 Blackwell 48 GB (`sm_120`, P2P=yes, 1238 GB/s) + 1× RTX 4000 Ada 20 GB (`sm_89`, 335 GB/s) + 1× RTX A4000 16 GB (`sm_86`, 406 GB/s)**, CUDA 13.5.
+Hardware: **2× RTX PRO 5000 Blackwell 48 GB (`sm_120`, P2P=yes, 1238 GB/s) + 1× RTX 4000 Ada 20 GB (`sm_89`, 335 GB/s) + 1× RTX A4000 16 GB (`sm_86`, 406 GB/s)**, Threadripper PRO 9985WX, CUDA 13.5.
 
-### Offline Engine & Golden Reference Parity (`bench/reference_outputs.json`)
+### Concurrent Long-Context Coding-Agent Traces (45 agents × 3 turns = 135 turns, `2K–70K` prompts, `T=1.0, top_p=0.95, top_k=64`)
 
-Every configuration below achieved **32/32 exact greedy token prefix match on all 4 reference prompts** (including `long_swa_boundary` at `len=2253` crossing the `2048` sliding window to retrieve `SOLARIS-7492` via global NoPE layers):
+Exact apples-to-apples comparison on `bench/bench_agents_89.py` (all topologies: `0` failed requests, `100.0%` valid tool calls, `0` CPU/disk block restores):
 
-| Configuration | Interconnect / Split | Global FP16 KV Capacity | Plain Decode (B=1) | DFlash-2 Decode (`code_fib` / `long_swa`) | Mean Accept Len | Parity |
-|---|---|---:|---:|---:|---:|---|
-| **Blackwell TP=1** (`GPU 1`) | single GPU | 1.89M toks | 69.6 tok/s *(497.7 at B=8)* | **386.5 / 357.8 tok/s** | 6.4–10.7 | **32/32 (4/4)** |
-| **Blackwell TP=2** (`GPU 1,3`) | PCIe Gen5 P2P (3.5 µs AR) | 2.10M toks | 98.7 tok/s | **603.8 / 498.9 tok/s** | 6.4–10.7 | **32/32 (4/4)** |
-| **Ada + A4000 TP=2** (`GPU 0,2`) | mapped-host, **0.452 / 0.548** BW split | 531K toks *(829K plain)* | 34.9 tok/s | **177.0 / 183.2 tok/s** | 6.4–10.7 | **32/32 (4/4)** |
+| Configuration / Topology | GPUs Used | `turns/min` | Wall Time | Uncached Prefill | Output Tok/s | TTFT p50 / p99 | Mean Accept | vs Baseline |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| *Original 4-GPU Baseline (`1f43540`)* | 4 GPUs (`1\|3\|0,2`) | 19.34 | 418.9s | 3,204 tok/s | 51.9 tok/s | — | 5.29 | 1.00× |
+| **1× Blackwell TP=1** (`--replicas 1`) | 1× B5000 | **57.20** | 141.6s | 8,112 tok/s | 157.0 tok/s | 15.1s / 129.1s | 5.76 | 2.96× |
+| **Blackwell TP=2 + Ada/A4000 TP=2** (`1,3\|0,2`) | 4 GPUs (2 replicas) | **73.26** | 110.6s | 10,389 tok/s | 204.4 tok/s | 15.0s / 88.4s | 6.04 | 3.79× |
+| **2× Blackwell DP** (`--replicas "1\|3"`) | 2× B5000 | **111.09** | 72.9s | 15,756 tok/s | 299.8 tok/s | 9.0s / 54.0s | 5.80 | 5.74× |
+| **4-GPU Hetero Auto (`--replicas auto`)** | **All 4 GPUs (`1\|3\|0,2`)** | **117.21** | **69.1s** | **16,962 tok/s** | **320.0 tok/s** | **6.5s / 49.3s** | **6.05** | **6.06×** |
 
-Prefill throughput (single Blackwell TP=1): **3,186 tok/s** at `len=2048` (643 ms).
+- Adding the Ada 4000 + A4000 INT4 W4A8 replica (`0,2`) on top of 2× Blackwell DP adds **+5.5% throughput** (`2.05×` single Blackwell) and cuts **median TTFT by 28%** (`9.0s → 6.5s`).
 
-### Live 4-GPU Heterogeneous OpenAI Serving (`bench/bench_hetero_serve.py`, DFlash-2 ON)
+### Single-Stream Long-Context & Golden Parity
 
-| Serving Topology | Replicas (all 4 GPUs) | Single-Stream Greedy | Single-Stream Stochastic (`T=1.0, p=0.95, k=64`) | Concurrent Aggregate Output | Multi-Turn Prefix Cache |
-|---|---|---:|---:|---:|---|
-| **Auto High-Throughput** (`--replicas auto`) | `gpu-1` (TP1), `gpu-3` (TP1), `gpu-0,2` (TP2) | **294.1 tok/s** (155 ms TTFT) | **277.3 tok/s** (156 ms TTFT) | **737.9 tok/s** (c=12, 518 ms p50 TTFT) / **707.1 tok/s** (c=24) | **97.9% hit** (1024/1046) |
-| **Low-Latency 4-GPU** (`--replicas "1,3\|0,2"`) | `gpu-1,3` (P2P TP2), `gpu-0,2` (TP2) | **418.0 tok/s** (108 ms TTFT) | **354.0 tok/s** (107 ms TTFT) | **529.4 tok/s** (c=12, 751 ms p50 TTFT) | **97.9% hit** (1024/1046) |
+- **29K Needle-in-a-Haystack (`bench/check_needle_32k.py 1`, Blackwell TP=1, `kv=FP8`)**: **10,832–10,988 tok/s** prefill, **304–307 tok/s** decode, **3.06–3.09s** total wall time, **3/3 needles**, **128/128** exact golden prefix match.
+- **2.25K SWA-Boundary (`long_swa_boundary`, Blackwell TP=1)**: **9,006 tok/s** prefill, **514.0 tok/s** greedy DFlash-2 decode (`accept=10.67`).
+- **Golden Parity (`bench/reference_outputs.json`)**: `0` failures across both Blackwell TP=1 (`kv=FP8`) and Ada+A4000 TP=2 (`kv=FP16`, `32/32` on all 4 prompts).
 
 ---
 
 ## Build & Run
 
 ### 1. Build C++20/CUDA Engine
-
-```bash
-cmake -S engine -B engine/build -G Ninja
-cmake --build engine/build -j
-```
-
-To speed up local rebuilds for this workstation's exact GPU architectures (`sm_86`, `sm_89`, `sm_120a`):
 
 ```bash
 cmake -S engine -B engine/build -G Ninja -DCMAKE_CUDA_ARCHITECTURES="86;89;120a"
@@ -76,18 +66,20 @@ cmake --build engine/build -j
 ### 2. Serve Across All Heterogeneous GPUs (OpenAI API)
 
 ```bash
-# Default: auto-plans all 4 GPUs (2x Blackwell TP1 + bandwidth-weighted Ada/A4000 TP2)
-# and auto-enables DFlash-2 when <model-dir>-assistant exists:
-uv run nvblink-serve \
+# Default: auto-plans all 4 GPUs (2x Blackwell TP1 NVFP4+FP8 KV + Ada/A4000 TP2 INT4 W4A8)
+# and auto-enables DFlash-2 + lossless Zero Entropy Speculative Decoding:
+CUDA_DEVICE_ORDER=PCI_BUS_ID uv run nvblink-serve \
   --model-dir /nfs/morannon/ssd/models/Muse-Glimmer-1.5-30B-NVFP4 \
   --host 127.0.0.1 --port 8000
 
 # Low-latency 4-GPU mode (Blackwell P2P TP2 + Ada/A4000 TP2):
-uv run nvblink-serve \
+CUDA_DEVICE_ORDER=PCI_BUS_ID uv run nvblink-serve \
   --model-dir /nfs/morannon/ssd/models/Muse-Glimmer-1.5-30B-NVFP4 \
   --replicas "1,3|0,2" \
   --host 127.0.0.1 --port 8000
 ```
+
+Runtime diagnostic toggles: `NVBLINK_DISABLE_ZERO_ENTROPY=1`, `NVBLINK_ZE_BETA=0.25`, `NVBLINK_DISABLE_FP8_KV=1`, `NVBLINK_DISABLE_FUSED_NVFP4=1`, `NVBLINK_DISABLE_CUBLASLT_FP4=1`.
 
 Endpoints: `POST /v1/chat/completions` (streaming SSE & non-streaming, `reasoning_effort` in `low|medium|high|xhigh`, `<atem:function_calls>` OpenAI `tool_calls`), `GET /v1/models`, `GET /health`, `GET /metrics`.
 
@@ -103,15 +95,15 @@ Endpoints: `POST /v1/chat/completions` (streaming SSE & non-streaming, `reasonin
 # Python planner, router, HTTP & Glimmer 1.5 format tests
 uv run pytest tests/ -q
 
-# Hardware topology, HBM bandwidth & P2P AllReduce probe
-CUDA_DEVICE_ORDER=PCI_BUS_ID ./engine/build/nvblink_hw_probe
-
-# Golden reference verification (single GPU, Blackwell P2P TP2, or hetero Ada+A4000 TP2)
+# Golden reference verification (Blackwell TP1 or hetero Ada+A4000 TP2)
 CUDA_DEVICE_ORDER=PCI_BUS_ID ./engine/build/nvblink_engine \
   --model-dir /nfs/morannon/ssd/models/Muse-Glimmer-1.5-30B-NVFP4 \
   --draft-model-dir /nfs/morannon/ssd/models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
-  --devices 1,3 --verify-ref bench/reference_outputs.json
+  --devices 1 --verify-ref bench/reference_outputs.json
 
-# End-to-end 4-GPU heterogeneous serving benchmark
-uv run python3 bench/bench_hetero_serve.py --concurrency 12 --max-tokens 256
+# 29K needle-in-a-haystack parity & throughput check
+CUDA_DEVICE_ORDER=PCI_BUS_ID uv run python bench/check_needle_32k.py 1
+
+# Multi-turn long-context concurrent coding-agent benchmark (45 agents x 3 turns)
+uv run python bench/bench_agents_89.py --agents 45 --mode mixed --turns-per-agent 3 --check-gates
 ```
