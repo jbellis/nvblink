@@ -34,6 +34,8 @@ struct DFlash2DraftRequest {
     int start_pos = 0, ctx_len = 0, n_draft = 15;
     float temperature = 0;
     uint64_t seed = 0;
+    float ze_beta = 0.25f;
+    bool use_tree = false;
 };
 
 struct DFlash2DraftResult {
@@ -42,6 +44,12 @@ struct DFlash2DraftResult {
     int32_t cand_ids[15][16] = {};
     float cand_q[15][16] = {};
     int n_draft = 0;
+    bool is_tree = false;
+    int num_nodes = 0;
+    int32_t node_tokens[16] = {};
+    int8_t node_parent[16] = {};
+    int8_t node_depth[16] = {};
+    uint16_t node_mask[16] = {};
 };
 
 class DFlash2Worker {

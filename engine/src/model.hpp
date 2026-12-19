@@ -82,6 +82,11 @@ struct ForwardRequest {
     bool capture_dflash_feats = false;
     // Return [num_logits * 64] global softcapped top-64 (vals, ids) for lossless stochastic DFlash-2 verify
     bool return_topk64 = false;
+    bool is_tree = false;
+    const int32_t* tree_prefix_len = nullptr;
+    const int32_t* tree_group_base = nullptr;
+    const int32_t* tree_group_len = nullptr;
+    const uint16_t* tree_mask = nullptr;
     // Optional diagnostic outputs (populated on rank 0 / merged across TP2)
     bool return_top10 = false;
     LayerTrace* trace = nullptr;
@@ -103,6 +108,7 @@ struct DecodeGraphKey {
     int sample_mode = 0;       // 0 = greedy, 1 = topk64
     bool custom_logit_idx = false;
     bool capture_feats = false;
+    bool is_tree = false;
     bool operator==(const DecodeGraphKey&) const = default;
 };
 
@@ -114,6 +120,7 @@ struct DecodeGraphKeyHash {
         h ^= size_t(k.splits_global) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= size_t(k.attn_bq) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= size_t((k.sample_mode << 2) | (int(k.custom_logit_idx) << 1) | int(k.capture_feats));
+        h ^= size_t(k.is_tree) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         return h;
     }
 };
@@ -186,6 +193,15 @@ struct GlimmerWorker {
     float* d_attn_scratch = nullptr;
     size_t attn_scratch_elems = 0;
 
+    int max_tree_T = 0;
+    void* d_tree_k = nullptr;
+    void* d_tree_v = nullptr;
+    int32_t* d_tree_prefix_len = nullptr;
+    int32_t* d_tree_group_base = nullptr;
+    int32_t* d_tree_group_len = nullptr;
+    uint16_t* d_tree_mask = nullptr;
+    TreeCommitItem* d_tree_commits = nullptr;
+
     // Optional DFlash-2 captured target features [max_capture_T, 5 * hidden]
     static constexpr int kDFlashNumCaptureLayers = 5;
     static constexpr int kDFlashCaptureLayers[5] = {1, 13, 25, 37, 49};
@@ -197,6 +213,9 @@ struct GlimmerWorker {
     float* h_pinned_sample_f32 = nullptr;    // [2 * max_logits]: temps, top_ps
     int32_t* h_pinned_sample_i32 = nullptr;  // [max_logits]: top_ks
     uint64_t* h_pinned_sample_u64 = nullptr; // [2 * max_logits]: seeds, pos
+    int32_t* h_pinned_tree_i32 = nullptr;
+    uint16_t* h_pinned_tree_u16 = nullptr;
+    TreeCommitItem* h_pinned_tree_commits = nullptr;
 
     bool use_cuda_graphs = true;
     std::unordered_map<DecodeGraphKey, DecodeGraphEntry, DecodeGraphKeyHash> decode_graphs;
@@ -227,6 +246,7 @@ struct GlimmerWorker {
     void run_forward(const ForwardRequest& req,
                      DualGpuComm* comm,
                      ForwardResult* out_result);
+    void commit_tree_kv(const std::vector<TreeCommitItem>& items);
 
 private:
     int choose_attn_splits(int T, int max_kv_len, bool sliding, int group_bq) const;
@@ -262,6 +282,7 @@ public:
     int dflash_n_draft() const { return opts_.dflash_n_draft; }
     void dflash2_set_ctx_len(int slot,int len);
     void dflash2_ingest_batch(const std::vector<DFlash2IngestItem>& items);
+    void commit_tree_kv(const std::vector<TreeCommitItem>& items);
     bool all_sm120() const;
     bool use_fp8_kv() const;
     size_t global_block_bytes_active() const;

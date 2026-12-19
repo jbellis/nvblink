@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #ifdef __CUDACC__
@@ -16,6 +17,25 @@ NVB_HD inline uint64_t splitmix64(uint64_t x) {
 NVB_HD inline double rng_u01(uint64_t seed, uint64_t pos, uint64_t key) {
     uint64_t x = splitmix64(seed ^ splitmix64(pos) ^ splitmix64(key));
     return (double(x >> 12) + 0.5) * 0x1p-52;
+}
+NVB_HD inline double exp_race_key(float prob, uint64_t seed, uint64_t pos, int32_t token_id) {
+    if (prob <= 0.0f) return -1e300;
+    const double u = rng_u01(seed, pos, static_cast<uint64_t>(token_id) + 1ULL);
+    return log(u) / static_cast<double>(prob);
+}
+NVB_HD inline int32_t sample_exp_race(const int32_t* ids, const float* probs, int count,
+                                      uint64_t seed, uint64_t pos) {
+    if (count <= 0) return 0;
+    int best = 0;
+    double best_key = exp_race_key(probs[0], seed, pos, ids[0]);
+    for (int i = 1; i < count; ++i) {
+        const double key = exp_race_key(probs[i], seed, pos, ids[i]);
+        if (key > best_key || (key == best_key && ids[i] < ids[best])) {
+            best = i;
+            best_key = key;
+        }
+    }
+    return ids[best];
 }
 NVB_HD inline float rng_u01_f32_from_base(uint64_t base_mix, uint64_t key) {
     uint64_t x = splitmix64(base_mix ^ splitmix64(key));

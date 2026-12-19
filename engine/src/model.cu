@@ -100,6 +100,7 @@ void GlimmerWorker::init(
     max_T = std::max(prefill_chunk, max_b * 16);
     max_logits = std::max(64, max_b * 16);
     max_capture_T = std::min(max_T, kSlidingWindow);
+    max_tree_T = max_batch * 16;
     max_blocks_per_slot = (max_context + kGlobalBlockTokens - 1) / kGlobalBlockTokens + 2;
 
     CUDA_CHECK(cudaSetDevice(dev));
@@ -149,6 +150,11 @@ void GlimmerWorker::init(
     scratch_bytes += align_up(dequant_scratch_elems * sizeof(bf16));
     scratch_bytes += align_up(attn_scratch_elems * sizeof(float));
     scratch_bytes += align_up(size_t(max_capture_T) * kDFlashNumCaptureLayers * H * sizeof(bf16));
+    const size_t tree_plane_bytes = size_t(kNumLayers) * max_tree_T * shard.local_kv_heads * kHeadDim * (use_fp8_kv ? 1 : 2);
+    scratch_bytes += align_up(tree_plane_bytes) * 2;
+    scratch_bytes += align_up(size_t(max_tree_T) * sizeof(int32_t)) * 3;
+    scratch_bytes += align_up(size_t(max_tree_T) * sizeof(uint16_t));
+    scratch_bytes += align_up(size_t(max_tree_T) * sizeof(TreeCommitItem));
     scratch_bytes += 4ULL * 1024 * 1024; // alignment slack
 
     scratch_arena.init(dev, scratch_bytes);
@@ -186,6 +192,13 @@ void GlimmerWorker::init(
     d_dequant_scratch = scratch_arena.alloc<bf16>(dequant_scratch_elems);
     d_attn_scratch = scratch_arena.alloc<float>(attn_scratch_elems);
     d_capture_feats = scratch_arena.alloc<bf16>(size_t(max_capture_T) * kDFlashNumCaptureLayers * H);
+    d_tree_k = scratch_arena.alloc<uint8_t>(tree_plane_bytes);
+    d_tree_v = scratch_arena.alloc<uint8_t>(tree_plane_bytes);
+    d_tree_prefix_len = scratch_arena.alloc<int32_t>(max_tree_T);
+    d_tree_group_base = scratch_arena.alloc<int32_t>(max_tree_T);
+    d_tree_group_len = scratch_arena.alloc<int32_t>(max_tree_T);
+    d_tree_mask = scratch_arena.alloc<uint16_t>(max_tree_T);
+    d_tree_commits = scratch_arena.alloc<TreeCommitItem>(max_tree_T);
 
     // Local SWA ring buffer
     const size_t local_ring_bytes = size_t(max_batch) * (use_fp8_kv ? local_slot_bytes_fp8(shard.local_kv_heads)
@@ -202,6 +215,9 @@ void GlimmerWorker::init(
     CUDA_CHECK(cudaHostAlloc(&h_pinned_sample_f32, size_t(max_logits) * 2 * sizeof(float), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_sample_i32, size_t(max_logits) * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_sample_u64, size_t(max_logits) * 2 * sizeof(uint64_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_pinned_tree_i32, size_t(max_tree_T) * 3 * sizeof(int32_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_pinned_tree_u16, size_t(max_tree_T) * sizeof(uint16_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_pinned_tree_commits, size_t(max_tree_T) * sizeof(TreeCommitItem), cudaHostAllocDefault));
 
     // Load optional DFlash-2 draft model BEFORE sizing global KV pool so VRAM budget accounts for it!
     if (!draft_model_dir.empty()) {
@@ -260,6 +276,9 @@ void GlimmerWorker::destroy() {
     if (h_pinned_sample_f32) { cudaFreeHost(h_pinned_sample_f32); h_pinned_sample_f32 = nullptr; }
     if (h_pinned_sample_i32) { cudaFreeHost(h_pinned_sample_i32); h_pinned_sample_i32 = nullptr; }
     if (h_pinned_sample_u64) { cudaFreeHost(h_pinned_sample_u64); h_pinned_sample_u64 = nullptr; }
+    if (h_pinned_tree_i32) { cudaFreeHost(h_pinned_tree_i32); h_pinned_tree_i32 = nullptr; }
+    if (h_pinned_tree_u16) { cudaFreeHost(h_pinned_tree_u16); h_pinned_tree_u16 = nullptr; }
+    if (h_pinned_tree_commits) { cudaFreeHost(h_pinned_tree_commits); h_pinned_tree_commits = nullptr; }
     scratch_arena.destroy();
     weights.destroy();
     cublas.destroy(device_id);
@@ -320,6 +339,10 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     if (T <= 0 || T > max_T) {
         throw std::invalid_argument("ForwardRequest T out of range: " + std::to_string(T));
     }
+    if (req.is_tree && (T > max_tree_T || !req.tree_prefix_len || !req.tree_group_base ||
+                        !req.tree_group_len || !req.tree_mask || req.use_sliding_chunk)) {
+        throw std::invalid_argument("invalid tree forward request");
+    }
     const int num_logits = req.num_logits;
     if (num_logits < 0 || num_logits > max_logits) {
         throw std::invalid_argument("ForwardRequest num_logits out of range: " + std::to_string(num_logits));
@@ -355,6 +378,20 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     if (num_logits > 0) {
         CUDA_CHECK(cudaMemcpyAsync(d_logit_indices, p_lidx, size_t(num_logits) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     }
+    int max_tree_prefix = 0;
+    if (req.is_tree) {
+        int32_t* h_base = h_pinned_tree_i32 + max_tree_T;
+        int32_t* h_len = h_base + max_tree_T;
+        std::memcpy(h_pinned_tree_i32, req.tree_prefix_len, size_t(T) * sizeof(int32_t));
+        std::memcpy(h_base, req.tree_group_base, size_t(T) * sizeof(int32_t));
+        std::memcpy(h_len, req.tree_group_len, size_t(T) * sizeof(int32_t));
+        std::memcpy(h_pinned_tree_u16, req.tree_mask, size_t(T) * sizeof(uint16_t));
+        for (int t = 0; t < T; ++t) max_tree_prefix = std::max(max_tree_prefix, req.tree_prefix_len[t]);
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_prefix_len, h_pinned_tree_i32, size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_group_base, h_base, size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_group_len, h_len, size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_mask, h_pinned_tree_u16, size_t(T) * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+    }
 
     const int H = cfg.hidden_size;
     const int q_heads = shard.local_q_heads;
@@ -364,11 +401,16 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     const int inter = shard.local_inter;
 
     auto can_group_bq = [&](int bq) {
-        if (T < bq) return false;
+        if (T < bq || (req.is_tree && T % bq != 0)) return false;
         for (int f = 0; f < T; f += bq) {
             const int e = std::min(f + bq, T);
             for (int t = f + 1; t < e; ++t) {
-                if (req.slots[t] != req.slots[f] || req.positions[t] != req.positions[f] + (t - f)) {
+                if (req.slots[t] != req.slots[f]) return false;
+                if (req.is_tree) {
+                    if (req.tree_group_base[t] != req.tree_group_base[f] ||
+                        req.tree_group_len[t] != req.tree_group_len[f] ||
+                        req.tree_prefix_len[t] != req.tree_prefix_len[f]) return false;
+                } else if (req.positions[t] != req.positions[f] + (t - f)) {
                     return false;
                 }
             }
@@ -376,8 +418,9 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         return true;
     };
     const int attn_bq = can_group_bq(8) ? 8 : (can_group_bq(4) ? 4 : 1);
-    const int splits_sliding = choose_attn_splits(T, max_pos + 1, true, attn_bq);
-    const int splits_global = choose_attn_splits(T, max_pos + 1, false, attn_bq);
+    const int max_kv_len = req.is_tree ? max_tree_prefix + 16 : max_pos + 1;
+    const int splits_sliding = choose_attn_splits(T, max_kv_len, true, attn_bq);
+    const int splits_global = choose_attn_splits(T, max_kv_len, false, attn_bq);
 
     AttentionCache cache{};
     cache.global_pool = d_global_pool;
@@ -392,6 +435,17 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         chunk.k = d_chunk_k;
         chunk.v = d_chunk_v;
         chunk.start_pos = req.chunk_start_pos;
+    }
+    TreeVerifySpec tree{};
+    if (req.is_tree) {
+        tree.enabled = true;
+        tree.tree_k = d_tree_k;
+        tree.tree_v = d_tree_v;
+        tree.max_tree_T = max_tree_T;
+        tree.prefix_len = d_tree_prefix_len;
+        tree.group_base = d_tree_group_base;
+        tree.group_len = d_tree_group_len;
+        tree.tree_mask = d_tree_mask;
     }
 
     // Determine sampling mode & stage sample params BEFORE graph body
@@ -468,15 +522,17 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             }
 
             SlidingChunkBuffer layer_chunk = sliding ? chunk : SlidingChunkBuffer{};
+            TreeVerifySpec layer_tree = tree;
+            layer_tree.tree_layer = i;
             launch_qk_norm_rope_kv_store(
                 d_qkvg, d_q, d_slots, d_positions, T, q_heads, kv_heads, kv_layer,
                 sliding, cfg.layer_rope_theta[i], cfg.rms_norm_eps, cfg.qk_scale_factor,
-                cache, layer_chunk, stream);
+                cache, layer_chunk, stream, layer_tree);
 
             launch_attention_gqa16(
                 d_q, d_attn_out, d_slots, d_positions, T, q_heads, kv_layer,
                 sliding, cache, layer_chunk, sliding ? splits_sliding : splits_global,
-                d_attn_scratch, stream, attn_bq);
+                d_attn_scratch, stream, attn_bq, layer_tree);
 
             if (sliding && layer_chunk.k != nullptr) {
                 launch_commit_sliding_chunk_to_ring(
@@ -618,7 +674,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                                 (req.trace == nullptr) && !req.return_top10 &&
                                 (T <= 192) && (sample_mode != 2);
     if (graph_eligible) {
-        DecodeGraphKey key{T, num_logits, splits_sliding, splits_global, attn_bq, sample_mode, custom_logit_idx, req.capture_dflash_feats};
+        DecodeGraphKey key{T, num_logits, splits_sliding, splits_global, attn_bq, sample_mode, custom_logit_idx, req.capture_dflash_feats, req.is_tree};
         auto& entry = decode_graphs[key];
         ++entry.hits;
         if (entry.exec != nullptr) {
@@ -710,6 +766,29 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     } else {
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
+}
+
+void GlimmerWorker::commit_tree_kv(const std::vector<TreeCommitItem>& items) {
+    if (items.empty()) return;
+    if (items.size() > size_t(max_tree_T)) throw std::invalid_argument("too many tree KV commits");
+    for (const auto& item : items) {
+        if (item.src_row < 0 || item.src_row >= max_tree_T || item.slot < 0 || item.slot >= max_batch || item.pos < 0)
+            throw std::invalid_argument("invalid tree KV commit");
+    }
+    CUDA_CHECK(cudaSetDevice(device_id));
+    std::memcpy(h_pinned_tree_commits, items.data(), items.size() * sizeof(TreeCommitItem));
+    CUDA_CHECK(cudaMemcpyAsync(d_tree_commits, h_pinned_tree_commits, items.size() * sizeof(TreeCommitItem),
+                               cudaMemcpyHostToDevice, stream));
+    AttentionCache cache{};
+    cache.global_pool = d_global_pool;
+    cache.local_ring = d_local_ring;
+    cache.block_table = d_block_table;
+    cache.max_blocks_per_slot = max_blocks_per_slot;
+    cache.local_kv_heads = shard.local_kv_heads;
+    cache.fp8_kv = use_fp8_kv;
+    launch_commit_tree_kv(d_tree_k, d_tree_v, max_tree_T, d_tree_commits, int(items.size()), cache, stream);
+    CUDA_CHECK_LAUNCH();
+    CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
 // ------------------------- GlimmerEngine -------------------------
@@ -963,6 +1042,13 @@ void GlimmerEngine::dflash2_ingest_batch(const std::vector<DFlash2IngestItem>& i
  if(!has_dflash2() || items.empty())return;
  auto run_rank=[&](int r){auto& w=*workers_[r];w.dflash->ingest_context_batch(items,w.d_capture_feats,w.d_dequant_scratch,w.dequant_scratch_elems);};
  if(tp_size_==1)run_rank(0);else dispatch_tp2(run_rank);
+}
+
+void GlimmerEngine::commit_tree_kv(const std::vector<TreeCommitItem>& items) {
+    if (items.empty()) return;
+    auto run_rank = [&](int r) { workers_[r]->commit_tree_kv(items); };
+    if (tp_size_ == 1) run_rank(0);
+    else dispatch_tp2(run_rank);
 }
 
 void GlimmerEngine::dflash2_ingest(int slot, int start_pos, int T, int feat_row_offset) {

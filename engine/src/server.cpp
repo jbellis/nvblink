@@ -11,6 +11,7 @@
 #include <cmath>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <iostream>
@@ -195,6 +196,14 @@ int run_serve_daemon(const ServeConfig& sc) {
     if(sc.socket_path.empty() || sc.model_dir.empty() || sc.devices.empty() || sc.devices.size()>2 || sc.max_batch<1 || sc.max_context<2 || sc.prefill_chunk<1 || sc.cpu_tail_slots<0 || sc.disk_tail_slots<0)
         throw std::invalid_argument("invalid serving configuration");
     const bool use_dflash = (sc.speculative == "dflash2");
+    const char* ze_disable_env = std::getenv("NVBLINK_DISABLE_ZERO_ENTROPY");
+    const bool ze_disabled = ze_disable_env && std::strcmp(ze_disable_env, "1") == 0;
+    float ze_beta = 0.25f;
+    if (const char* beta_env = std::getenv("NVBLINK_ZE_BETA")) {
+        char* end = nullptr;
+        const float value = std::strtof(beta_env, &end);
+        if (end != beta_env && *end == '\0' && std::isfinite(value) && value > 0.0f) ze_beta = value;
+    }
     if(sc.speculative!="none" && !sc.speculative.empty() && !use_dflash)
         throw std::invalid_argument("unsupported speculative mode: " + sc.speculative);
     if(use_dflash && sc.draft_model_dir.empty())
@@ -335,7 +344,10 @@ int run_serve_daemon(const ServeConfig& sc) {
         if(!df_group.empty()){
             std::vector<DFlash2DraftRequest> dreqs;
             dreqs.reserve(df_group.size());
-            bool any_stoch = false;
+            const bool any_stoch = std::any_of(df_group.begin(), df_group.end(), [](const Req& r) {
+                return r->cmd.temperature > 0.0f;
+            });
+            const bool use_ze_tree = any_stoch && !ze_disabled;
             for(auto& r:df_group){
                 int remain_max = r->cmd.max_tokens - r->emitted;
                 int remain_ctx = cfg.max_context - int(r->committed.size()) - 1;
@@ -349,23 +361,43 @@ int run_serve_daemon(const ServeConfig& sc) {
                 dr.n_draft = nd;
                 dr.temperature = r->cmd.temperature;
                 dr.seed = r->cmd.seed;
-                if(r->cmd.temperature > 0.0f) any_stoch = true;
+                dr.ze_beta = ze_beta;
+                dr.use_tree = use_ze_tree && r->cmd.temperature > 0.0f;
                 dreqs.push_back(dr);
             }
             auto t0 = Clock::now();
             auto drafts = engine.dflash2_draft(dreqs);
             std::vector<int32_t> blk_tokens, blk_slots, blk_positions;
+            std::vector<int32_t> tree_prefix_len, tree_group_base, tree_group_len;
+            std::vector<uint16_t> tree_mask;
             std::vector<int> row_offsets;
             for(size_t b=0;b<df_group.size();++b){
                 row_offsets.push_back(int(blk_tokens.size()));
                 int p0 = dreqs[b].start_pos;
-                blk_tokens.push_back(dreqs[b].anchor_id);
-                blk_slots.push_back(dreqs[b].slot);
-                blk_positions.push_back(p0);
-                for(int j=0;j<drafts[b].n_draft;++j){
-                    blk_tokens.push_back(drafts[b].draft_ids[j]);
+                if (use_ze_tree) {
+                    const int off = row_offsets.back();
+                    const int nodes = drafts[b].is_tree ? drafts[b].num_nodes : 1 + drafts[b].n_draft;
+                    for (int n = 0; n < nodes; ++n) {
+                        blk_tokens.push_back(drafts[b].is_tree ? drafts[b].node_tokens[n]
+                                                               : (n == 0 ? dreqs[b].anchor_id : drafts[b].draft_ids[n - 1]));
+                        blk_slots.push_back(dreqs[b].slot);
+                        const int depth = drafts[b].is_tree ? drafts[b].node_depth[n] : n;
+                        blk_positions.push_back(p0 + depth);
+                        tree_prefix_len.push_back(p0);
+                        tree_group_base.push_back(off);
+                        tree_group_len.push_back(nodes);
+                        tree_mask.push_back(drafts[b].is_tree ? drafts[b].node_mask[n]
+                                                              : uint16_t((1u << (n + 1)) - 1));
+                    }
+                } else {
+                    blk_tokens.push_back(dreqs[b].anchor_id);
                     blk_slots.push_back(dreqs[b].slot);
-                    blk_positions.push_back(p0 + j + 1);
+                    blk_positions.push_back(p0);
+                    for(int j=0;j<drafts[b].n_draft;++j){
+                        blk_tokens.push_back(drafts[b].draft_ids[j]);
+                        blk_slots.push_back(dreqs[b].slot);
+                        blk_positions.push_back(p0 + j + 1);
+                    }
                 }
             }
             ForwardRequest vreq{};
@@ -377,9 +409,17 @@ int run_serve_daemon(const ServeConfig& sc) {
             vreq.use_sliding_chunk = false;
             vreq.capture_dflash_feats = true;
             vreq.return_topk64 = any_stoch;
+            if (use_ze_tree) {
+                vreq.is_tree = true;
+                vreq.tree_prefix_len = tree_prefix_len.data();
+                vreq.tree_group_base = tree_group_base.data();
+                vreq.tree_group_len = tree_group_len.data();
+                vreq.tree_mask = tree_mask.data();
+            }
             ForwardResult vres = engine.forward(vreq);
             double elapsed = seconds(t0, Clock::now());
 
+            if (!use_ze_tree) {
             std::vector<DFlash2IngestItem> ingest_items;
             std::vector<std::pair<Req,const char*>> finished_reqs;
             for(size_t b=0;b<df_group.size();++b){
@@ -461,6 +501,110 @@ int run_serve_daemon(const ServeConfig& sc) {
             }
             if(!ingest_items.empty())engine.dflash2_ingest_batch(ingest_items);
             for(auto& f:finished_reqs){release(f.first,true);done(f.first,f.second);remove(f.first);}
+            } else {
+                std::vector<DFlash2IngestItem> ingest_items;
+                std::vector<TreeCommitItem> tree_commits;
+                std::vector<std::pair<Req,const char*>> finished_reqs;
+                std::vector<std::vector<int32_t>> tree_emissions(df_group.size());
+                for (size_t b = 0; b < df_group.size(); ++b) {
+                    auto& r = df_group[b];
+                    const auto& dr = drafts[b];
+                    const int off = row_offsets[b];
+                    const int p0 = dreqs[b].start_pos;
+                    int accepted = 0;
+                    int32_t replacement = 0;
+                    bool finished = false;
+                    const char* finish_reason = "length";
+                    std::vector<int> path;
+                    std::vector<int32_t>& batch_emit = tree_emissions[b];
+                    r->committed.push_back(r->pending);
+                    if (dr.is_tree) {
+                        path.push_back(0);
+                        int u = 0;
+                        while (true) {
+                            const float* row_v = vres.topk64_vals.data() + size_t(off + u) * 64;
+                            const int32_t* row_i = vres.topk64_ids.data() + size_t(off + u) * 64;
+                            TargetTopProbs tp = build_target_probs(row_v, row_i, r->cmd.temperature,
+                                                                   r->cmd.top_p, r->cmd.top_k);
+                            const int32_t z = sample_exp_race(tp.ids, tp.probs, tp.count, r->cmd.seed,
+                                                              uint64_t(p0 + dr.node_depth[u] + 1));
+                            batch_emit.push_back(z);
+                            ++r->emitted;
+                            ++generated;
+                            const bool is_stop = std::find(r->cmd.stop_token_ids.begin(), r->cmd.stop_token_ids.end(), z) != r->cmd.stop_token_ids.end();
+                            if (is_stop || r->emitted >= r->cmd.max_tokens || int(r->committed.size()) >= cfg.max_context) {
+                                finished = true;
+                                finish_reason = is_stop ? "stop" : "length";
+                                replacement = z;
+                                break;
+                            }
+                            int v = -1;
+                            for (int n = 1; n < dr.num_nodes; ++n) {
+                                if (dr.node_parent[n] == u && dr.node_tokens[n] == z) {
+                                    v = n;
+                                    break;
+                                }
+                            }
+                            if (v < 0) {
+                                replacement = z;
+                                break;
+                            }
+                            r->committed.push_back(z);
+                            path.push_back(v);
+                            u = v;
+                            ++accepted;
+                        }
+                    } else {
+                        const int nd = dr.n_draft;
+                        while (accepted < nd && vres.argmax_ids[off + accepted] == dr.draft_ids[accepted]) ++accepted;
+                        replacement = vres.argmax_ids[off + accepted];
+                        path.push_back(0);
+                        auto push_tok = [&](int32_t tok, bool is_accepted_draft, int node) {
+                            batch_emit.push_back(tok);
+                            ++r->emitted;
+                            ++generated;
+                            if (is_accepted_draft) {
+                                r->committed.push_back(tok);
+                                path.push_back(node);
+                            }
+                            const bool is_stop = std::find(r->cmd.stop_token_ids.begin(), r->cmd.stop_token_ids.end(), tok) != r->cmd.stop_token_ids.end();
+                            if (is_stop || r->emitted >= r->cmd.max_tokens || int(r->committed.size()) >= cfg.max_context) {
+                                finished = true;
+                                finish_reason = is_stop ? "stop" : "length";
+                            }
+                        };
+                        for (int j = 0; j < accepted && !finished; ++j) push_tok(dr.draft_ids[j], true, j + 1);
+                        if (!finished) push_tok(replacement, false, 0);
+                    }
+                    const int advance = accepted + 1;
+                    ++verify_steps_total;
+                    verify_tokens_total += uint64_t(advance);
+                    r->decode_s += elapsed;
+                    r->decode_steps += advance;
+                    for (size_t j = 0; j < path.size(); ++j) {
+                        tree_commits.push_back({off + path[j], r->slot, p0 + int(j)});
+                        ingest_items.push_back({r->slot, p0 + int(j), 1, off + path[j]});
+                    }
+                    r->draft_ctx_len = p0 + int(path.size());
+                    if (finished) finished_reqs.emplace_back(r, finish_reason);
+                    else {
+                        r->pending = replacement;
+                        r->decoding = true;
+                    }
+                }
+                engine.commit_tree_kv(tree_commits);
+                for (size_t b = 0; b < df_group.size(); ++b) {
+                    auto& r = df_group[b];
+                    kv.commit_full_blocks(r->slot, r->committed, int(r->committed.size()));
+                    if (!tree_emissions[b].empty()) ipc.send_tokens(r->cmd.id, tree_emissions[b]);
+                }
+                if (!ingest_items.empty()) engine.dflash2_ingest_batch(ingest_items);
+                for (auto& f : finished_reqs) {
+                    release(f.first, true);
+                    done(f.first, f.second);
+                    remove(f.first);
+                }
+            }
         }
         // Plain batched decode for remaining requests
         std::vector<Req> decoding;std::vector<int32_t> tokens,slots,positions;std::vector<ServeSampleParams> params;

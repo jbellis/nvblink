@@ -679,9 +679,123 @@ __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* su
     const int b = blockIdx.x, t = threadIdx.x;
     __shared__ float sums[16][256], scores[16];
     __shared__ int chosen;
+    if (req[b].use_tree && req[b].temperature > 0.0f) {
+        __shared__ float f_score[256], t_logp[16];
+        __shared__ int32_t f_tok[256], t_tok[16];
+        __shared__ int8_t f_parent[256], f_depth[256], t_par[16], t_dep[16];
+        __shared__ uint8_t f_used[256];
+        __shared__ uint16_t t_mask[16];
+        __shared__ int f_count, exp_node, num_nodes;
+        const int K_prop = min(req[b].n_draft, 15);
+        if (t == 0) {
+            f_count = 0;
+            exp_node = 0;
+            num_nodes = 1;
+            t_tok[0] = req[b].anchor_id;
+            t_par[0] = -1;
+            t_dep[0] = 0;
+            t_mask[0] = 1u;
+            t_logp[0] = 0.0f;
+        }
+        __syncthreads();
+        for (int step = 0; step < K_prop; ++step) {
+            const int parent = exp_node;
+            const int exp_depth = parent >= 0 ? t_dep[parent] : K_prop;
+            if (parent >= 0 && exp_depth < K_prop) {
+                const int exp_tok = t_tok[parent];
+                const int row = b * 15 + exp_depth;
+                for (int c = 0; c < 16; ++c) {
+                    const int id = ids[row * 64 + c];
+                    sums[c][t] = __bfloat162float(pred[size_t(exp_tok) * 256 + t]) *
+                                 __bfloat162float(hp[row * 256 + t]) *
+                                 __bfloat162float(succ[size_t(id) * 256 + t]);
+                }
+                __syncthreads();
+                for (int z = 128; z; z >>= 1) {
+                    if (t < z) {
+                        for (int c = 0; c < 16; ++c) sums[c][t] += sums[c][t + z];
+                    }
+                    __syncthreads();
+                }
+                if (t < 16) scores[t] = vals[row * 64 + t] + sums[t][0];
+                __syncthreads();
+                if (t == 0) {
+                    float mx = -CUDART_INF_F;
+                    for (int c = 0; c < 16; ++c) mx = fmaxf(mx, scores[c] / req[b].temperature);
+                    float z = 0.0f;
+                    for (int c = 0; c < 16; ++c) {
+                        scores[c] = expf(scores[c] / req[b].temperature - mx);
+                        z += scores[c];
+                    }
+                    double a[16];
+                    double amax = -1e300;
+                    const double beta = double(req[b].ze_beta);
+                    const uint64_t pos = uint64_t(req[b].start_pos + exp_depth + 1);
+                    for (int c = 0; c < 16; ++c) {
+                        const int cid = ids[row * 64 + c];
+                        const double q = double(scores[c] / z);
+                        if (cid >= 0 && q > 1e-8) {
+                            a[c] = beta * log(rng_u01(req[b].seed, pos, uint64_t(cid) + 1ULL)) / q;
+                            amax = fmax(amax, a[c]);
+                        } else {
+                            a[c] = -1e300;
+                        }
+                    }
+                    double z_phi = 0.0;
+                    for (int c = 0; c < 16; ++c) {
+                        if (a[c] > -1e299) z_phi += exp(a[c] - amax);
+                    }
+                    const double log_z = amax + log(z_phi);
+                    for (int c = 0; c < 16; ++c) {
+                        if (a[c] > -1e299 && f_count < 256) {
+                            const int f = f_count++;
+                            f_score[f] = float(double(t_logp[parent]) + a[c] - log_z);
+                            f_tok[f] = ids[row * 64 + c];
+                            f_parent[f] = int8_t(parent);
+                            f_depth[f] = int8_t(exp_depth + 1);
+                            f_used[f] = 0;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            if (t == 0) {
+                int pick = -1;
+                for (int f = 0; f < f_count; ++f) {
+                    if (!f_used[f] && (pick < 0 || f_score[f] > f_score[pick])) pick = f;
+                }
+                if (pick >= 0) {
+                    f_used[pick] = 1;
+                    const int nn = num_nodes++;
+                    t_logp[nn] = f_score[pick];
+                    t_tok[nn] = f_tok[pick];
+                    t_par[nn] = f_parent[pick];
+                    t_dep[nn] = f_depth[pick];
+                    t_mask[nn] = uint16_t(t_mask[t_par[nn]] | (1u << nn));
+                    exp_node = (t_dep[nn] < K_prop && step + 1 < K_prop) ? nn : -1;
+                } else {
+                    exp_node = -1;
+                }
+            }
+            __syncthreads();
+        }
+        if (t == 0) {
+            out[b].is_tree = true;
+            out[b].num_nodes = num_nodes;
+            out[b].n_draft = num_nodes - 1;
+            for (int n = 0; n < num_nodes; ++n) {
+                out[b].node_tokens[n] = t_tok[n];
+                out[b].node_parent[n] = t_par[n];
+                out[b].node_depth[n] = t_dep[n];
+                out[b].node_mask[n] = t_mask[n];
+            }
+        }
+        return;
+    }
     if (t == 0) {
         chosen = req[b].anchor_id;
         out[b].n_draft = req[b].n_draft;
+        out[b].is_tree = false;
     }
     __syncthreads();
     for (int e = 0; e < req[b].n_draft; ++e) {

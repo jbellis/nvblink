@@ -25,6 +25,24 @@ struct SlidingChunkBuffer {
     int start_pos = 0;         // absolute position of token 0 in chunk
 };
 
+struct TreeVerifySpec {
+    bool enabled = false;
+    void* tree_k = nullptr;
+    void* tree_v = nullptr;
+    int max_tree_T = 0;
+    int tree_layer = -1;
+    const int32_t* prefix_len = nullptr;
+    const int32_t* group_base = nullptr;
+    const int32_t* group_len = nullptr;
+    const uint16_t* tree_mask = nullptr;
+};
+
+struct TreeCommitItem {
+    int32_t src_row = 0;
+    int32_t slot = 0;
+    int32_t pos = 0;
+};
+
 void launch_qk_norm_rope_kv_store(
     const bf16* qkvg,
     __half* q,
@@ -40,7 +58,8 @@ void launch_qk_norm_rope_kv_store(
     float q_scale,
     AttentionCache cache,
     SlidingChunkBuffer chunk,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    TreeVerifySpec tree = {});
 
 void launch_commit_sliding_chunk_to_ring(
     const __half* chunk_k,
@@ -70,6 +89,16 @@ void launch_attention_gqa16(
     int num_splits,
     float* scratch,
     cudaStream_t stream,
-    int group_bq = 1);
+    int group_bq = 1,
+    TreeVerifySpec tree = {});
+
+void launch_commit_tree_kv(
+    const void* tree_k,
+    const void* tree_v,
+    int max_tree_T,
+    const TreeCommitItem* d_items,
+    int num_items,
+    AttentionCache cache,
+    cudaStream_t stream);
 
 } // namespace nvb
