@@ -109,6 +109,11 @@ void GlimmerWorker::init(
     scratch_bytes += align_up(size_t(max_logits) * shard.local_vocab * sizeof(bf16)); // logits
     scratch_bytes += align_up(size_t(max_logits) * sizeof(float));               // max_val
     scratch_bytes += align_up(size_t(max_logits) * sizeof(int32_t)) * 2;         // max_id, global_id
+    scratch_bytes += align_up(size_t(max_logits) * 64 * sizeof(float)) * 2;      // topk_vals, global_topk_vals
+    scratch_bytes += align_up(size_t(max_logits) * 64 * sizeof(int32_t)) * 2;    // topk_ids, global_topk_ids
+    scratch_bytes += align_up(size_t(max_logits) * sizeof(float)) * 2;           // sample temps, top_ps
+    scratch_bytes += align_up(size_t(max_logits) * sizeof(int32_t));             // sample top_ks
+    scratch_bytes += align_up(size_t(max_logits) * sizeof(uint64_t)) * 2;        // sample seeds, pos
     scratch_bytes += align_up(dequant_scratch_elems * sizeof(bf16));
     scratch_bytes += align_up(attn_scratch_elems * sizeof(float));
     scratch_bytes += 4ULL * 1024 * 1024; // alignment slack
@@ -135,6 +140,15 @@ void GlimmerWorker::init(
     d_max_val = scratch_arena.alloc<float>(max_logits);
     d_max_id = scratch_arena.alloc<int32_t>(max_logits);
     d_global_id = scratch_arena.alloc<int32_t>(max_logits);
+    d_topk_vals = scratch_arena.alloc<float>(size_t(max_logits) * 64);
+    d_topk_ids = scratch_arena.alloc<int32_t>(size_t(max_logits) * 64);
+    d_global_topk_vals = scratch_arena.alloc<float>(size_t(max_logits) * 64);
+    d_global_topk_ids = scratch_arena.alloc<int32_t>(size_t(max_logits) * 64);
+    d_sample_temps = scratch_arena.alloc<float>(max_logits);
+    d_sample_top_ps = scratch_arena.alloc<float>(max_logits);
+    d_sample_top_ks = scratch_arena.alloc<int32_t>(max_logits);
+    d_sample_seeds = scratch_arena.alloc<uint64_t>(max_logits);
+    d_sample_pos = scratch_arena.alloc<uint64_t>(max_logits);
     d_dequant_scratch = scratch_arena.alloc<bf16>(dequant_scratch_elems);
     d_attn_scratch = scratch_arena.alloc<float>(attn_scratch_elems);
 
@@ -383,16 +397,74 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         record_trace_tensor(d_final_h, num_logits - 1, H, "final_norm", req.trace);
     }
 
-    // 4. LM head + softcap argmax
+    // 4. LM head + softcap argmax / stochastic sampling
     launch_nvfp4_linear(weights.lm_head, d_final_h, d_logits, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
-    launch_logit_softcap_argmax(
-        d_logits, d_max_val, d_max_id, nullptr, num_logits, shard.local_vocab,
-        shard.vocab_start, cfg.output_multiplier, cfg.final_logit_softcapping, stream);
+
+    bool any_stochastic = false;
+    bool all_topk64 = true;
+    if (req.sample_params != nullptr) {
+        for (int i = 0; i < num_logits; ++i) {
+            if (req.sample_params[i].temperature > 0.0f) {
+                any_stochastic = true;
+                if (req.sample_params[i].top_k <= 0 || req.sample_params[i].top_k > 64) {
+                    all_topk64 = false;
+                }
+            }
+        }
+    }
 
     const int32_t* out_id_ptr = d_max_id;
-    if (shard.tp_size == 2) {
-        launch_argmax_reduce_2gpu(*comm, shard.rank, d_max_val, d_max_id, d_global_id, num_logits, stream);
-        out_id_ptr = d_global_id;
+    if (!any_stochastic) {
+        launch_logit_softcap_argmax(
+            d_logits, d_max_val, d_max_id, nullptr, num_logits, shard.local_vocab,
+            shard.vocab_start, cfg.output_multiplier, cfg.final_logit_softcapping, stream);
+        if (shard.tp_size == 2) {
+            launch_argmax_reduce_2gpu(*comm, shard.rank, d_max_val, d_max_id, d_global_id, num_logits, stream);
+            out_id_ptr = d_global_id;
+        }
+    } else {
+        std::vector<float> h_temps(num_logits), h_top_ps(num_logits);
+        std::vector<int32_t> h_top_ks(num_logits);
+        std::vector<uint64_t> h_seeds(num_logits), h_pos(num_logits);
+        for (int i = 0; i < num_logits; ++i) {
+            h_temps[i] = req.sample_params[i].temperature;
+            h_top_ps[i] = req.sample_params[i].top_p;
+            h_top_ks[i] = req.sample_params[i].top_k;
+            h_seeds[i] = req.sample_params[i].seed;
+            h_pos[i] = req.sample_params[i].pos;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_sample_temps, h_temps.data(), size_t(num_logits) * sizeof(float), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_sample_top_ps, h_top_ps.data(), size_t(num_logits) * sizeof(float), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_sample_top_ks, h_top_ks.data(), size_t(num_logits) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_sample_seeds, h_seeds.data(), size_t(num_logits) * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_sample_pos, h_pos.data(), size_t(num_logits) * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+
+        if (shard.tp_size == 1 && !all_topk64) {
+            launch_sample_full_vocab_tp1(
+                d_logits, num_logits, shard.local_vocab, shard.vocab_start,
+                cfg.output_multiplier, cfg.final_logit_softcapping,
+                d_sample_temps, d_sample_top_ps, d_sample_top_ks, d_sample_seeds, d_sample_pos,
+                d_global_id, stream);
+            out_id_ptr = d_global_id;
+        } else {
+            launch_logit_softcap_topk64(
+                d_logits, d_topk_vals, d_topk_ids, num_logits, shard.local_vocab, shard.vocab_start,
+                cfg.output_multiplier, cfg.final_logit_softcapping, stream);
+            const float* vals_ptr = d_topk_vals;
+            const int32_t* ids_ptr = d_topk_ids;
+            if (shard.tp_size == 2) {
+                launch_top64_reduce_2gpu(
+                    *comm, shard.rank, d_topk_vals, d_topk_ids,
+                    d_global_topk_vals, d_global_topk_ids, num_logits, stream);
+                vals_ptr = d_global_topk_vals;
+                ids_ptr = d_global_topk_ids;
+            }
+            launch_sample_from_topk(
+                vals_ptr, ids_ptr, 64,
+                d_sample_temps, d_sample_top_ps, d_sample_top_ks, d_sample_seeds, d_sample_pos,
+                d_global_id, num_logits, stream);
+            out_id_ptr = d_global_id;
+        }
     }
 
     // Optional top-10 logits extraction (used for --verify-ref)
@@ -664,6 +736,17 @@ ForwardResult GlimmerEngine::forward(const ForwardRequest& req) {
         });
     }
     return res;
+}
+
+ForwardResult GlimmerEngine::forward_sample(const ForwardRequest& req, const std::vector<ServeSampleParams>& params) {
+    ForwardRequest copy = req;
+    if (!params.empty()) {
+        if (static_cast<int>(params.size()) != req.num_logits) {
+            throw std::invalid_argument("forward_sample: params.size() != num_logits");
+        }
+        copy.sample_params = params.data();
+    }
+    return forward(copy);
 }
 
 void GlimmerEngine::generate_greedy(

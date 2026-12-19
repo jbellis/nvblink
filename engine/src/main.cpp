@@ -1,5 +1,6 @@
 #include "json_minimal.hpp"
 #include "model.hpp"
+#include "server.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -222,9 +223,12 @@ void run_bench(nvb::GlimmerEngine& engine) {
 
 void print_usage(const char* argv0) {
     std::fprintf(stderr,
-                 "Usage: %s --model-dir <dir> [--devices 0 | 0,1] [--tp-split auto|<float>]\n"
+                 "Usage: %s --model-dir <dir> [--devices 0 | 0,1] [--tp 1|2] [--tp-split auto|<float>]\n"
                  "          [--max-batch 8] [--max-context 131072] [--prefill-chunk 2048]\n"
-                 "          [--verify-ref bench/reference_outputs.json] [--trace-layers] [--bench]\n",
+                 "          [--verify-ref bench/reference_outputs.json] [--trace-layers] [--bench]\n"
+                 "          [--serve --socket <path> [--cpu-kv-gb F] [--cpu-tail-slots N]\n"
+                 "           [--disk-kv-dir P --disk-kv-gb F --disk-tail-slots N]\n"
+                 "           [--draft-model-dir D] [--speculative none|dflash2] [--dflash-n-draft N]]\n",
                  argv0);
 }
 
@@ -233,6 +237,10 @@ void print_usage(const char* argv0) {
 int main(int argc, char** argv) {
     nvb::EngineOptions opts;
     opts.model_dir = "/nfs/morannon/ssd/models/Muse-Glimmer-1.5-30B-NVFP4";
+    nvb::ServeConfig serve_cfg;
+    serve_cfg.model_dir = opts.model_dir;
+    bool serve_mode = false;
+    int tp_arg = 0;
     std::string verify_ref_path;
     bool trace_layers = false;
     bool do_bench = false;
@@ -245,23 +253,56 @@ int main(int argc, char** argv) {
         };
         if (a == "--model-dir") {
             opts.model_dir = next_arg();
+            serve_cfg.model_dir = opts.model_dir;
+        } else if (a == "--draft-model-dir") {
+            serve_cfg.draft_model_dir = next_arg();
         } else if (a == "--devices") {
             opts.devices = parse_devices(next_arg());
+            serve_cfg.devices = opts.devices;
+        } else if (a == "--tp") {
+            tp_arg = std::stoi(next_arg());
         } else if (a == "--tp-split") {
             std::string v = next_arg();
             opts.tp_split = (v == "auto") ? -1.0f : std::stof(v);
+            serve_cfg.tp_split = opts.tp_split;
         } else if (a == "--max-batch") {
             opts.max_batch = std::stoi(next_arg());
+            serve_cfg.max_batch = opts.max_batch;
         } else if (a == "--max-context") {
             opts.max_context = std::stoi(next_arg());
+            serve_cfg.max_context = opts.max_context;
         } else if (a == "--prefill-chunk") {
             opts.prefill_chunk = std::stoi(next_arg());
+            serve_cfg.prefill_chunk = opts.prefill_chunk;
         } else if (a == "--gpu-mem-util") {
             opts.gpu_mem_util = std::stof(next_arg());
+            serve_cfg.gpu_mem_util = opts.gpu_mem_util;
         } else if (a == "--gpu-reserve-gb") {
             opts.gpu_reserve_gb = std::stof(next_arg());
+            serve_cfg.gpu_reserve_gb = opts.gpu_reserve_gb;
         } else if (a == "--ar-blocks") {
             opts.ar_blocks = std::stoi(next_arg());
+            serve_cfg.ar_blocks = opts.ar_blocks;
+        } else if (a == "--serve") {
+            serve_mode = true;
+        } else if (a == "--socket") {
+            serve_cfg.socket_path = next_arg();
+        } else if (a == "--cpu-kv-gb") {
+            serve_cfg.cpu_kv_gb = std::stof(next_arg());
+        } else if (a == "--cpu-tail-slots") {
+            serve_cfg.cpu_tail_slots = std::stoi(next_arg());
+        } else if (a == "--disk-kv-dir") {
+            serve_cfg.disk_kv_dir = next_arg();
+        } else if (a == "--disk-kv-gb") {
+            serve_cfg.disk_kv_gb = std::stof(next_arg());
+        } else if (a == "--disk-tail-slots") {
+            serve_cfg.disk_tail_slots = std::stoi(next_arg());
+        } else if (a == "--speculative") {
+            serve_cfg.speculative = next_arg();
+        } else if (a == "--dflash-n-draft") {
+            serve_cfg.dflash_n_draft = std::stoi(next_arg());
+        } else if (a == "--tree-size") {
+            (void)next_arg(); // accepted for compatibility
         } else if (a == "--verify-ref") {
             verify_ref_path = next_arg();
         } else if (a == "--trace-layers") {
@@ -276,6 +317,15 @@ int main(int argc, char** argv) {
             print_usage(argv[0]);
             return 2;
         }
+    }
+
+    if (tp_arg > 0 && static_cast<int>(opts.devices.size()) != tp_arg) {
+        std::fprintf(stderr, "Error: --tp %d does not match device count (%zu)\n", tp_arg, opts.devices.size());
+        return 2;
+    }
+
+    if (serve_mode) {
+        return nvb::run_serve_daemon(serve_cfg);
     }
 
     try {

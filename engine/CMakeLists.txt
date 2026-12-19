@@ -23,6 +23,10 @@ set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -O3 --use_fast_math -lineinfo -Xcompil
 
 add_executable(nvblink_engine
     src/main.cpp
+    src/server.cpp
+    src/server_ipc.cpp
+    src/kv_cache.cpp
+    src/disk_kv.cpp
     src/model.cu
     src/kernels_core.cu
     src/kernels_attn.cu
@@ -55,3 +59,25 @@ target_link_libraries(nvblink_hw_probe PRIVATE
     CUDA::cuda_driver
     Threads::Threads
 )
+
+add_executable(test_kv_cache tests/test_kv_cache.cpp src/kv_cache.cpp)
+target_include_directories(test_kv_cache PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CUDAToolkit_INCLUDE_DIRS}"
+)
+target_compile_options(test_kv_cache PRIVATE -UNDEBUG)
+
+add_executable(test_sampling_math tests/test_sampling_math.cpp)
+target_include_directories(test_sampling_math PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(test_sampling_math PRIVATE -UNDEBUG)
+
+add_executable(test_server_ipc tests/test_server_ipc.cpp src/server_ipc.cpp)
+target_include_directories(test_server_ipc PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(test_server_ipc PRIVATE -UNDEBUG)
+target_link_libraries(test_server_ipc PRIVATE Threads::Threads)
+
+add_executable(test_disk_kv tests/test_disk_kv.cpp src/disk_kv.cpp)
+target_include_directories(test_disk_kv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(test_disk_kv PRIVATE -UNDEBUG)
+target_link_libraries(test_disk_kv PRIVATE Threads::Threads)
+target_link_options(test_disk_kv PRIVATE -Wl,--wrap=open)

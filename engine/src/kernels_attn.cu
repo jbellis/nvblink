@@ -1,4 +1,5 @@
 #include "kernels_attn.cuh"
+#include "fp4_fp8_ptx.cuh"
 
 #include <cmath>
 
@@ -144,7 +145,7 @@ __global__ void commit_sliding_chunk_kernel(
 // via coalesced 64-bit uint2 loads, reducing global K/V HBM reads by 16x.
 constexpr int kTileBK = 16;
 
-__global__ void attn_gqa16_split_kernel(
+[[maybe_unused]] __global__ void attn_gqa16_split_kernel(
     const __half* __restrict__ q,
     bf16* __restrict__ direct_out, // non-null when splits == 1
     const int32_t* __restrict__ slots,
@@ -256,6 +257,49 @@ __global__ void attn_gqa16_split_kernel(
     }
 }
 
+// One warp owns all 16 query heads for a token. Shared tiles are reused by
+// all query warps; split ranges cover their union and each warp applies its mask.
+__device__ __forceinline__ void attn_ld4(uint32_t& a,uint32_t& b,uint32_t& c,uint32_t& d,const void* p) {
+ unsigned x=static_cast<unsigned>(__cvta_generic_to_shared(p));
+ asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];":"=r"(a),"=r"(b),"=r"(c),"=r"(d):"r"(x));
+}
+__device__ __forceinline__ void attn_ld4t(uint32_t& a,uint32_t& b,uint32_t& c,uint32_t& d,const void* p) {
+ unsigned x=static_cast<unsigned>(__cvta_generic_to_shared(p));
+ asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];":"=r"(a),"=r"(b),"=r"(c),"=r"(d):"r"(x));
+}
+template<int BQ>
+__global__ void attn_tensor(const __half* q,bf16* out,const int32_t* slots,const int32_t* positions,int T,int qh,int layer,bool sliding,AttentionCache cache,SlidingChunkBuffer chunk,int splits,float* scratch) {
+ int tid=threadIdx.x, warp=tid/32,lane=tid%32,gid=lane/4,tg=lane%4;
+ int t=blockIdx.x*BQ+warp, first_t=blockIdx.x*BQ, last_t=min(first_t+BQ,T)-1;
+ int kh=blockIdx.y, sp=blockIdx.z, slot=slots[first_t];
+ int p=t<T?positions[t]:positions[last_t];
+ int begin=sliding?max(0,positions[first_t]-kSlidingWindow+1):0;
+ int end=positions[last_t]+1, n=max(0,end-begin);
+ int lo=begin+int((long long)n*sp/splits),hi=begin+int((long long)n*(sp+1)/splits);
+ __shared__ __half sq[BQ][16][128],sk[32][128],sv[32][128];
+ for(int i=tid;i<BQ*16*16;i+=BQ*32){int w=i/256,h=(i/16)%16,c=(i%16)*8;uint4 x=make_uint4(0,0,0,0);if(first_t+w<T)x=*reinterpret_cast<const uint4*>(q+(size_t(first_t+w)*qh+kh*16+h)*128+c);*reinterpret_cast<uint4*>(&sq[w][h][c])=x;}
+ __syncthreads();
+ float o[16][4]={},m[2]={-INFINITY,-INFINITY},l[2]={0,0};
+ for(int base=lo;base<hi;base+=32){
+  for(int i=tid;i<32*16;i+=BQ*32){int row=i/16,c=(i%16)*8,k=base+row;uint4 a=make_uint4(0,0,0,0),b=a;if(k<hi){const __half *pk,*pv;if(sliding&&chunk.k&&k>=chunk.start_pos){size_t off=(size_t(k-chunk.start_pos)*cache.local_kv_heads+kh)*128+c;pk=chunk.k+off;pv=chunk.v+off;}else{const __half* pool=sliding?cache.local_ring:cache.global_pool;pk=pool+cache_row_base(cache,slot,layer,0,k,kh,sliding)+c;pv=pool+cache_row_base(cache,slot,layer,1,k,kh,sliding)+c;}a=*reinterpret_cast<const uint4*>(pk);b=*reinterpret_cast<const uint4*>(pv);}*reinterpret_cast<uint4*>(&sk[row][c])=a;*reinterpret_cast<uint4*>(&sv[row][c])=b;}
+  __syncthreads();
+  for(int tile=0;tile<32;tile+=16){float s[2][4]={};
+   #pragma unroll
+   for(int d=0;d<128;d+=16){uint32_t a0,a1,a2,a3,b0,b1,b2,b3;attn_ld4(a0,a1,a2,a3,&sq[warp][lane%16][d+(lane/16)*8]);attn_ld4(b0,b1,b2,b3,&sk[tile+(lane/16)*8+(lane%8)][d+((lane/8)%2)*8]);mma_f16_m16n8k16(s[0][0],s[0][1],s[0][2],s[0][3],a0,a1,a2,a3,b0,b1,s[0][0],s[0][1],s[0][2],s[0][3]);mma_f16_m16n8k16(s[1][0],s[1][1],s[1][2],s[1][3],a0,a1,a2,a3,b2,b3,s[1][0],s[1][1],s[1][2],s[1][3]);}
+   #pragma unroll
+   for(int row=0;row<2;row++)for(int h=0;h<2;h++)for(int j=0;j<2;j++){int key=base+tile+h*8+tg*2+j,ix=row*2+j;s[h][ix]=(t<T&&key<hi&&key<=p&&(!sliding||p-key<kSlidingWindow))?s[h][ix]*0.08838834764831845f:-INFINITY;}
+   float prob[2][4];
+   #pragma unroll
+   for(int row=0;row<2;row++){int ix=row*2;float rm=fmaxf(fmaxf(s[0][ix],s[0][ix+1]),fmaxf(s[1][ix],s[1][ix+1]));rm=fmaxf(rm,__shfl_xor_sync(0xffffffff,rm,1));rm=fmaxf(rm,__shfl_xor_sync(0xffffffff,rm,2));float ps=0;if(isfinite(rm)){float nm=fmaxf(m[row],rm),alpha=l[row]>0?expf(m[row]-nm):0;l[row]*=alpha;for(int dt=0;dt<16;dt++){o[dt][ix]*=alpha;o[dt][ix+1]*=alpha;}for(int j=0;j<4;j++){prob[row][j]=expf(s[j/2][ix+j%2]-nm);ps+=prob[row][j];}m[row]=nm;}else for(int j=0;j<4;j++)prob[row][j]=0;ps+=__shfl_xor_sync(0xffffffff,ps,1);ps+=__shfl_xor_sync(0xffffffff,ps,2);l[row]+=ps;}
+   uint32_t a0=pack_probs_f16(prob[0][0],prob[0][1]),a1=pack_probs_f16(prob[1][0],prob[1][1]),a2=pack_probs_f16(prob[0][2],prob[0][3]),a3=pack_probs_f16(prob[1][2],prob[1][3]);
+   #pragma unroll
+   for(int d=0;d<16;d+=2){uint32_t b0,b1,b2,b3;attn_ld4t(b0,b1,b2,b3,&sv[tile+lane%16][(d+lane/16)*8]);mma_f16_m16n8k16(o[d][0],o[d][1],o[d][2],o[d][3],a0,a1,a2,a3,b0,b1,o[d][0],o[d][1],o[d][2],o[d][3]);mma_f16_m16n8k16(o[d+1][0],o[d+1][1],o[d+1][2],o[d+1][3],a0,a1,a2,a3,b2,b3,o[d+1][0],o[d+1][1],o[d+1][2],o[d+1][3]);}
+  }
+  __syncthreads();
+ }
+ if(t<T)for(int row=0;row<2;row++){int h=kh*16+gid+row*8,ix=row*2;if(splits==1){for(int d=0;d<16;d++)for(int j=0;j<2;j++)out[(size_t(t)*qh+h)*128+d*8+tg*2+j]=__float2bfloat16_rn(l[row]>0?o[d][ix+j]/l[row]:0);}else{float* dst=scratch+((size_t(t)*qh+h)*splits+sp)*130;if(tg==0){dst[0]=m[row];dst[1]=l[row];}for(int d=0;d<16;d++)for(int j=0;j<2;j++)dst[2+d*8+tg*2+j]=o[d][ix+j];}}
+}
+
 __global__ void attn_merge_kernel(
     const float* __restrict__ scratch,
     bf16* __restrict__ out,
@@ -351,8 +395,11 @@ void launch_attention_gqa16(
     cudaStream_t stream) {
     if (T <= 0 || q_heads <= 0 || num_splits <= 0) return;
     const int kv_heads = q_heads / 16;
-    attn_gqa16_split_kernel<<<dim3(T, kv_heads, num_splits), 512, 0, stream>>>(
-        q, (num_splits == 1 ? out : nullptr), slots, positions, q_heads, layer, sliding, cache, chunk, num_splits, scratch);
+    if (chunk.k && T >= 16) {
+        attn_tensor<4><<<dim3((T+3)/4,kv_heads,num_splits),128,0,stream>>>(q,out,slots,positions,T,q_heads,layer,sliding,cache,chunk,num_splits,scratch);
+    } else {
+        attn_tensor<1><<<dim3(T,kv_heads,num_splits),32,0,stream>>>(q,out,slots,positions,T,q_heads,layer,sliding,cache,chunk,num_splits,scratch);
+    }
     if (num_splits > 1) {
         attn_merge_kernel<<<dim3(T, q_heads), 32, 0, stream>>>(scratch, out, q_heads, num_splits);
     }

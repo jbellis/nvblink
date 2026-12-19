@@ -7,6 +7,7 @@
 #include "kernels_attn.cuh"
 #include "kernels_core.cuh"
 #include "kernels_nvfp4.cuh"
+#include "server.hpp"
 #include "target_kv_layout.hpp"
 #include "weights.hpp"
 
@@ -68,6 +69,8 @@ struct ForwardRequest {
     bool use_sliding_chunk = false;
     int chunk_slot = 0;
     int chunk_start_pos = 0;
+    // Optional per-logit-row sampling parameters (nullptr -> greedy argmax)
+    const ServeSampleParams* sample_params = nullptr;
     // Optional diagnostic outputs (populated on rank 0 / merged across TP2)
     bool return_top10 = false;
     LayerTrace* trace = nullptr;
@@ -125,6 +128,15 @@ struct GlimmerWorker {
     float* d_max_val = nullptr;
     int32_t* d_max_id = nullptr;
     int32_t* d_global_id = nullptr;
+    float* d_topk_vals = nullptr;
+    int32_t* d_topk_ids = nullptr;
+    float* d_global_topk_vals = nullptr;
+    int32_t* d_global_topk_ids = nullptr;
+    float* d_sample_temps = nullptr;
+    float* d_sample_top_ps = nullptr;
+    int32_t* d_sample_top_ks = nullptr;
+    uint64_t* d_sample_seeds = nullptr;
+    uint64_t* d_sample_pos = nullptr;
 
     bf16* d_dequant_scratch = nullptr;
     size_t dequant_scratch_elems = 0;
@@ -183,6 +195,7 @@ public:
     void ensure_slot_blocks(int slot, int seq_len);
 
     ForwardResult forward(const ForwardRequest& req);
+    ForwardResult forward_sample(const ForwardRequest& req, const std::vector<ServeSampleParams>& params);
 
     // Offline helper: prefill prompt in chunks and greedily generate max_new_tokens.
     void generate_greedy(int slot,

@@ -10,4 +10,8 @@ void launch_post_norm_res(bf16* x,const bf16* y,const bf16* post,int T,int H,flo
 void launch_swiglu(const bf16* x,bf16* y,int T,int I,cudaStream_t s);
 void launch_attention_gate(const bf16* qkvg,const bf16* attention,bf16* out,int T,int qdim,int kvdim,cudaStream_t s);
 void launch_logit_softcap_argmax(const bf16* logits,float* max_values,int32_t* ids,float* softcapped,int T,int vocab,int vocab_start,float multiplier,float cap,cudaStream_t s);
+// Candidate arrays are sorted by decreasing score, with token ID as tie breaker.
+void launch_logit_softcap_topk64(const bf16* logits,float* topk_vals,int32_t* topk_ids,int T,int vocab,int vocab_start,float multiplier,float cap,cudaStream_t stream);
+void launch_sample_from_topk(const float* topk_vals,const int32_t* topk_ids,int K,const float* temperatures,const float* top_ps,const int32_t* top_ks,const uint64_t* seeds,const uint64_t* step_pos,int32_t* out_ids,int T,cudaStream_t stream);
+void launch_sample_full_vocab_tp1(const bf16* logits,int T,int vocab,int vocab_start,float multiplier,float cap,const float* temperatures,const float* top_ps,const int32_t* top_ks,const uint64_t* seeds,const uint64_t* step_pos,int32_t* out_ids,cudaStream_t stream);
 }
