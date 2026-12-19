@@ -161,7 +161,12 @@ __device__ __forceinline__ void attn_ld4t(uint32_t& a,uint32_t& b,uint32_t& c,ui
  unsigned x=static_cast<unsigned>(__cvta_generic_to_shared(p));
  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];":"=r"(a),"=r"(b),"=r"(c),"=r"(d):"r"(x));
 }
-constexpr int kTileBK = 16;
+constexpr int kTileBK = 32;
+constexpr float kScaleLog2e = 0.08838834764831845f * 1.4426950408889634f;
+
+__device__ __forceinline__ int swiz_col(int row, int c) {
+    return ((c >> 3) ^ (row & 7)) << 3;
+}
 
 __device__ __forceinline__ void cp_async_cg_16(void* smem_dst, const void* gmem_src, int src_bytes) {
     if (src_bytes == 0) {
@@ -190,62 +195,49 @@ __device__ __forceinline__ void attn_barrier() {
     }
 }
 
-template<int BQ>
-__device__ __forceinline__ void attn_load_tile(
-    __half sk[2][kTileBK][kHeadDim],
-    __half sv[2][kTileBK][kHeadDim],
-    int stage,
+template<int BQ, bool SLIDING, bool IS_V>
+__device__ __forceinline__ void attn_load_half_plane(
+    __half dst[kTileBK][kHeadDim],
     int base,
     int hi,
     int slot,
     int kh,
     int layer,
-    bool sliding,
     AttentionCache cache,
     SlidingChunkBuffer chunk) {
     const int tid = threadIdx.x;
-    if (!sliding) {
+    if constexpr (!SLIDING) {
         const int blk = cache.block_table[size_t(slot) * cache.max_blocks_per_slot + (base >> 5)];
-        const size_t block_base = (size_t(blk) * kNumGlobalLayers + layer) * 2 * kGlobalBlockTokens
-                                  * cache.local_kv_heads * kHeadDim;
-        const size_t in_block = size_t(base & (kGlobalBlockTokens - 1)) * cache.local_kv_heads * kHeadDim + kh * kHeadDim;
-        const __half* k_base_ptr = cache.global_pool + block_base + in_block;
-        const __half* v_base_ptr = k_base_ptr + kGlobalBlockTokens * cache.local_kv_heads * kHeadDim;
+        const size_t block_base = (((size_t(blk) * kNumGlobalLayers + layer) * 2 + (IS_V ? 1 : 0))
+                                   * kGlobalBlockTokens) * cache.local_kv_heads * kHeadDim + kh * kHeadDim;
+        const __half* src = cache.global_pool + block_base;
         for (int i = tid; i < kTileBK * (kHeadDim / 8); i += BQ * 32) {
             const int row = i / (kHeadDim / 8);
             const int c = (i % (kHeadDim / 8)) * 8;
-            const int bytes = base + row < hi ? 16 : 0;
-            const size_t row_off = size_t(row) * cache.local_kv_heads * kHeadDim + c;
-            cp_async_cg_16(&sk[stage][row][c], k_base_ptr + row_off, bytes);
-            cp_async_cg_16(&sv[stage][row][c], v_base_ptr + row_off, bytes);
+            const int row_off = row * cache.local_kv_heads * kHeadDim + c;
+            cp_async_cg_16(&dst[row][swiz_col(row, c)], src + row_off, base + row < hi ? 16 : 0);
         }
-        return;
-    }
-
-    for (int i = tid; i < kTileBK * (kHeadDim / 8); i += BQ * 32) {
-        const int row = i / (kHeadDim / 8);
-        const int c = (i % (kHeadDim / 8)) * 8;
-        const int k = base + row;
-        const __half* pk = cache.local_ring;
-        const __half* pv = cache.local_ring;
-        if (k < hi) {
-            if (chunk.k != nullptr && k >= chunk.start_pos) {
-                const size_t off = (size_t(k - chunk.start_pos) * cache.local_kv_heads + kh) * kHeadDim + c;
-                pk = chunk.k + off;
-                pv = chunk.v + off;
-            } else {
-                pk = cache.local_ring + cache_row_base(cache, slot, layer, 0, k, kh, true) + c;
-                pv = cache.local_ring + cache_row_base(cache, slot, layer, 1, k, kh, true) + c;
+    } else {
+        for (int i = tid; i < kTileBK * (kHeadDim / 8); i += BQ * 32) {
+            const int row = i / (kHeadDim / 8);
+            const int c = (i % (kHeadDim / 8)) * 8;
+            const int k = base + row;
+            const __half* src = cache.local_ring;
+            if (k < hi) {
+                if (chunk.k != nullptr && k >= chunk.start_pos) {
+                    const size_t off = (size_t(k - chunk.start_pos) * cache.local_kv_heads + kh) * kHeadDim + c;
+                    src = (IS_V ? chunk.v : chunk.k) + off;
+                } else {
+                    src = cache.local_ring + cache_row_base(cache, slot, layer, IS_V ? 1 : 0, k, kh, true) + c;
+                }
             }
+            cp_async_cg_16(&dst[row][swiz_col(row, c)], src, k < hi ? 16 : 0);
         }
-        const int bytes = k < hi ? 16 : 0;
-        cp_async_cg_16(&sk[stage][row][c], pk, bytes);
-        cp_async_cg_16(&sv[stage][row][c], pv, bytes);
     }
 }
 
-template<int BQ>
-__global__ void attn_tensor(
+template<int BQ, bool SLIDING>
+__global__ void __maxnreg__(128) attn_tensor(
     const __half* q,
     bf16* out,
     const int32_t* slots,
@@ -270,10 +262,10 @@ __global__ void attn_tensor(
     const int sp = blockIdx.z;
     const int slot = slots[first_t];
     const int p = t < T ? positions[t] : positions[last_t];
-    const int begin = sliding ? max(0, positions[first_t] - kSlidingWindow + 1) : 0;
+    const int begin = SLIDING ? max(0, positions[first_t] - kSlidingWindow + 1) : 0;
     const int end = positions[last_t] + 1;
     int lo, hi;
-    if (sliding) {
+    if constexpr (SLIDING) {
         const int n = max(0, end - begin);
         lo = begin + int((long long)n * sp / splits);
         hi = begin + int((long long)n * (sp + 1) / splits);
@@ -286,8 +278,8 @@ __global__ void attn_tensor(
     }
 
     __shared__ __half sq[BQ][16][128];
-    __shared__ __half sk[2][kTileBK][128];
-    __shared__ __half sv[2][kTileBK][128];
+    __shared__ __half sk[kTileBK][128];
+    __shared__ __half sv[kTileBK][128];
     for (int i = tid; i < BQ * 16 * 16; i += BQ * 32) {
         const int w = i / 256;
         const int h = (i / 16) % 16;
@@ -296,64 +288,88 @@ __global__ void attn_tensor(
         if (first_t + w < T) {
             x = *reinterpret_cast<const uint4*>(q + (size_t(first_t + w) * qh + kh * 16 + h) * 128 + c);
         }
-        *reinterpret_cast<uint4*>(&sq[w][h][c]) = x;
+        *reinterpret_cast<uint4*>(&sq[w][h][swiz_col(h, c)]) = x;
     }
 
     float o[16][4] = {};
     float m[2] = {-INFINITY, -INFINITY};
     float l[2] = {0.0f, 0.0f};
     if (lo < hi) {
-        attn_load_tile<BQ>(sk, sv, 0, lo, hi, slot, kh, layer, sliding, cache, chunk);
+        attn_load_half_plane<BQ, SLIDING, false>(sk, lo, hi, slot, kh, layer, cache, chunk);
         cp_async_commit();
     }
-    int stage = 0;
     for (int base = lo; base < hi; base += kTileBK) {
-        const int next_base = base + kTileBK;
-        if (next_base < hi) {
-            attn_load_tile<BQ>(sk, sv, stage ^ 1, next_base, hi, slot, kh, layer, sliding, cache, chunk);
-            cp_async_commit();
-            cp_async_wait<1>();
-        } else {
-            cp_async_wait<0>();
-        }
+        attn_load_half_plane<BQ, SLIDING, true>(sv, base, hi, slot, kh, layer, cache, chunk);
+        cp_async_commit();
+        cp_async_wait<1>();
         attn_barrier<BQ>();
 
-        float s[2][4] = {};
-        #pragma unroll
+        float s[4][4] = {};
+        #pragma unroll 1
         for (int d = 0; d < 128; d += 16) {
-            uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
-            attn_ld4(a0, a1, a2, a3, &sq[warp][lane % 16][d + (lane / 16) * 8]);
-            attn_ld4(b0, b1, b2, b3, &sk[stage][(lane / 16) * 8 + (lane % 8)][d + ((lane / 8) % 2) * 8]);
+            uint32_t a0, a1, a2, a3;
+            const int qrow = lane & 15;
+            attn_ld4(a0, a1, a2, a3, &sq[warp][qrow][swiz_col(qrow, d + (lane >> 4) * 8)]);
+            uint32_t b0, b1, b2, b3;
+            const int krow0 = (lane >> 4) * 8 + (lane & 7);
+            const int kc = d + ((lane >> 3) & 1) * 8;
+            attn_ld4(b0, b1, b2, b3, &sk[krow0][swiz_col(krow0, kc)]);
             mma_f16_m16n8k16(s[0][0], s[0][1], s[0][2], s[0][3], a0, a1, a2, a3, b0, b1,
                              s[0][0], s[0][1], s[0][2], s[0][3]);
             mma_f16_m16n8k16(s[1][0], s[1][1], s[1][2], s[1][3], a0, a1, a2, a3, b2, b3,
                              s[1][0], s[1][1], s[1][2], s[1][3]);
+            const int krow1 = 16 + krow0;
+            attn_ld4(b0, b1, b2, b3, &sk[krow1][swiz_col(krow1, kc)]);
+            mma_f16_m16n8k16(s[2][0], s[2][1], s[2][2], s[2][3], a0, a1, a2, a3, b0, b1,
+                             s[2][0], s[2][1], s[2][2], s[2][3]);
+            mma_f16_m16n8k16(s[3][0], s[3][1], s[3][2], s[3][3], a0, a1, a2, a3, b2, b3,
+                             s[3][0], s[3][1], s[3][2], s[3][3]);
         }
-        #pragma unroll
-        for (int row = 0; row < 2; ++row) {
+
+        attn_barrier<BQ>();
+        if (base + kTileBK < hi) {
+            attn_load_half_plane<BQ, SLIDING, false>(sk, base + kTileBK, hi, slot, kh, layer, cache, chunk);
+            cp_async_commit();
+        }
+        const bool full_valid = t < T && base + 31 < hi && base + 31 <= p
+                                && (!SLIDING || p - base < kSlidingWindow);
+        if (__builtin_expect(full_valid, true)) {
             #pragma unroll
-            for (int h = 0; h < 2; ++h) {
+            for (int h = 0; h < 4; ++h) {
                 #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const int key = base + h * 8 + tg * 2 + j;
-                    const int ix = row * 2 + j;
-                    s[h][ix] = (t < T && key < hi && key <= p && (!sliding || p - key < kSlidingWindow))
-                               ? s[h][ix] * 0.08838834764831845f : -INFINITY;
+                for (int ix = 0; ix < 4; ++ix) s[h][ix] *= kScaleLog2e;
+            }
+        } else {
+            #pragma unroll
+            for (int row = 0; row < 2; ++row) {
+                #pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int key = base + h * 8 + tg * 2 + j;
+                        const int ix = row * 2 + j;
+                        s[h][ix] = (t < T && key < hi && key <= p && (!SLIDING || p - key < kSlidingWindow))
+                                   ? s[h][ix] * kScaleLog2e : -INFINITY;
+                    }
                 }
             }
         }
 
-        float prob[2][4];
+        uint32_t p_f16[2][4];
         #pragma unroll
         for (int row = 0; row < 2; ++row) {
             const int ix = row * 2;
-            float rm = fmaxf(fmaxf(s[0][ix], s[0][ix + 1]), fmaxf(s[1][ix], s[1][ix + 1]));
+            float rm = fmaxf(s[0][ix], s[0][ix + 1]);
+            #pragma unroll
+            for (int h = 1; h < 4; ++h) {
+                rm = fmaxf(rm, fmaxf(s[h][ix], s[h][ix + 1]));
+            }
             rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 1));
             rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 2));
             float ps = 0.0f;
             if (isfinite(rm)) {
                 const float nm = fmaxf(m[row], rm);
-                const float alpha = l[row] > 0.0f ? expf(m[row] - nm) : 0.0f;
+                const float alpha = l[row] > 0.0f ? exp2f(m[row] - nm) : 0.0f;
                 l[row] *= alpha;
                 #pragma unroll
                 for (int dt = 0; dt < 16; ++dt) {
@@ -361,34 +377,47 @@ __global__ void attn_tensor(
                     o[dt][ix + 1] *= alpha;
                 }
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    prob[row][j] = expf(s[j / 2][ix + j % 2] - nm);
-                    ps += prob[row][j];
+                for (int h = 0; h < 4; ++h) {
+                    const float p0 = exp2f(s[h][ix] - nm);
+                    const float p1 = exp2f(s[h][ix + 1] - nm);
+                    p_f16[row][h] = pack_probs_f16(p0, p1);
+                    ps += p0 + p1;
                 }
                 m[row] = nm;
             } else {
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) prob[row][j] = 0.0f;
+                for (int h = 0; h < 4; ++h) p_f16[row][h] = 0;
             }
             ps += __shfl_xor_sync(0xffffffff, ps, 1);
             ps += __shfl_xor_sync(0xffffffff, ps, 2);
             l[row] += ps;
         }
-        const uint32_t a0 = pack_probs_f16(prob[0][0], prob[0][1]);
-        const uint32_t a1 = pack_probs_f16(prob[1][0], prob[1][1]);
-        const uint32_t a2 = pack_probs_f16(prob[0][2], prob[0][3]);
-        const uint32_t a3 = pack_probs_f16(prob[1][2], prob[1][3]);
-        #pragma unroll
-        for (int d = 0; d < 16; d += 2) {
-            uint32_t b0, b1, b2, b3;
-            attn_ld4t(b0, b1, b2, b3, &sv[stage][lane % 16][(d + lane / 16) * 8]);
-            mma_f16_m16n8k16(o[d][0], o[d][1], o[d][2], o[d][3], a0, a1, a2, a3, b0, b1,
-                             o[d][0], o[d][1], o[d][2], o[d][3]);
-            mma_f16_m16n8k16(o[d + 1][0], o[d + 1][1], o[d + 1][2], o[d + 1][3], a0, a1, a2, a3, b2, b3,
-                             o[d + 1][0], o[d + 1][1], o[d + 1][2], o[d + 1][3]);
+
+        if (base + kTileBK < hi) {
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
         }
         attn_barrier<BQ>();
-        stage ^= 1;
+
+        #pragma unroll
+        for (int tile = 0; tile < 2; ++tile) {
+            const uint32_t a0 = p_f16[0][tile * 2];
+            const uint32_t a1 = p_f16[1][tile * 2];
+            const uint32_t a2 = p_f16[0][tile * 2 + 1];
+            const uint32_t a3 = p_f16[1][tile * 2 + 1];
+            #pragma unroll
+            for (int d = 0; d < 16; d += 2) {
+                uint32_t b0, b1, b2, b3;
+                const int vrow = tile * 16 + (lane & 15);
+                attn_ld4t(b0, b1, b2, b3, &sv[vrow][swiz_col(vrow, (d + (lane >> 4)) * 8)]);
+                mma_f16_m16n8k16(o[d][0], o[d][1], o[d][2], o[d][3], a0, a1, a2, a3, b0, b1,
+                                 o[d][0], o[d][1], o[d][2], o[d][3]);
+                mma_f16_m16n8k16(o[d + 1][0], o[d + 1][1], o[d + 1][2], o[d + 1][3], a0, a1, a2, a3, b2, b3,
+                                 o[d + 1][0], o[d + 1][1], o[d + 1][2], o[d + 1][3]);
+            }
+        }
+        attn_barrier<BQ>();
     }
 
     if (t < T) {
@@ -408,7 +437,7 @@ __global__ void attn_tensor(
             } else {
                 float* dst = scratch + ((size_t(t) * qh + h) * splits + sp) * 130;
                 if (tg == 0) {
-                    dst[0] = m[row];
+                    dst[0] = m[row] * 0.6931471805599453f;
                     dst[1] = l[row];
                 }
                 #pragma unroll
@@ -518,14 +547,29 @@ void launch_attention_gqa16(
     if (T <= 0 || q_heads <= 0 || num_splits <= 0) return;
     const int kv_heads = q_heads / 16;
     if (group_bq == 8) {
-        attn_tensor<8><<<dim3((T + 7) / 8, kv_heads, num_splits), 256, 0, stream>>>(
-            q, out, slots, positions, T, q_heads, layer, sliding, cache, chunk, num_splits, scratch);
+        if (sliding) {
+            attn_tensor<8, true><<<dim3((T + 7) / 8, kv_heads, num_splits), 256, 0, stream>>>(
+                q, out, slots, positions, T, q_heads, layer, sliding, cache, chunk, num_splits, scratch);
+        } else {
+            attn_tensor<8, false><<<dim3((T + 7) / 8, kv_heads, num_splits), 256, 0, stream>>>(
+                q, out, slots, positions, T, q_heads, layer, sliding, cache, chunk, num_splits, scratch);
+        }
     } else if (group_bq == 4) {
-        attn_tensor<4><<<dim3((T + 3) / 4, kv_heads, num_splits), 128, 0, stream>>>(
-            q, out, slots, positions, T, q_heads, layer, sliding, cache, chunk, num_splits, scratch);
+        if (sliding) {
+            attn_tensor<4, true><<<dim3((T + 3) / 4, kv_heads, num_splits), 128, 0, stream>>>(
+                q, out, slots, positions, T, q_heads, layer, sliding, cache, chunk, num_splits, scratch);
+        } else {
+            attn_tensor<4, false><<<dim3((T + 3) / 4, kv_heads, num_splits), 128, 0, stream>>>(
+                q, out, slots, positions, T, q_heads, layer, sliding, cache, chunk, num_splits, scratch);
+        }
     } else {
-        attn_tensor<1><<<dim3(T, kv_heads, num_splits), 32, 0, stream>>>(
-            q, out, slots, positions, T, q_heads, layer, sliding, cache, chunk, num_splits, scratch);
+        if (sliding) {
+            attn_tensor<1, true><<<dim3(T, kv_heads, num_splits), 32, 0, stream>>>(
+                q, out, slots, positions, T, q_heads, layer, sliding, cache, chunk, num_splits, scratch);
+        } else {
+            attn_tensor<1, false><<<dim3(T, kv_heads, num_splits), 32, 0, stream>>>(
+                q, out, slots, positions, T, q_heads, layer, sliding, cache, chunk, num_splits, scratch);
+        }
     }
     if (num_splits > 1) {
         attn_merge_kernel<<<dim3(T, q_heads), 32, 0, stream>>>(scratch, out, q_heads, num_splits);
