@@ -45,6 +45,7 @@ Exact apples-to-apples comparison on `bench/bench_agents_89.py` (all topologies:
 | **4-GPU Hetero Auto (`--replicas auto`)** | **All 4 GPUs (`1\|3\|0,2`)** | **117.21** | **69.1s** | **16,962 tok/s** | **320.0 tok/s** | **6.5s / 49.3s** | **6.05** | **6.06×** |
 
 - Adding the Ada 4000 + A4000 INT4 W4A8 replica (`0,2`) on top of 2× Blackwell DP adds **+5.5% throughput** (`2.05×` single Blackwell) and cuts **median TTFT by 28%** (`9.0s → 6.5s`).
+- See [docs/autoresearch.md](docs/autoresearch.md) for the complete 25-experiment optimization record, including discarded experiments, failure postmortems, and `nsys` profile evolution.
 
 ### Single-Stream Long-Context & Golden Parity
 
