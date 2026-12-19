@@ -295,7 +295,10 @@ int run_serve_daemon(const ServeConfig& sc) {
                 const int df_win_start = std::max(0, int(prefill->target.size()) - kSlidingWindow);
                 const bool need_cap = engine.has_dflash2() && (prefill->pos + take > df_win_start);
                 ForwardRequest req;req.token_ids=prefill->target.data()+prefill->pos;req.slots=slots.data();req.positions=positions.data();req.T=take;req.use_sliding_chunk=true;req.chunk_slot=prefill->slot;req.chunk_start_pos=prefill->pos;req.capture_dflash_feats=need_cap;
-                auto start=Clock::now();auto result=engine.forward_sample(req,{sample(prefill,uint64_t(prefill->pos+take))});
+                const bool is_last_chunk=(prefill->pos+take==int(prefill->target.size()));
+                auto start=Clock::now();ForwardResult result;
+                if(is_last_chunk)result=engine.forward_sample(req,{sample(prefill,uint64_t(prefill->pos+take))});
+                else{req.num_logits=0;engine.forward(req);}
                 if(need_cap){int cap_T=std::min(take,engine.worker(0).max_capture_T);int cap_start=prefill->pos+(take-cap_T);engine.dflash2_ingest(prefill->slot,cap_start,cap_T,0);prefill->draft_ctx_len=prefill->pos+take;}
                 prefill->prefill_s+=seconds(start,Clock::now());
                 prefill->committed.insert(prefill->committed.end(),prefill->target.begin()+prefill->pos,prefill->target.begin()+prefill->pos+take);prefill->pos+=take;

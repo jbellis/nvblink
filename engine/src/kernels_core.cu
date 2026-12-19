@@ -14,35 +14,171 @@ __device__ float block_sum(float v) {
  if(warp==0) { for(int d=16;d;d>>=1) sum+=__shfl_down_sync(0xffffffff,sum,d); if(!lane) partial[0]=sum; }
  __syncthreads(); float result=partial[0]; __syncthreads(); return result;
 }
-__global__ void norm_kernel(const bf16* x,const bf16* w,bf16* y,int H,float eps,bool centered) {
- size_t base=size_t(blockIdx.x)*H; float sum=0;
+__device__ __forceinline__ void block_amax(float v,uint32_t* d_amax_u32) {
+ #pragma unroll
+ for(int offset=16;offset>0;offset>>=1)v=fmaxf(v,__shfl_xor_sync(0xffffffffu,v,offset));
+ __shared__ float partial[8];
+ if((threadIdx.x&31)==0)partial[threadIdx.x>>5]=v;
+ __syncthreads();
+ if(threadIdx.x==0){
+  #pragma unroll
+  for(int i=1;i<8;++i)v=fmaxf(v,partial[i]);
+  atomicMax(d_amax_u32,__float_as_uint(v));
+ }
+}
+__device__ __forceinline__ void track_amax(bf16 v,float& amax) {
+ float a=fabsf(__bfloat162float(v));
+ if(isfinite(a))amax=fmaxf(amax,a);
+}
+template<bool TRACK_AMAX>
+__global__ void __launch_bounds__(256) norm_kernel(const bf16* x,const bf16* w,bf16* y,int H,float eps,bool centered,uint32_t* d_amax_u32) {
+ size_t base=size_t(blockIdx.x)*H;float sum=0,amax=0;
  for(int j=threadIdx.x;j<H;j+=256){float z=__bfloat162float(x[base+j]);sum+=z*z;}
  float inv=rsqrtf(block_sum(sum)/H+eps);
- for(int j=threadIdx.x;j<H;j+=256){float scale=w?__bfloat162float(w[j])+(centered?1.f:0.f):1.f;y[base+j]=__float2bfloat16_rn(__bfloat162float(x[base+j])*inv*scale);}
+ for(int j=threadIdx.x;j<H;j+=256){
+  float scale=w?__bfloat162float(w[j])+(centered?1.f:0.f):1.f;
+  bf16 o=__float2bfloat16_rn(__bfloat162float(x[base+j])*inv*scale);
+  y[base+j]=o;
+  if constexpr(TRACK_AMAX)track_amax(o,amax);
+ }
+ if constexpr(TRACK_AMAX)block_amax(amax,d_amax_u32);
 }
-__global__ void norm_vec(const bf16* x,const bf16* w,bf16* y,int H,float eps,bool centered) {
- size_t base=size_t(blockIdx.x)*H;float sum=0;
- for(int j=threadIdx.x*8;j<H;j+=2048){uint4 p=*reinterpret_cast<const uint4*>(x+base+j);const bf16* v=reinterpret_cast<const bf16*>(&p);for(int k=0;k<8;k++){float z=__bfloat162float(v[k]);sum+=z*z;}}
+template<bool TRACK_AMAX>
+__global__ void __launch_bounds__(256) norm_vec(const bf16* x,const bf16* w,bf16* y,int H,float eps,bool centered,uint32_t* d_amax_u32) {
+ size_t base=size_t(blockIdx.x)*H;float sum=0,amax=0;
+ uint4 buf[4];
+ #pragma unroll
+ for(int idx=0;idx<4;++idx){
+  int j=(threadIdx.x+idx*256)*8;
+  if(j<H){
+   buf[idx]=*reinterpret_cast<const uint4*>(x+base+j);
+   const bf16* v=reinterpret_cast<const bf16*>(&buf[idx]);
+   #pragma unroll
+   for(int k=0;k<8;k++){float z=__bfloat162float(v[k]);sum+=z*z;}
+  }
+ }
  float inv=rsqrtf(block_sum(sum)/H+eps);
- for(int j=threadIdx.x*8;j<H;j+=2048){uint4 p=*reinterpret_cast<const uint4*>(x+base+j),g{},o; if(w)g=*reinterpret_cast<const uint4*>(w+j);const bf16 *v=reinterpret_cast<const bf16*>(&p),*ww=reinterpret_cast<const bf16*>(&g);bf16* dst=reinterpret_cast<bf16*>(&o);for(int k=0;k<8;k++)dst[k]=__float2bfloat16_rn(__bfloat162float(v[k])*inv*(w?__bfloat162float(ww[k])+(centered?1.f:0.f):1.f));*reinterpret_cast<uint4*>(y+base+j)=o;}
+ #pragma unroll
+ for(int idx=0;idx<4;++idx){
+  int j=(threadIdx.x+idx*256)*8;
+  if(j<H){
+   uint4 g{},o;
+   if(w)g=*reinterpret_cast<const uint4*>(w+j);
+   const bf16* v=reinterpret_cast<const bf16*>(&buf[idx]);
+   const bf16* ww=reinterpret_cast<const bf16*>(&g);
+   bf16* dst=reinterpret_cast<bf16*>(&o);
+   #pragma unroll
+   for(int k=0;k<8;k++){
+    dst[k]=__float2bfloat16_rn(__bfloat162float(v[k])*inv*(w?__bfloat162float(ww[k])+(centered?1.f:0.f):1.f));
+    if constexpr(TRACK_AMAX)track_amax(dst[k],amax);
+   }
+   *reinterpret_cast<uint4*>(y+base+j)=o;
+  }
+ }
+ if constexpr(TRACK_AMAX)block_amax(amax,d_amax_u32);
 }
-__global__ void post_vec(bf16* x,const bf16* y,const bf16* post,const bf16* pre,bf16* h,int H,float ep,float en) {
- size_t base=size_t(blockIdx.x)*H;float sum=0;
- for(int j=threadIdx.x*8;j<H;j+=2048){uint4 p=*reinterpret_cast<const uint4*>(y+base+j);const bf16* v=reinterpret_cast<const bf16*>(&p);for(int k=0;k<8;k++){float z=__bfloat162float(v[k]);sum+=z*z;}}
+template<bool TRACK_AMAX>
+__global__ void __launch_bounds__(256) post_vec(bf16* x,const bf16* y,const bf16* post,const bf16* pre,bf16* h,int H,float ep,float en,uint32_t* d_amax_u32) {
+ size_t base=size_t(blockIdx.x)*H;float sum=0,amax=0;
+ uint4 buf[4];
+ #pragma unroll
+ for(int idx=0;idx<4;++idx){
+  int j=(threadIdx.x+idx*256)*8;
+  if(j<H){
+   buf[idx]=*reinterpret_cast<const uint4*>(y+base+j);
+   const bf16* v=reinterpret_cast<const bf16*>(&buf[idx]);
+   #pragma unroll
+   for(int k=0;k<8;k++){float z=__bfloat162float(v[k]);sum+=z*z;}
+  }
+ }
  float inv=rsqrtf(block_sum(sum)/H+ep),sum2=0;
- for(int j=threadIdx.x*8;j<H;j+=2048){uint4 a=*reinterpret_cast<const uint4*>(x+base+j),b=*reinterpret_cast<const uint4*>(y+base+j),p=*reinterpret_cast<const uint4*>(post+j),o;const bf16 *av=reinterpret_cast<const bf16*>(&a),*bv=reinterpret_cast<const bf16*>(&b),*pv=reinterpret_cast<const bf16*>(&p);bf16* dst=reinterpret_cast<bf16*>(&o);for(int k=0;k<8;k++){bf16 z=__float2bfloat16_rn(__bfloat162float(bv[k])*inv*(1.f+__bfloat162float(pv[k])));dst[k]=__float2bfloat16_rn(__bfloat162float(av[k])+__bfloat162float(z));float v=__bfloat162float(dst[k]);sum2+=v*v;}*reinterpret_cast<uint4*>(x+base+j)=o;}
- if(h){float r=rsqrtf(block_sum(sum2)/H+en);for(int j=threadIdx.x*8;j<H;j+=2048){uint4 a=*reinterpret_cast<const uint4*>(x+base+j),b=*reinterpret_cast<const uint4*>(pre+j),o;const bf16 *av=reinterpret_cast<const bf16*>(&a),*bv=reinterpret_cast<const bf16*>(&b);bf16* dst=reinterpret_cast<bf16*>(&o);for(int k=0;k<8;k++)dst[k]=__float2bfloat16_rn(__bfloat162float(av[k])*r*(1.f+__bfloat162float(bv[k])));*reinterpret_cast<uint4*>(h+base+j)=o;}}
+ #pragma unroll
+ for(int idx=0;idx<4;++idx){
+  int j=(threadIdx.x+idx*256)*8;
+  if(j<H){
+   uint4 a=*reinterpret_cast<const uint4*>(x+base+j);
+   uint4 p=*reinterpret_cast<const uint4*>(post+j),o;
+   const bf16* av=reinterpret_cast<const bf16*>(&a);
+   const bf16* bv=reinterpret_cast<const bf16*>(&buf[idx]);
+   const bf16* pv=reinterpret_cast<const bf16*>(&p);
+   bf16* dst=reinterpret_cast<bf16*>(&o);
+   #pragma unroll
+   for(int k=0;k<8;k++){
+    bf16 z=__float2bfloat16_rn(__bfloat162float(bv[k])*inv*(1.f+__bfloat162float(pv[k])));
+    dst[k]=__float2bfloat16_rn(__bfloat162float(av[k])+__bfloat162float(z));
+    float v=__bfloat162float(dst[k]);sum2+=v*v;
+   }
+   *reinterpret_cast<uint4*>(x+base+j)=o;
+   buf[idx]=o;
+  }
+ }
+ if(h){
+  float r=rsqrtf(block_sum(sum2)/H+en);
+  #pragma unroll
+  for(int idx=0;idx<4;++idx){
+   int j=(threadIdx.x+idx*256)*8;
+   if(j<H){
+    uint4 b=*reinterpret_cast<const uint4*>(pre+j),o;
+    const bf16* av=reinterpret_cast<const bf16*>(&buf[idx]);
+    const bf16* bv=reinterpret_cast<const bf16*>(&b);
+    bf16* dst=reinterpret_cast<bf16*>(&o);
+    #pragma unroll
+    for(int k=0;k<8;k++){
+     dst[k]=__float2bfloat16_rn(__bfloat162float(av[k])*r*(1.f+__bfloat162float(bv[k])));
+     if constexpr(TRACK_AMAX)track_amax(dst[k],amax);
+    }
+    *reinterpret_cast<uint4*>(h+base+j)=o;
+   }
+  }
+ }
+ if constexpr(TRACK_AMAX)block_amax(amax,d_amax_u32);
 }
-void launch_rmsnorm(const bf16* x,const bf16* w,bf16* y,int T,int H,float e,bool c,cudaStream_t s){if(T>0){if(H%8==0 && ((uintptr_t(x)|uintptr_t(w)|uintptr_t(y))&15)==0)norm_vec<<<T,256,0,s>>>(x,w,y,H,e,c);else norm_kernel<<<T,256,0,s>>>(x,w,y,H,e,c);}}
-__global__ void post_kernel(bf16* x,const bf16* y,const bf16* post,const bf16* pre,bf16* h,int H,float ep,float en) {
- size_t base=size_t(blockIdx.x)*H; float sum=0;
+void launch_rmsnorm(const bf16* x,const bf16* w,bf16* y,int T,int H,float e,bool c,cudaStream_t s,uint32_t* d_amax_u32){
+ if(T>0){
+  bool vec=H<=8192&&H%8==0&&((uintptr_t(x)|uintptr_t(w)|uintptr_t(y))&15)==0;
+  if(d_amax_u32){
+   if(vec)norm_vec<true><<<T,256,0,s>>>(x,w,y,H,e,c,d_amax_u32);
+   else norm_kernel<true><<<T,256,0,s>>>(x,w,y,H,e,c,d_amax_u32);
+  }else{
+   if(vec)norm_vec<false><<<T,256,0,s>>>(x,w,y,H,e,c,nullptr);
+   else norm_kernel<false><<<T,256,0,s>>>(x,w,y,H,e,c,nullptr);
+  }
+ }
+}
+template<bool TRACK_AMAX>
+__global__ void __launch_bounds__(256) post_kernel(bf16* x,const bf16* y,const bf16* post,const bf16* pre,bf16* h,int H,float ep,float en,uint32_t* d_amax_u32) {
+ size_t base=size_t(blockIdx.x)*H;float sum=0,amax=0;
  for(int j=threadIdx.x;j<H;j+=256){float v=__bfloat162float(y[base+j]);sum+=v*v;}
- float inv=rsqrtf(block_sum(sum)/H+ep); float sum2=0;
+ float inv=rsqrtf(block_sum(sum)/H+ep);float sum2=0;
  for(int j=threadIdx.x;j<H;j+=256){bf16 norm=__float2bfloat16_rn(__bfloat162float(y[base+j])*inv*(1.f+__bfloat162float(post[j])));bf16 z=__float2bfloat16_rn(__bfloat162float(x[base+j])+__bfloat162float(norm));x[base+j]=z;float v=__bfloat162float(z);sum2+=v*v;}
- if(h){float r=rsqrtf(block_sum(sum2)/H+en);for(int j=threadIdx.x;j<H;j+=256)h[base+j]=__float2bfloat16_rn(__bfloat162float(x[base+j])*r*(1.f+__bfloat162float(pre[j])));}
+ if(h){
+  float r=rsqrtf(block_sum(sum2)/H+en);
+  for(int j=threadIdx.x;j<H;j+=256){
+   bf16 o=__float2bfloat16_rn(__bfloat162float(x[base+j])*r*(1.f+__bfloat162float(pre[j])));
+   h[base+j]=o;
+   if constexpr(TRACK_AMAX)track_amax(o,amax);
+  }
+ }
+ if constexpr(TRACK_AMAX)block_amax(amax,d_amax_u32);
 }
-void launch_post_norm_res_pre_norm(bf16* x,const bf16* y,const bf16* p,const bf16* n,bf16* h,int T,int H,float ep,float en,cudaStream_t s){if(T>0){if(H%8==0 && ((uintptr_t(x)|uintptr_t(y)|uintptr_t(p)|uintptr_t(n)|uintptr_t(h))&15)==0)post_vec<<<T,256,0,s>>>(x,y,p,n,h,H,ep,en);else post_kernel<<<T,256,0,s>>>(x,y,p,n,h,H,ep,en);}}
-void launch_post_norm_res(bf16* x,const bf16* y,const bf16* p,int T,int H,float e,cudaStream_t s){if(T>0){if(H%8==0 && ((uintptr_t(x)|uintptr_t(y)|uintptr_t(p))&15)==0)post_vec<<<T,256,0,s>>>(x,y,p,nullptr,nullptr,H,e,0);else post_kernel<<<T,256,0,s>>>(x,y,p,nullptr,nullptr,H,e,0);}}
+void launch_post_norm_res_pre_norm(bf16* x,const bf16* y,const bf16* p,const bf16* n,bf16* h,int T,int H,float ep,float en,cudaStream_t s,uint32_t* d_amax_u32){
+ if(T>0){
+  bool vec=H<=8192&&H%8==0&&((uintptr_t(x)|uintptr_t(y)|uintptr_t(p)|uintptr_t(n)|uintptr_t(h))&15)==0;
+  if(d_amax_u32){
+   if(vec)post_vec<true><<<T,256,0,s>>>(x,y,p,n,h,H,ep,en,d_amax_u32);
+   else post_kernel<true><<<T,256,0,s>>>(x,y,p,n,h,H,ep,en,d_amax_u32);
+  }else{
+   if(vec)post_vec<false><<<T,256,0,s>>>(x,y,p,n,h,H,ep,en,nullptr);
+   else post_kernel<false><<<T,256,0,s>>>(x,y,p,n,h,H,ep,en,nullptr);
+  }
+ }
+}
+void launch_post_norm_res(bf16* x,const bf16* y,const bf16* p,int T,int H,float e,cudaStream_t s){
+ if(T>0){
+  if(H<=8192&&H%8==0&&((uintptr_t(x)|uintptr_t(y)|uintptr_t(p))&15)==0)post_vec<false><<<T,256,0,s>>>(x,y,p,nullptr,nullptr,H,e,0,nullptr);
+  else post_kernel<false><<<T,256,0,s>>>(x,y,p,nullptr,nullptr,H,e,0,nullptr);
+ }
+}
 __global__ void swiglu_kernel(const bf16* x,bf16* y,int I,size_t n){size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i<n){size_t t=i/I,j=i%I;float a=__bfloat162float(x[t*2*I+j]),b=__bfloat162float(x[t*2*I+I+j]);y[i]=__float2bfloat16_rn((a/(1.f+expf(-a)))*b);}}
 // A row and both halves start on a 16-byte boundary when I is divisible by 8.
 __global__ void swiglu_vec_kernel(const bf16* x,bf16* y,int I,size_t n) {
@@ -59,21 +195,48 @@ __global__ void swiglu_vec_kernel(const bf16* x,bf16* y,int I,size_t n) {
  *reinterpret_cast<uint4*>(y+i)=op;
 }
 void launch_swiglu(const bf16* x,bf16* y,int T,int I,cudaStream_t s){size_t n=size_t(T)*I;if(n){if(I%8==0 && ((uintptr_t(x)|uintptr_t(y))&15)==0)swiglu_vec_kernel<<<(n/8+255)/256,256,0,s>>>(x,y,I,n);else swiglu_kernel<<<(n+255)/256,256,0,s>>>(x,y,I,n);}}
-__global__ void gate_kernel(const bf16* q,const bf16* a,bf16* o,int qd,int kd,size_t n){size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i<n){size_t t=i/qd,j=i%qd;float g=__bfloat162float(q[t*(2*qd+2*kd)+qd+2*kd+j]);o[i]=__float2bfloat16_rn(__bfloat162float(a[i])/(1.f+expf(-g)));}}
-__global__ void gate_vec_kernel(const bf16* q,const bf16* a,bf16* o,int qd,int kd,size_t n) {
- size_t v=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
- if(v>=n/8) return;
- size_t i=v*8,t=i/qd,j=i%qd;
- uint4 gp=*reinterpret_cast<const uint4*>(q+t*(2*qd+2*kd)+qd+2*kd+j);
- uint4 ap=*reinterpret_cast<const uint4*>(a+i),op;
- const bf16* g=reinterpret_cast<const bf16*>(&gp);
- const bf16* av=reinterpret_cast<const bf16*>(&ap);
- bf16* dst=reinterpret_cast<bf16*>(&op);
- #pragma unroll
- for(int k=0;k<8;k++)dst[k]=__float2bfloat16_rn(__bfloat162float(av[k])/(1.f+expf(-__bfloat162float(g[k]))));
- *reinterpret_cast<uint4*>(o+i)=op;
+template<bool TRACK_AMAX>
+__global__ void __launch_bounds__(256) gate_kernel(const bf16* q,const bf16* a,bf16* o,int qd,int kd,size_t n,uint32_t* d_amax_u32){
+ size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;float amax=0;
+ if(i<n){
+  size_t t=i/qd,j=i%qd;float g=__bfloat162float(q[t*(2*qd+2*kd)+qd+2*kd+j]);
+  bf16 out=__float2bfloat16_rn(__bfloat162float(a[i])/(1.f+expf(-g)));o[i]=out;
+  if constexpr(TRACK_AMAX)track_amax(out,amax);
+ }
+ if constexpr(TRACK_AMAX)block_amax(amax,d_amax_u32);
 }
-void launch_attention_gate(const bf16* q,const bf16* a,bf16* o,int T,int qd,int kd,cudaStream_t s){size_t n=size_t(T)*qd;if(n){if(qd%8==0 && kd%4==0 && ((uintptr_t(q)|uintptr_t(a)|uintptr_t(o))&15)==0)gate_vec_kernel<<<(n/8+255)/256,256,0,s>>>(q,a,o,qd,kd,n);else gate_kernel<<<(n+255)/256,256,0,s>>>(q,a,o,qd,kd,n);}}
+template<bool TRACK_AMAX>
+__global__ void __launch_bounds__(256) gate_vec_kernel(const bf16* q,const bf16* a,bf16* o,int qd,int kd,size_t n,uint32_t* d_amax_u32) {
+ size_t v=size_t(blockIdx.x)*blockDim.x+threadIdx.x;float amax=0;
+ if(v<n/8){
+  size_t i=v*8,t=i/qd,j=i%qd;
+  uint4 gp=*reinterpret_cast<const uint4*>(q+t*(2*qd+2*kd)+qd+2*kd+j);
+  uint4 ap=*reinterpret_cast<const uint4*>(a+i),op;
+  const bf16* g=reinterpret_cast<const bf16*>(&gp);
+  const bf16* av=reinterpret_cast<const bf16*>(&ap);
+  bf16* dst=reinterpret_cast<bf16*>(&op);
+  #pragma unroll
+  for(int k=0;k<8;k++){
+   dst[k]=__float2bfloat16_rn(__bfloat162float(av[k])/(1.f+expf(-__bfloat162float(g[k]))));
+   if constexpr(TRACK_AMAX)track_amax(dst[k],amax);
+  }
+  *reinterpret_cast<uint4*>(o+i)=op;
+ }
+ if constexpr(TRACK_AMAX)block_amax(amax,d_amax_u32);
+}
+void launch_attention_gate(const bf16* q,const bf16* a,bf16* o,int T,int qd,int kd,cudaStream_t s,uint32_t* d_amax_u32){
+ size_t n=size_t(T)*qd;
+ if(n){
+  bool vec=qd%8==0&&kd%4==0&&((uintptr_t(q)|uintptr_t(a)|uintptr_t(o))&15)==0;
+  if(d_amax_u32){
+   if(vec)gate_vec_kernel<true><<<(n/8+255)/256,256,0,s>>>(q,a,o,qd,kd,n,d_amax_u32);
+   else gate_kernel<true><<<(n+255)/256,256,0,s>>>(q,a,o,qd,kd,n,d_amax_u32);
+  }else{
+   if(vec)gate_vec_kernel<false><<<(n/8+255)/256,256,0,s>>>(q,a,o,qd,kd,n,nullptr);
+   else gate_kernel<false><<<(n+255)/256,256,0,s>>>(q,a,o,qd,kd,n,nullptr);
+  }
+ }
+}
 __global__ void argmax_kernel(const bf16* x,float* maxv,int32_t* ids,float* out,int V,int off,float mul,float cap){__shared__ float v[256];__shared__ int ix[256];int t=blockIdx.x,tid=threadIdx.x;float best=-INFINITY;int bi=-1;for(int j=tid;j<V;j+=256){float z=cap*tanhf(__bfloat162float(x[size_t(t)*V+j])*mul/cap);if(out)out[size_t(t)*V+j]=z;if(!isnan(z)&&(z>best||(z==best&&(bi<0||j<bi)))){best=z;bi=j;}}v[tid]=best;ix[tid]=bi;__syncthreads();for(int d=128;d;d>>=1){if(tid<d&&(v[tid+d]>v[tid]||(v[tid+d]==v[tid]&&ix[tid+d]>=0&&(ix[tid]<0||ix[tid+d]<ix[tid])))){v[tid]=v[tid+d];ix[tid]=ix[tid+d];}__syncthreads();}if(!tid){maxv[t]=v[0];ids[t]=ix[0]<0?-1:off+ix[0];}}
 void launch_logit_softcap_argmax(const bf16* x,float* v,int32_t* ids,float* out,int T,int V,int off,float mul,float cap,cudaStream_t s){if(T>0)argmax_kernel<<<T,256,0,s>>>(x,v,ids,out,V,off,mul,cap);}
 }

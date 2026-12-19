@@ -55,4 +55,20 @@ void launch_nvfp4_linear(
     CublasLtRunner& cublas,
     cudaStream_t stream);
 
+bool nvfp4_can_cublaslt_preamax(const Nvfp4Matrix& w, int M, size_t scratch_elems);
+uint32_t* nvfp4_cublaslt_amax_ptr(__nv_bfloat16* dequant_scratch, int M, int K);
+void launch_cublaslt_nvfp4_preamax(
+    const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bfloat16* y, int M,
+    __nv_bfloat16* dequant_scratch, size_t scratch_elems, CublasLtRunner& cublas,
+    cudaStream_t stream);
+bool launch_swiglu_nvfp4_linear(
+    const Nvfp4Matrix& w, const __nv_bfloat16* gate_up, __nv_bfloat16* y, int M, int I,
+    __nv_bfloat16* dequant_scratch, size_t scratch_elems, CublasLtRunner& cublas,
+    cudaStream_t stream);
+bool launch_post_norm_res_pre_norm_nvfp4_linear(
+    const Nvfp4Matrix& w, __nv_bfloat16* x, const __nv_bfloat16* y_in,
+    const __nv_bfloat16* post_w, const __nv_bfloat16* pre_w, __nv_bfloat16* out,
+    int M, int H, float eps_post, float eps_pre, __nv_bfloat16* dequant_scratch,
+    size_t scratch_elems, CublasLtRunner& cublas, cudaStream_t stream);
+
 } // namespace nvb
