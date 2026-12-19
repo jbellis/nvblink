@@ -557,13 +557,13 @@ __global__ void make_ids_kernel(const DFlash2DraftRequest* r, int32_t* ids, int 
     if (i < rows) ids[i] = (i % 16) ? 201818 : r[i / 16].anchor_id;
 }
 
-__global__ void extract_kernel(const bf16* x, bf16* y, int rows) {
+__global__ void extract_kernel(const bf16* x, bf16* y, int rows, int stride_s) {
     constexpr int vectors = H / 8;
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(rows) * vectors) return;
     const int r = int(i / vectors), v = int(i % vectors);
     reinterpret_cast<uint4*>(y + size_t(r) * H)[v] =
-        reinterpret_cast<const uint4*>(x + size_t(r / 15 * 16 + r % 15 + 1) * H)[v];
+        reinterpret_cast<const uint4*>(x + size_t(r / stride_s * 16 + r % stride_s + 1) * H)[v];
 }
 
 __device__ __forceinline__ bool df_better(float a, int ai, float b, int bi) {
@@ -675,7 +675,7 @@ __global__ void top64_kernel(const bf16* logits, float* vals, int32_t* ids, int 
 
 __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* succ,
                                 const float* vals, const int32_t* ids,
-                                const DFlash2DraftRequest* req, DFlash2DraftResult* out) {
+                                const DFlash2DraftRequest* req, DFlash2DraftResult* out, int stride_s) {
     const int b = blockIdx.x, t = threadIdx.x;
     __shared__ float sums[16][256], scores[16];
     __shared__ int chosen;
@@ -703,7 +703,7 @@ __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* su
             const int exp_depth = parent >= 0 ? t_dep[parent] : K_prop;
             if (parent >= 0 && exp_depth < K_prop) {
                 const int exp_tok = t_tok[parent];
-                const int row = b * 15 + exp_depth;
+                const int row = b * stride_s + exp_depth;
                 for (int c = 0; c < 16; ++c) {
                     const int id = ids[row * 64 + c];
                     sums[c][t] = __bfloat162float(pred[size_t(exp_tok) * 256 + t]) *
@@ -799,7 +799,7 @@ __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* su
     }
     __syncthreads();
     for (int e = 0; e < req[b].n_draft; ++e) {
-        const int row = b * 15 + e;
+        const int row = b * stride_s + e;
         for (int c = 0; c < 16; ++c) {
             const int id = ids[row * 64 + c];
             sums[c][t] = __bfloat162float(pred[size_t(chosen) * 256 + t]) *
@@ -859,14 +859,15 @@ __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* su
 
 struct DraftGraphKey {
     int b;
+    int stride_s;
     const void* embed_weight;
     const void* lm_weight;
     const bf16* scratch;
     const DualGpuComm* comm;
     size_t scratch_n;
     bool operator<(const DraftGraphKey& other) const {
-        return std::tie(b, embed_weight, lm_weight, scratch, comm, scratch_n) <
-               std::tie(other.b, other.embed_weight, other.lm_weight, other.scratch, other.comm, other.scratch_n);
+        return std::tie(b, stride_s, embed_weight, lm_weight, scratch, comm, scratch_n) <
+               std::tie(other.b, other.stride_s, other.embed_weight, other.lm_weight, other.scratch, other.comm, other.scratch_n);
     }
 };
 
@@ -1263,7 +1264,11 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
         w.blas->stream = w.stream;
         CUBLAS_CHECK(cublasSetStream(w.blas->handle, w.stream));
     }
-    const int N = B * 16, S = B * 15, qh = w.qd / 128, kh = w.kd / 128;
+    int max_req_nd = 1;
+    for (const auto& r : reqs) max_req_nd = std::max(max_req_nd, r.n_draft);
+    // Quantized slot stride: only rows 1..stride_s of each 16-row block feed lm_head/top64/selector.
+    const int stride_s = (max_req_nd <= 3) ? 3 : (max_req_nd <= 7 ? 7 : 15);
+    const int N = B * 16, S = B * stride_s, qh = w.qd / 128, kh = w.kd / 128;
     const int splits = B == 1 ? 8 : B == 2 ? 4 : B <= 4 ? 2 : 1;
     std::memcpy(w.h_req, reqs.data(), sizeof(DFlash2DraftRequest) * B);
     CUDA_CHECK(cudaMemcpyAsync(w.req, w.h_req, sizeof(DFlash2DraftRequest) * B, cudaMemcpyHostToDevice, w.stream));
@@ -1304,7 +1309,7 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
         }
         add_norm_kernel<<<N, 256, 0, w.stream>>>(w.x, w.res, w.fn, w.x, H, config_.rms_norm_eps);
         const size_t extract_items = size_t(S) * (H / 8);
-        extract_kernel<<<(extract_items + 255) / 256, 256, 0, w.stream>>>(w.x, w.slots, S);
+        extract_kernel<<<(extract_items + 255) / 256, 256, 0, w.stream>>>(w.x, w.slots, S, stride_s);
         launch_nvfp4_linear(lm, w.slots, w.logits, S, scratch, scratch_n, *w.blas, w.stream);
         top64_kernel<<<S, 512, 0, w.stream>>>(w.logits, w.localvals, w.localids, w.lv, w.vstart);
         const float* vals = w.localvals;
@@ -1315,17 +1320,17 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
             ids = w.globalids;
         }
         w.blas->gemm_bf16_nt(S, 256, H, w.slots, H, w.hp, H, w.hproj, 256);
-        selector_kernel<<<B, 256, 0, w.stream>>>(w.hproj, w.pred, w.succ, vals, ids, w.req, w.d_out);
+        selector_kernel<<<B, 256, 0, w.stream>>>(w.hproj, w.pred, w.succ, vals, ids, w.req, w.d_out, stride_s);
     };
 
     const bool graphs_enabled = std::getenv("NVBLINK_DISABLE_DRAFT_GRAPHS") == nullptr;
     if (graphs_enabled) {
-        const DraftGraphKey key{B, embed.weight, lm.weight, scratch, comm, scratch_n};
+        const DraftGraphKey key{B, stride_s, embed.weight, lm.weight, scratch, comm, scratch_n};
         auto& entry = w.graphs[key];
         ++entry.hits;
         if (entry.exec) {
             CUDA_CHECK(cudaGraphLaunch(entry.exec, w.stream));
-        } else if (entry.hits >= 2 && w.graphs.size() <= 32) {
+        } else if (entry.hits >= 2 && w.graphs.size() <= 96) {
             const bool prev_tune = w.blas->enable_autotune;
             w.blas->enable_autotune = false;
             cudaGraph_t graph = nullptr;

@@ -23,6 +23,7 @@ struct ServeConfig {
     int disk_tail_slots = 0;
     std::string speculative = "none";
     int dflash_n_draft = 7;
+    int dflash_max_verify_rows = 0; // 0 = auto (192 on all-SM120, 64 otherwise)
     int ar_blocks = 24;
 };
 struct ServeSampleParams {

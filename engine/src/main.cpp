@@ -228,7 +228,7 @@ void print_usage(const char* argv0) {
                  "          [--verify-ref bench/reference_outputs.json] [--trace-layers] [--bench]\n"
                  "          [--serve --socket <path> [--cpu-kv-gb F] [--cpu-tail-slots N]\n"
                  "           [--disk-kv-dir P --disk-kv-gb F --disk-tail-slots N]\n"
-                 "           [--draft-model-dir D] [--speculative none|dflash2] [--dflash-n-draft N]]\n",
+                 "           [--draft-model-dir D] [--speculative none|dflash2] [--dflash-n-draft N] [--dflash-max-verify-rows N]]\n",
                  argv0);
 }
 
@@ -306,6 +306,9 @@ int main(int argc, char** argv) {
         } else if (a == "--dflash-n-draft") {
             opts.dflash_n_draft = std::stoi(next_arg());
             serve_cfg.dflash_n_draft = opts.dflash_n_draft;
+        } else if (a == "--dflash-max-verify-rows") {
+            serve_cfg.dflash_max_verify_rows = std::stoi(next_arg());
+            if (serve_cfg.dflash_max_verify_rows < 0) throw std::invalid_argument("--dflash-max-verify-rows must be >= 0");
         } else if (a == "--no-cuda-graphs") {
             opts.use_cuda_graphs = false;
         } else if (a == "--tree-size") {

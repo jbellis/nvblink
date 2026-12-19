@@ -216,6 +216,15 @@ int run_serve_daemon(const ServeConfig& sc) {
     const char* ze_disable_env = std::getenv("NVBLINK_DISABLE_ZERO_ENTROPY");
     const bool ze_disabled = ze_disable_env && std::strcmp(ze_disable_env, "1") == 0;
     float ze_beta = 0.25f;
+    int row_budget = 0;
+    if (const char* rb_env = std::getenv("NVBLINK_DFLASH_MAX_VERIFY_ROWS")) {
+        char* end = nullptr;
+        const long v = std::strtol(rb_env, &end, 10);
+        if (end != rb_env && *end == '\0' && v > 0 && v <= 1000000) row_budget = int(v);
+    }
+    const char* plain_overflow_env = std::getenv("NVBLINK_DF_PLAIN_OVERFLOW");
+    const bool plain_overflow = plain_overflow_env && std::strcmp(plain_overflow_env, "1") == 0;
+    size_t df_rr_cursor = 0;
     if (const char* beta_env = std::getenv("NVBLINK_ZE_BETA")) {
         char* end = nullptr;
         const float value = std::strtof(beta_env, &end);
@@ -231,6 +240,7 @@ int run_serve_daemon(const ServeConfig& sc) {
     opts.dflash_n_draft=std::clamp(sc.dflash_n_draft, 1, 15);
     opts.devices=sc.devices; opts.tp_split=sc.tp_split; opts.max_batch=sc.max_batch; opts.max_context=sc.max_context; opts.prefill_chunk=sc.prefill_chunk; opts.gpu_mem_util=sc.gpu_mem_util; opts.gpu_reserve_gb=sc.gpu_reserve_gb; opts.ar_blocks=sc.ar_blocks;
     GlimmerEngine engine; engine.init(opts);
+    if(row_budget<=0) row_budget = sc.dflash_max_verify_rows>0 ? sc.dflash_max_verify_rows : (engine.all_sm120() ? 192 : 64);
     Transfers x(engine);
     const size_t total_block=x.bb*x.tp, total_tail=x.tb*x.tp;
     KvCacheConfig cfg; cfg.tp_size=x.tp; cfg.max_batch=engine.max_batch(); cfg.max_context=engine.max_context(); cfg.num_gpu_blocks=engine.num_global_blocks(); cfg.kv_block_bytes=x.bb; cfg.tail_snapshot_bytes=x.tb;
@@ -372,24 +382,50 @@ int run_serve_daemon(const ServeConfig& sc) {
         }
         std::vector<Req> candidates;for(auto& r:active)if(r->decoding)candidates.push_back(r);
         std::vector<Req> df_group, plain_group;
-        const int max_df_group = engine.all_sm120() ? 12 : 4;
         const int max_nd = engine.has_dflash2() ? std::min(engine.dflash_n_draft(), 15) : 0;
+        std::vector<Req> df_eligible, plain_only;
         for(auto& r:candidates){
             if(r->slot<0) continue;
             if(int(r->committed.size())>=cfg.max_context){release(r,true);done(r,"length");remove(r);continue;}
-            bool can_df = engine.has_dflash2() && r->draft_ready && int(df_group.size()) < max_df_group &&
+            const bool can_df = engine.has_dflash2() && r->draft_ready &&
                           (r->cmd.temperature <= 0.0f || (r->cmd.top_k > 0 && r->cmd.top_k <= 64)) &&
                           (r->cmd.max_tokens - r->emitted >= 2) &&
-                          (cfg.max_context - int(r->committed.size()) >= 3);
-            int need_toks = int(r->committed.size()) + (can_df ? (max_nd + 2) : 1);
-            if(!capacity(r, need_toks)){ipc.send_error(r->cmd.id,"insufficient KV capacity");release(r,false);remove(r);continue;}
-            if(r->slot>=0 && r->decoding){
-                if(can_df) df_group.push_back(r);
-                else plain_group.push_back(r);
-            }
+                          (cfg.max_context - int(r->committed.size()) >= 5);
+            if(can_df) df_eligible.push_back(r);
+            else plain_only.push_back(r);
         }
+        // Uniform quantized draft width {16,8,4} chosen against the shared verify-row budget.
+        int step_nd = 1;
+        std::vector<Req> df_selected;
+        if(!df_eligible.empty()){
+            const int N = int(df_eligible.size());
+            int width = std::min(4, max_nd + 1);
+            for(const int cand : {16, 8, 4}){
+                if(cand <= max_nd + 1 && N * cand <= row_budget){ width = cand; break; }
+            }
+            step_nd = std::max(1, width - 1);
+            const int max_in_step = std::max(1, row_budget / width);
+            const int take = std::min(N, max_in_step);
+            const size_t start = df_rr_cursor % size_t(N);
+            for(int i=0;i<N;++i){
+                Req& r = df_eligible[(start + size_t(i)) % size_t(N)];
+                if(i < take) df_selected.push_back(r);
+                else if(plain_overflow) plain_only.push_back(r);
+            }
+            if(N > max_in_step) df_rr_cursor = (start + size_t(max_in_step)) % size_t(N);
+        }
+        auto reserve=[&](const Req& r,int need_toks)->bool{
+            if(r->slot<0 || !r->decoding) return true; // preempted by an earlier reservation
+            if(!capacity(r, need_toks)){ipc.send_error(r->cmd.id,"insufficient KV capacity");release(r,false);remove(r);return false;}
+            return true;
+        };
+        for(auto& r:df_selected) reserve(r, int(r->committed.size()) + step_nd + 2);
+        for(auto& r:plain_only) reserve(r, int(r->committed.size()) + 1);
+        for(auto& r:df_selected) if(r->slot>=0 && r->decoding) df_group.push_back(r);
+        for(auto& r:plain_only) if(r->slot>=0 && r->decoding) plain_group.push_back(r);
         // Capacity allocation for a later request can preempt an earlier candidate.
         df_group.erase(std::remove_if(df_group.begin(),df_group.end(),[](const Req& r){return r->slot<0 || !r->decoding;}),df_group.end());
+        plain_group.erase(std::remove_if(plain_group.begin(),plain_group.end(),[](const Req& r){return r->slot<0 || !r->decoding;}),plain_group.end());
         // DFlash-2 speculative batched draft + verify (lossless greedy & stochastic!)
         if(!df_group.empty()){
             std::vector<DFlash2DraftRequest> dreqs;
@@ -399,9 +435,10 @@ int run_serve_daemon(const ServeConfig& sc) {
             });
             const bool use_ze_tree = any_stoch && !ze_disabled;
             for(auto& r:df_group){
-                int remain_max = r->cmd.max_tokens - r->emitted;
+                // Uniform nd across the batch keeps tree node counts equal so batched verify graphs stay valid;
+                // emission loops stop at max_tokens regardless.
                 int remain_ctx = cfg.max_context - int(r->committed.size()) - 1;
-                int nd = std::min({max_nd, remain_max, remain_ctx});
+                int nd = std::min(step_nd, remain_ctx);
                 if(nd < 1) nd = 1;
                 DFlash2DraftRequest dr{};
                 dr.slot = r->slot;
