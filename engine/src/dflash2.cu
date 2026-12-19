@@ -797,6 +797,7 @@ struct Layout {
     size_t n = 0;
     bool loading;
     const ShardedSafetensors* st;
+    bool swizzle_nvfp4;
     template<class T> T* alloc(size_t count) {
         n = align_up(n);
         const size_t off = n;
@@ -823,6 +824,8 @@ struct Layout {
         m.weight = alloc<uint8_t>(size_t(m.N) * klen / 2);
         m.scale = alloc<uint8_t>(size_t(m.N) * (klen / (is_int4 ? 256 : 16)) * (is_int4 ? 2 : 1));
         if (is_int4) m.offset = alloc<__half>(size_t(m.N) * (klen / 256));
+        if (!is_int4 && swizzle_nvfp4)
+            m.scale_swizzled = alloc<uint8_t>(nvfp4_swizzled_scale_bytes(m.N, klen));
         int row = 0;
         for (size_t i = 0; i < parts.size(); ++i) {
             const auto& p = parts[i];
@@ -869,6 +872,8 @@ struct Layout {
                 m.seg_scale2[i] = st->read_f32_scalar(p.p + ".weight_scale_2");
             }
         }
+        if (loading && m.scale_swizzled)
+            launch_nvfp4_swizzle_scales(m.scale, m.scale_swizzled, m.N, klen, 0);
         return m;
     }
 };
@@ -921,9 +926,12 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
     w.ctx_len.assign(max_batch, 0);
     try {
         CUDA_CHECK(cudaSetDevice(dev));
+        int cc_major = 0;
+        CUDA_CHECK(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev));
+        const bool swizzle_nvfp4 = (cc_major >= 12);
         ShardedSafetensors st(dir);
         auto layout = [&](bool load) {
-            Layout a{&w.arena, 0, load, &st};
+            Layout a{&w.arena, 0, load, &st, swizzle_nvfp4};
             w.fc = a.matrix({{"fc", 0, H}}, 5 * H, 0, 5 * H);
             w.hn = a.tensor("hidden_norm.weight", H);
             w.fn = a.tensor("norm.weight", H);
@@ -956,6 +964,12 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
                     const bool is_int4 = l.qkv.quant == WeightQuant::INT4_G256;
                     l.kv.scale = l.qkv.scale + size_t(w.qd) * H / (is_int4 ? 256 : 16) * (is_int4 ? 2 : 1);
                     if (l.kv.offset) l.kv.offset = l.qkv.offset + size_t(w.qd) * H / 256;
+                }
+                if (l.qkv.scale_swizzled && (w.qd % 128 == 0)) {
+                    const size_t k_tiles = ((size_t(H) / 16) + 3) / 4;
+                    l.kv.scale_swizzled = l.qkv.scale_swizzled + (size_t(w.qd) / 128) * k_tiles * 512;
+                } else {
+                    l.kv.scale_swizzled = nullptr;
                 }
                 l.o = a.matrix({{x + "o_proj", 0, H}}, 4096, q0, w.qd);
                 x = p + "mlp.";
@@ -998,6 +1012,7 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
         const size_t bytes = layout(false);
         w.arena.init(dev, bytes);
         layout(true);
+        CUDA_CHECK(cudaDeviceSynchronize());
         w.arena.offset = bytes;
         CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&w.h_req), sizeof(DFlash2DraftRequest) * max_batch,
                                  cudaHostAllocPortable));

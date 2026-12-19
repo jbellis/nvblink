@@ -1,5 +1,6 @@
 #include "weights.hpp"
 
+#include "kernels_nvfp4.cuh"
 #include "safetensors.hpp"
 
 #include <sys/mman.h>
@@ -229,7 +230,8 @@ Nvfp4Matrix load_int4(Uploader& up, DeviceArena& arena, const ShardedSafetensors
 // k1 < 0 means "all columns". The packed weight is sliced along K/2 bytes and the FP8 block scales
 // along K/16 bytes; both k0 and k1 must be multiples of 16 so that whole scale groups are kept.
 Nvfp4Matrix load_nvfp4(Uploader& up, DeviceArena& arena, const ShardedSafetensors& st,
-                       const std::vector<RowPart>& parts, int k0, int k1, bool want_input_scale) {
+                       const std::vector<RowPart>& parts, int k0, int k1, bool want_input_scale,
+                       bool want_swizzle) {
     if (parts.empty() || parts.size() > 4) throw std::runtime_error("load_nvfp4: 1..4 segments supported");
 
     struct Resolved {
@@ -275,6 +277,7 @@ Nvfp4Matrix load_nvfp4(Uploader& up, DeviceArena& arena, const ShardedSafetensor
     m.num_segments = static_cast<int>(parts.size());
     m.weight = arena.alloc<uint8_t>(static_cast<size_t>(N) * K / 2);
     m.scale = arena.alloc<uint8_t>(static_cast<size_t>(N) * K / 16);
+    if (want_swizzle) m.scale_swizzled = arena.alloc<uint8_t>(nvfp4_swizzled_scale_bytes(N, K));
 
     const size_t w_row = static_cast<size_t>(K) / 2;
     const size_t s_row = static_cast<size_t>(K) / 16;
@@ -343,24 +346,34 @@ void GlimmerWeights::load(const std::string& model_dir, const GlimmerConfig& cfg
     ShardedSafetensors st(model_dir);
     const bool is_int4 = st.has("lm_head.weight_packed");
     const auto bytes_for = is_int4 ? matrix_bytes_int4 : matrix_bytes;
+    int cc_major = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev));
+    const bool swizzle_nvfp4 = !is_int4 && (cc_major >= 12);
+    const auto swizzled_bytes = [&](int N, int K) {
+        return swizzle_nvfp4 ? align_up(nvfp4_swizzled_scale_bytes(N, K)) : size_t{0};
+    };
 
     // Exact arena size: every allocation is 256-byte aligned, so add per-allocation slack.
     size_t need = 0;
-    need += bytes_for(cfg.vocab_size, H) + bytes_for(shard.local_vocab, H);
+    need += bytes_for(cfg.vocab_size, H) + bytes_for(shard.local_vocab, H) + swizzled_bytes(shard.local_vocab, H);
     need += align_up(static_cast<size_t>(H) * 2);
     const size_t per_layer = 4 * align_up(static_cast<size_t>(H) * 2) + bytes_for(2 * lq + 2 * lkv, H) +
-                             bytes_for(H, lq) + bytes_for(2 * li, H) + bytes_for(H, li);
+                             bytes_for(H, lq) + bytes_for(2 * li, H) + bytes_for(H, li) +
+                             swizzled_bytes(2 * lq + 2 * lkv, H) + swizzled_bytes(H, lq) +
+                             swizzled_bytes(2 * li, H) + swizzled_bytes(H, li);
     need += per_layer * L + (1u << 20);
 
     arena.init(dev, need);
     Uploader up;
     const std::string lm = "model.language_model.";
-    auto load_matrix = [&](const std::vector<RowPart>& parts, int k0, int k1, bool want_input_scale) {
+    auto load_matrix = [&](const std::vector<RowPart>& parts, int k0, int k1, bool want_input_scale,
+                           bool want_swizzle = true) {
         return is_int4 ? load_int4(up, arena, st, parts, k0, k1)
-                       : load_nvfp4(up, arena, st, parts, k0, k1, want_input_scale);
+                       : load_nvfp4(up, arena, st, parts, k0, k1, want_input_scale,
+                                    want_swizzle && swizzle_nvfp4);
     };
 
-    embed_tokens = load_matrix({{lm + "embed_tokens", 0, -1}}, 0, -1, false);
+    embed_tokens = load_matrix({{lm + "embed_tokens", 0, -1}}, 0, -1, false, false);
     if (embed_tokens.K != H || embed_tokens.N != cfg.vocab_size) {
         throw std::runtime_error("embed_tokens shape does not match config");
     }
@@ -398,6 +411,17 @@ void GlimmerWeights::load(const std::string& model_dir, const GlimmerConfig& cfg
         }
     }
     up.sync();
+    auto swizzle_scales = [](Nvfp4Matrix& m) {
+        if (m.scale_swizzled) launch_nvfp4_swizzle_scales(m.scale, m.scale_swizzled, m.N, m.K, 0);
+    };
+    swizzle_scales(lm_head);
+    for (LayerWeights& lw : layers) {
+        swizzle_scales(lw.qkvg_proj);
+        swizzle_scales(lw.o_proj);
+        swizzle_scales(lw.mlp_gate_up);
+        swizzle_scales(lw.mlp_down);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
     total_bytes = arena.used_bytes();
     const double sec = std::chrono::duration<double>(clock::now() - t_start).count();
     std::fprintf(stderr, "[weights] dev %d rank %d/%d: %.2f GB loaded in %.1f s (%.2f GB/s) (%s)\n", dev, shard.rank,

@@ -71,6 +71,29 @@ struct CachedLtPlan {
     bool valid = false;
 };
 
+struct Nvfp4LtKey {
+    int M, N, K;
+    bool operator==(const Nvfp4LtKey&) const = default;
+};
+
+struct Nvfp4LtHash {
+    size_t operator()(const Nvfp4LtKey& k) const noexcept {
+        size_t h = static_cast<size_t>(k.M) * 1315423911ULL;
+        h ^= static_cast<size_t>(k.N) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.K) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct CachedNvfp4LtPlan {
+    cublasLtMatmulDesc_t op_desc = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr;
+    cublasLtMatrixLayout_t b_desc = nullptr;
+    cublasLtMatrixLayout_t c_desc = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    bool valid = false;
+};
+
 struct CublasLtRunner {
     cublasHandle_t handle = nullptr;
     cublasLtHandle_t lt_handle = nullptr;
@@ -81,6 +104,7 @@ struct CublasLtRunner {
     cudaEvent_t ev0 = nullptr;
     cudaEvent_t ev1 = nullptr;
     mutable std::unordered_map<GemmCacheKey, CachedLtPlan, GemmCacheHash> plan_cache;
+    mutable std::unordered_map<Nvfp4LtKey, CachedNvfp4LtPlan, Nvfp4LtHash> nvfp4_plan_cache;
 
     void init(int dev, cudaStream_t s) {
         CUDA_CHECK(cudaSetDevice(dev));
@@ -103,6 +127,13 @@ struct CublasLtRunner {
             if (kv.second.c_desc) cublasLtMatrixLayoutDestroy(kv.second.c_desc);
         }
         plan_cache.clear();
+        for (auto& kv : nvfp4_plan_cache) {
+            if (kv.second.op_desc) cublasLtMatmulDescDestroy(kv.second.op_desc);
+            if (kv.second.a_desc) cublasLtMatrixLayoutDestroy(kv.second.a_desc);
+            if (kv.second.b_desc) cublasLtMatrixLayoutDestroy(kv.second.b_desc);
+            if (kv.second.c_desc) cublasLtMatrixLayoutDestroy(kv.second.c_desc);
+        }
+        nvfp4_plan_cache.clear();
         if (ev0) cudaEventDestroy(ev0);
         if (ev1) cudaEventDestroy(ev1);
         ev0 = ev1 = nullptr;
@@ -252,6 +283,106 @@ struct CublasLtRunner {
 
         auto [ins_it, _] = plan_cache.emplace(key, plan);
         return &ins_it->second;
+    }
+
+    void gemm_nvfp4_nt(int M, int N, int K,
+                       const uint8_t* x_fp4, const uint8_t* x_sf,
+                       const uint8_t* w_fp4, const uint8_t* w_sf,
+                       const float* d_alpha, const float* d_beta,
+                       __nv_bfloat16* y_bf16, cudaStream_t s) {
+        const Nvfp4LtKey key{M, N, K};
+        auto it = nvfp4_plan_cache.find(key);
+        if (it == nvfp4_plan_cache.end()) {
+            CachedNvfp4LtPlan plan{};
+            const int m = N, n = M, k = K;
+            const cublasOperation_t op_a = CUBLAS_OP_T, op_b = CUBLAS_OP_N;
+            const cublasLtMatmulMatrixScale_t scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+            const cublasLtPointerMode_t pointer_mode = CUBLASLT_POINTER_MODE_DEVICE;
+            CUBLAS_CHECK(cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+                plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+                plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+                plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scale_mode, sizeof(scale_mode)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+                plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scale_mode, sizeof(scale_mode)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+                plan.op_desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pointer_mode, sizeof(pointer_mode)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+                plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_sf, sizeof(w_sf)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+                plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &x_sf, sizeof(x_sf)));
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.a_desc, CUDA_R_4F_E2M1, k, m, k));
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.b_desc, CUDA_R_4F_E2M1, k, n, k));
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.c_desc, CUDA_R_16BF, m, n, m));
+
+            cublasLtMatmulPreference_t pref = nullptr;
+            CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+            CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+                pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_size, sizeof(workspace_size)));
+            cublasLtMatmulHeuristicResult_t results[8];
+            int returned = 0;
+            const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
+                lt_handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+                pref, 8, results, &returned);
+            CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(pref));
+            if (hs != CUBLAS_STATUS_SUCCESS || returned == 0) {
+                cublasLtMatmulDescDestroy(plan.op_desc);
+                cublasLtMatrixLayoutDestroy(plan.a_desc);
+                cublasLtMatrixLayoutDestroy(plan.b_desc);
+                cublasLtMatrixLayoutDestroy(plan.c_desc);
+                nvfp4_plan_cache.emplace(key, CachedNvfp4LtPlan{});
+                throw std::runtime_error("cuBLASLt NVFP4: no matmul heuristic");
+            }
+
+            plan.algo = results[0].algo;
+            plan.valid = true;
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            CUDA_CHECK(cudaStreamIsCapturing(s, &cap_status));
+            if (M >= 1024 && cap_status == cudaStreamCaptureStatusNone && returned > 1) {
+                float best_ms = 1e30f;
+                const int candidates = std::min(returned, 4);
+                for (int i = 0; i < candidates; ++i) {
+                    if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize > workspace_size) continue;
+                    cublasStatus_t st = cublasLtMatmul(
+                        lt_handle, plan.op_desc, d_alpha, w_fp4, plan.a_desc, x_fp4, plan.b_desc,
+                        d_beta, y_bf16, plan.c_desc, y_bf16, plan.c_desc,
+                        &results[i].algo, workspace, workspace_size, s);
+                    if (st != CUBLAS_STATUS_SUCCESS) continue;
+                    CUDA_CHECK(cudaEventRecord(ev0, s));
+                    for (int iter = 0; iter < 2; ++iter) {
+                        st = cublasLtMatmul(
+                            lt_handle, plan.op_desc, d_alpha, w_fp4, plan.a_desc, x_fp4, plan.b_desc,
+                            d_beta, y_bf16, plan.c_desc, y_bf16, plan.c_desc,
+                            &results[i].algo, workspace, workspace_size, s);
+                        if (st != CUBLAS_STATUS_SUCCESS) break;
+                    }
+                    if (st != CUBLAS_STATUS_SUCCESS) continue;
+                    CUDA_CHECK(cudaEventRecord(ev1, s));
+                    CUDA_CHECK(cudaEventSynchronize(ev1));
+                    float ms = 1e30f;
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                    if (ms < best_ms) {
+                        best_ms = ms;
+                        plan.algo = results[i].algo;
+                    }
+                }
+            }
+            auto [inserted, unused] = nvfp4_plan_cache.emplace(key, plan);
+            (void)unused;
+            it = inserted;
+        }
+        CachedNvfp4LtPlan& plan = it->second;
+        if (!plan.valid) throw std::runtime_error("cuBLASLt NVFP4: invalid cached matmul plan");
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+            plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_sf, sizeof(w_sf)));
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+            plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &x_sf, sizeof(x_sf)));
+        CUBLAS_CHECK(cublasLtMatmul(
+            lt_handle, plan.op_desc, d_alpha, w_fp4, plan.a_desc, x_fp4, plan.b_desc,
+            d_beta, y_bf16, plan.c_desc, y_bf16, plan.c_desc,
+            &plan.algo, workspace, workspace_size, s));
     }
 
     // Row-major C[M, N] = alpha * A[M, K] * B[N, K]^T + beta * C[M, N]

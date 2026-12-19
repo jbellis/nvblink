@@ -376,6 +376,59 @@ void launch_gemv_m64(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bfloat16
 // Dynamic activation quantization and native block-scaled FP4 GEMM for SM120.
 // ---------------------------------------------------------------------------------------------
 
+__host__ __device__ __forceinline__ size_t nvfp4_sf_swiz_idx(int row, int kb, int K_blocks) {
+    const int K_tiles = (K_blocks + 3) >> 2;
+    const size_t tile = static_cast<size_t>(row >> 7) * K_tiles + (kb >> 2);
+    return (tile << 9) + static_cast<size_t>(row & 31) * 16
+                         + static_cast<size_t>((row & 127) >> 5) * 4
+                         + static_cast<size_t>(kb & 3);
+}
+
+__global__ void swizzle_nvfp4_scales_kernel(const uint8_t* __restrict__ linear_scale,
+                                            uint8_t* __restrict__ swizzled_scale,
+                                            int N, int K) {
+    const int row = blockIdx.x;
+    const int K_blocks = K >> 4;
+    const int sf_k = ((K_blocks + 3) >> 2) << 2;
+    for (int kb = threadIdx.x; kb < sf_k; kb += 256) {
+        const uint8_t value = (row < N && kb < K_blocks)
+                                  ? linear_scale[static_cast<size_t>(row) * K_blocks + kb]
+                                  : 0;
+        swizzled_scale[nvfp4_sf_swiz_idx(row, kb, K_blocks)] = value;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+nvfp4_tensor_amax_kernel(const __nv_bfloat16* __restrict__ x, size_t total,
+                         uint32_t* __restrict__ d_amax_u32) {
+    const size_t total_vec8 = total >> 3;
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    float amax = 0.0f;
+    for (size_t q = index; q < total_vec8; q += stride) {
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(x) + q);
+        const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float lo = fabsf(__uint_as_float(words[j] << 16));
+            const float hi = fabsf(__uint_as_float(words[j] & 0xffff0000u));
+            if (isfinite(lo)) amax = fmaxf(amax, lo);
+            if (isfinite(hi)) amax = fmaxf(amax, hi);
+        }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+    __shared__ float warp_max[8];
+    if ((threadIdx.x & 31) == 0) warp_max[threadIdx.x >> 5] = amax;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int i = 1; i < 8; ++i) amax = fmaxf(amax, warp_max[i]);
+        atomicMax(d_amax_u32, __float_as_uint(amax));
+    }
+}
+
 __global__ void __launch_bounds__(256)
 quantize_bf16_to_nvfp4_kernel(const __nv_bfloat16* __restrict__ x,
                               uint8_t* __restrict__ x_fp4,
@@ -440,6 +493,66 @@ quantize_bf16_to_nvfp4_kernel(const __nv_bfloat16* __restrict__ x,
         *reinterpret_cast<uint64_t*>(out_fp4 + g * 8) = packed;
         out_sf[g] = sf_byte;
     }
+#endif
+}
+
+__global__ void __launch_bounds__(256)
+quantize_bf16_to_nvfp4_swizzled_kernel(const __nv_bfloat16* __restrict__ x,
+                                       uint8_t* __restrict__ x_fp4,
+                                       uint8_t* __restrict__ x_sf_swiz,
+                                       const uint32_t* __restrict__ d_amax_u32,
+                                       float* __restrict__ d_alpha,
+                                       float* __restrict__ d_beta,
+                                       float seg_scale2, int M, int K) {
+#if NVB_HW_FP4
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int K_blocks = K >> 4;
+    const int sf_k = ((K_blocks + 3) >> 2) << 2;
+    const float global_amax = __uint_as_float(*d_amax_u32);
+    const float x_scale2 = fmaxf(global_amax / (6.0f * 448.0f), 1e-12f);
+    if (m == 0 && tid == 0) {
+        *d_alpha = x_scale2 * seg_scale2;
+        *d_beta = 0.0f;
+    }
+    if (m >= M) {
+        for (int kb = tid; kb < sf_k; kb += 256)
+            x_sf_swiz[nvfp4_sf_swiz_idx(m, kb, K_blocks)] = 0;
+        return;
+    }
+
+    const float inv_s2 = 1.0f / x_scale2;
+    const __nv_bfloat16* row = x + static_cast<size_t>(m) * K;
+    uint8_t* out_fp4 = x_fp4 + static_cast<size_t>(m) * (K >> 1);
+    for (int kb = tid; kb < K_blocks; kb += 256) {
+        const uint4 lo = __ldg(reinterpret_cast<const uint4*>(row + kb * 16));
+        const uint4 hi = __ldg(reinterpret_cast<const uint4*>(row + kb * 16) + 1);
+        const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+        float v[16];
+        float blk_amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            v[2 * j] = __uint_as_float(words[j] << 16) * inv_s2;
+            v[2 * j + 1] = __uint_as_float(words[j] & 0xffff0000u) * inv_s2;
+            blk_amax = fmaxf(blk_amax, fmaxf(fabsf(v[2 * j]), fabsf(v[2 * j + 1])));
+        }
+        const float sf_f = fminf(448.0f, blk_amax * (1.0f / 6.0f));
+        uint8_t sf_byte = (sf_f > 0.0f) ? (quantize_f32_to_fp8_e4m3(sf_f) & 0x7fu) : 0u;
+        if (sf_byte == 0x7fu) sf_byte = 0x7eu;
+        const float sf_val = fp8_e4m3_to_f32(sf_byte);
+        const float inv_s = (sf_val == 0.0f) ? 0.0f : (1.0f / sf_val);
+        uint2 packed = make_uint2(0u, 0u);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t byte = f32x2_to_fp4x2(v[2 * j] * inv_s, v[2 * j + 1] * inv_s);
+            if (j < 4) packed.x |= byte << (8 * j);
+            else packed.y |= byte << (8 * (j - 4));
+        }
+        *reinterpret_cast<uint2*>(out_fp4 + kb * 8) = packed;
+        x_sf_swiz[nvfp4_sf_swiz_idx(m, kb, K_blocks)] = sf_byte;
+    }
+    for (int kb = K_blocks + tid; kb < sf_k; kb += 256)
+        x_sf_swiz[nvfp4_sf_swiz_idx(m, kb, K_blocks)] = 0;
 #endif
 }
 
@@ -772,6 +885,45 @@ void configure_dynamic_smem(Kernel kernel, int bytes, int dev) {
     }
 }
 
+size_t cublaslt_nvfp4_scratch_bytes(int M, int K) {
+    const size_t fp4_bytes = static_cast<size_t>(M) * (K >> 1);
+    const size_t sf_offset = align_up(fp4_bytes);
+    const size_t meta_offset = align_up(sf_offset + nvfp4_swizzled_scale_bytes(M, K));
+    return meta_offset + 256;
+}
+
+void launch_cublaslt_nvfp4(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bfloat16* y, int M,
+                           __nv_bfloat16* dequant_scratch, size_t scratch_elems,
+                           CublasLtRunner& cublas, cudaStream_t stream) {
+    const size_t fp4_bytes = static_cast<size_t>(M) * (w.K >> 1);
+    const size_t sf_offset = align_up(fp4_bytes);
+    const size_t sf_bytes = nvfp4_swizzled_scale_bytes(M, w.K);
+    const size_t meta_offset = align_up(sf_offset + sf_bytes);
+    const size_t required_bytes = meta_offset + 256;
+    if (required_bytes > scratch_elems * sizeof(__nv_bfloat16))
+        throw std::runtime_error("cuBLASLt NVFP4: insufficient scratch");
+    uint8_t* scratch = reinterpret_cast<uint8_t*>(dequant_scratch);
+    uint8_t* x_fp4 = scratch;
+    uint8_t* x_sf_swiz = scratch + sf_offset;
+    uint8_t* d_meta = scratch + meta_offset;
+    uint32_t* d_amax_u32 = reinterpret_cast<uint32_t*>(d_meta);
+    float* d_alpha = reinterpret_cast<float*>(d_meta + 4);
+    float* d_beta = reinterpret_cast<float*>(d_meta + 8);
+
+    CUDA_CHECK(cudaMemsetAsync(d_amax_u32, 0, sizeof(uint32_t), stream));
+    const size_t total = static_cast<size_t>(M) * w.K;
+    const size_t total_vec8 = total >> 3;
+    const int grid = static_cast<int>(std::min<size_t>(512, (total_vec8 + 255) / 256));
+    nvfp4_tensor_amax_kernel<<<grid, 256, 0, stream>>>(x, total, d_amax_u32);
+    CUDA_CHECK(cudaGetLastError());
+    const int sf_n = ((M + 127) / 128) * 128;
+    quantize_bf16_to_nvfp4_swizzled_kernel<<<sf_n, 256, 0, stream>>>(
+        x, x_fp4, x_sf_swiz, d_amax_u32, d_alpha, d_beta, w.seg_scale2[0], M, w.K);
+    CUDA_CHECK(cudaGetLastError());
+    cublas.gemm_nvfp4_nt(M, w.N, w.K, x_fp4, x_sf_swiz, w.weight, w.scale_swizzled,
+                         d_alpha, d_beta, y, stream);
+}
+
 void launch_sm120_w4a4(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bfloat16* y, int M,
                        __nv_bfloat16* dequant_scratch, size_t scratch_elems, cudaStream_t stream) {
     const size_t fp4_bytes = static_cast<size_t>(M) * (w.K >> 1);
@@ -945,7 +1097,28 @@ bool w4a4_disabled() {
     return disabled;
 }
 
+bool cublaslt_fp4_disabled() {
+    static const bool disabled = [] {
+        const char* value = std::getenv("NVBLINK_DISABLE_CUBLASLT_FP4");
+        return value && value[0] == '1';
+    }();
+    return disabled;
+}
+
 } // namespace
+
+size_t nvfp4_swizzled_scale_bytes(int N, int K) {
+    const size_t sf_rows = ((static_cast<size_t>(N) + 127) / 128) * 128;
+    const size_t sf_k = (((static_cast<size_t>(K) / 16) + 3) / 4) * 4;
+    return sf_rows * sf_k;
+}
+
+void launch_nvfp4_swizzle_scales(const uint8_t* linear_scale, uint8_t* swizzled_scale,
+                                 int N, int K, cudaStream_t stream) {
+    const int sf_rows = ((N + 127) / 128) * 128;
+    swizzle_nvfp4_scales_kernel<<<sf_rows, 256, 0, stream>>>(linear_scale, swizzled_scale, N, K);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void launch_nvfp4_embed(const Nvfp4Matrix& embed, const int32_t* token_ids, __nv_bfloat16* out, int T,
                         bool apply_rms_norm, float rms_eps, cudaStream_t stream) {
@@ -1007,8 +1180,23 @@ void launch_nvfp4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bflo
         const size_t sf_bytes = static_cast<size_t>(M) * (K >> 4);
         const size_t row_scale_offset = align_up(sf_offset + sf_bytes);
         const size_t required = row_scale_offset + static_cast<size_t>(M) * sizeof(float);
+        const size_t cublaslt_required_bytes = cublaslt_nvfp4_scratch_bytes(M, K);
+        bool uniform_s2 = true;
+        for (int s = 1; s < w.num_segments; ++s) {
+            if (w.seg_scale2[s] != w.seg_scale2[0]) uniform_s2 = false;
+        }
         int dev = 0;
         CUDA_CHECK(cudaGetDevice(&dev));
+        if (device_is_sm120(dev) && !w4a4_disabled() && !cublaslt_fp4_disabled() &&
+            w.scale_swizzled != nullptr && uniform_s2 && (w.K % 64 == 0) && (w.N % 16 == 0) &&
+            dequant_scratch && cublaslt_required_bytes <= scratch_elems * sizeof(__nv_bfloat16)) {
+            if (cublas.stream != stream) {
+                CUBLAS_CHECK(cublasSetStream(cublas.handle, stream));
+                cublas.stream = stream;
+            }
+            launch_cublaslt_nvfp4(w, x, y, M, dequant_scratch, scratch_elems, cublas, stream);
+            return;
+        }
         if (device_is_sm120(dev) && !w4a4_disabled() && dequant_scratch &&
             required <= scratch_elems * sizeof(__nv_bfloat16)) {
             launch_sm120_w4a4(w, x, y, M, dequant_scratch, scratch_elems, stream);

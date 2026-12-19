@@ -872,8 +872,8 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
         pw = 1.0 if c >= 12 else 1.35 if c >= 10 else 0.45 if c >= 9 else .10 if c >= 8.9 else .08 if c >= 8.6 else .20 if c >= 8 else .08
         dw = 1.0 if c >= 12 else 1.40 if c >= 10 else 1.15 if c >= 9 else .28 if c >= 8.9 else .25 if c >= 8.6 else .55 if c >= 8 else .25
         if use_int4 and 8.6 <= c < 12:
-            pw = .15 if c >= 8.9 else .125
-            dw = .30 if c >= 8.9 else .27
+            pw = .11 if c >= 8.9 else .095
+            dw = .25 if c >= 8.9 else .22
         if g.mem_clock_mhz > 0 and c not in (8.0, 9.0, 10.0) and g.mem_mib < 70000:
             ref_clk = 14000.0 if c >= 12 else 9500.0 if c >= 8.9 else 7500.0
             scale = .7 + .3 * max(.5, min(1.6, g.mem_clock_mhz / ref_clk))
@@ -913,8 +913,6 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
         norm_dw = round(max(.05, dw / max_dw), 3)
         # Keep giant long-context prompts on fast high-VRAM replicas; let slower low-VRAM pairs shine on short/mid turns
         cap = 20480 if (vram_gib < 24 or norm_pw < 0.35) else None
-        if spec.get('use_int4') and vram_gib >= 15.5:
-            cap = 24576
         spec['soft_prompt_cap'] = cap
         spec['prefill_weight'] = norm_pw
         spec['decode_weight'] = norm_dw
