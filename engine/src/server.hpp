@@ -13,6 +13,7 @@ struct ServeConfig {
     int max_batch = 8;
     int max_context = 131072;
     int prefill_chunk = 2048;
+    int prefix_checkpoint_interval = 8192;
     float gpu_mem_util = 0.90f;
     float gpu_reserve_gb = 0.75f;
     float cpu_kv_gb = 0.0f;

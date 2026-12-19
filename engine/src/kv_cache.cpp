@@ -265,6 +265,27 @@ int KvPrefixCacheManager::peek_match_length_hashed(const std::vector<int32_t>& p
  }
  return 0;
 }
+bool KvPrefixCacheManager::has_checkpoint_prefix(const std::vector<int32_t>& tokens,int len) const {
+ const auto& p=*p_; if(len<64 || len>(int)tokens.size() || !p.lengths.count(len)) return false;
+ uint64_t hash=0; for(int i=0;i<len;++i) hash=step(hash,tokens[i]);
+ auto it=p.cpindex.find(hash); if(it==p.cpindex.end()) return false;
+ for(int id:it->second) { const auto& q=p.checkpoints[id]; if(q.live && q.tokens.size()==size_t(len) && p.alive(q) && std::equal(q.tokens.begin(),q.tokens.end(),tokens.begin())) return true; }
+ return false;
+}
+void KvPrefixCacheManager::save_intermediate_checkpoint(int slot,const std::vector<int32_t>& tokens,bool keep_hot) {
+ auto& p=*p_; int len=static_cast<int>(tokens.size()); if(len<64 || (!p.c.max_cpu_tail_slots&&!p.c.max_disk_tail_slots) || has_checkpoint_prefix(tokens,len)) return;
+ commit_full_blocks(slot,tokens,len); int id=p.add_checkpoint(slot,tokens,len,false); if(id>=0&&!keep_hot) p.checkpoints[id].superseded=true;
+}
+AcquireResult KvPrefixCacheManager::upgrade_empty_slot_prefix(int slot,const std::vector<int32_t>& prompt,int initial) {
+ auto& p=*p_; if(!p.valid_slot(slot)||p.slots[slot].committed_blocks!=0) return {false,slot,0,{}};
+ std::vector<uint64_t> hashes; compute_prefix_hashes(prompt,hashes); if(!peek_match_length_hashed(prompt,hashes)) return {false,slot,0,{}};
+ p.release(slot,-1); p.slots[slot]=Impl::Slot{};
+ if(p.counters.prefix_misses>0) --p.counters.prefix_misses; if(p.counters.total_prompt_tokens>=prompt.size()) p.counters.total_prompt_tokens-=prompt.size();
+ auto res=acquire_slot_for_prompt_hashed(prompt,hashes,initial); if(res.ok) return res;
+ auto& s=p.slots[slot]; s=Impl::Slot{}; s.state=1; p.op.reset_slot(slot); std::vector<int> blocks; p.alloc_batch(p.blocks(initial),blocks);
+ for(int b:blocks) { s.blocks.push_back(b); s.nodes.push_back(-1); } p.table(slot); ++p.counters.prefix_misses; p.counters.total_prompt_tokens+=prompt.size();
+ return {true,slot,0,s.blocks};
+}
 bool KvPrefixCacheManager::ensure_slot_capacity(int slot,int required) {
  auto& p=*p_; if(!p.valid_slot(slot)||required<0||required>p.c.max_context) return false; auto& s=p.slots[slot]; int add=p.blocks(required)-static_cast<int>(s.blocks.size()); if(add<=0) return true; int reclaimable=0; for(auto& candidate:p.slots) if(candidate.state==2 && p.checkpoints[candidate.checkpoint].partial>=0) ++reclaimable;
  if(add>p.available()+reclaimable) return false;

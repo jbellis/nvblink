@@ -175,7 +175,45 @@ void disk_commit() {
  }
  assert(disk.allocs==disk.frees); assert(disk.host_allocs==disk.host_frees);
 }
+void intermediate_and_upgrade() {
+ Fake f(30,3); auto ops=f.ops(); int copies=0; auto copy=ops.tail_d2h; ops.tail_d2h=[&](int s,void* p,int n){++copies;copy(s,p,n);};
+ KvPrefixCacheManager cache(config(30,3,30,3),ops);
+ std::vector<int32_t> t(160); for(int i=0;i<160;++i)t[i]=100+i;
+ auto first=cache.acquire_slot_for_prompt(t,160); auto second=cache.acquire_slot_for_prompt(t,160); assert(first.ok&&second.ok);
+ auto before=cache.stats(); auto no=cache.upgrade_empty_slot_prefix(second.slot,t,160); auto after=cache.stats();
+ assert(!no.ok && before.prefix_misses==after.prefix_misses && before.total_prompt_tokens==after.total_prompt_tokens && before.gpu_blocks_free==after.gpu_blocks_free);
+ assert(!cache.has_checkpoint_prefix(t,64)); f.write(first.slot,t,0,64); std::vector<int32_t> p64(t.begin(),t.begin()+64); cache.save_intermediate_checkpoint(first.slot,p64,true); assert(cache.has_checkpoint_prefix(t,64));
+ int copied=copies; cache.save_intermediate_checkpoint(first.slot,p64,false); assert(copies==copied);
+ auto up=cache.upgrade_empty_slot_prefix(second.slot,t,160); assert(up.ok&&up.matched_tokens==64); f.check(up.slot,t,64);
+ after=cache.stats(); assert(after.prefix_hits==1&&after.prefix_misses==1&&after.total_prompt_tokens==320&&after.total_matched_tokens==64);
+ f.write(first.slot,t,64,96); std::vector<int32_t> p96(t.begin(),t.begin()+96); cache.save_prefill_checkpoint(first.slot,p96);
+ f.write(first.slot,t,96,128); std::vector<int32_t> p128(t.begin(),t.begin()+128); cache.save_intermediate_checkpoint(first.slot,p128,false);
+ f.write(first.slot,t,128,160); cache.save_intermediate_checkpoint(first.slot,t,true);
+ assert(!cache.has_checkpoint_prefix(t,128)); assert(cache.has_checkpoint_prefix(t,64)); assert(cache.has_checkpoint_prefix(t,96)); assert(cache.has_checkpoint_prefix(t,160));
+ cache.release_slot(first.slot,t,160,false); cache.release_slot(up.slot,t,64,false);
+}
+void intermediate_keeps_matched_checkpoint_hot() {
+ Fake f(20,2); KvPrefixCacheManager cache(config(20,2,20,2),f.ops());
+ std::vector<int32_t> t(161); for(int i=0;i<161;++i)t[i]=i+1000;
+ auto x=cache.acquire_slot_for_prompt(t,161); f.write(x.slot,t,0,64); std::vector<int32_t> a(t.begin(),t.begin()+64); cache.save_intermediate_checkpoint(x.slot,a,true); cache.release_slot(x.slot,t,64,false);
+ x=cache.acquire_slot_for_prompt(t,161); assert(x.matched_tokens==64); f.write(x.slot,t,64,96); std::vector<int32_t> b(t.begin(),t.begin()+96); cache.save_intermediate_checkpoint(x.slot,b,false);
+ f.write(x.slot,t,96,128); std::vector<int32_t> c(t.begin(),t.begin()+128); cache.save_intermediate_checkpoint(x.slot,c,true);
+ assert(cache.has_checkpoint_prefix(t,64)); assert(!cache.has_checkpoint_prefix(t,96)); assert(cache.has_checkpoint_prefix(t,128)); cache.release_slot(x.slot,t,128,false);
+}
+void intermediate_preserves_lineage() {
+ Fake f(30,2); KvPrefixCacheManager cache(config(30,2,30,4),f.ops());
+ std::vector<int32_t> t(193); for(int i=0;i<193;++i)t[i]=i+400;
+ auto x=cache.acquire_slot_for_prompt(t,193); f.write(x.slot,t,0,64); std::vector<int32_t> a(t.begin(),t.begin()+64); cache.save_intermediate_checkpoint(x.slot,a,true); cache.release_slot(x.slot,t,64,false);
+ x=cache.acquire_slot_for_prompt(t,193); assert(x.matched_tokens==64); f.write(x.slot,t,64,96); std::vector<int32_t> b(t.begin(),t.begin()+96); cache.save_prefill_checkpoint(x.slot,b);
+ f.write(x.slot,t,96,128); std::vector<int32_t> c(t.begin(),t.begin()+128); cache.save_intermediate_checkpoint(x.slot,c,false);
+ f.write(x.slot,t,128,160); cache.release_slot(x.slot,t,160,true);
+ x=cache.acquire_slot_for_prompt(t,193); assert(x.matched_tokens==160); f.write(x.slot,t,160,192); std::vector<int32_t> d(t.begin(),t.begin()+192); cache.save_prefill_checkpoint(x.slot,d);
+ // The new prefill supersedes the matched turn and its original prefill, not the intermediate.
+ f.write(x.slot,t,192,193); cache.save_intermediate_checkpoint(x.slot,t,true);
+ assert(!cache.has_checkpoint_prefix(t,96)); cache.release_slot(x.slot,t,193,false);
+}
 int main() {
+ intermediate_and_upgrade(); intermediate_keeps_matched_checkpoint_hot(); intermediate_preserves_lineage();
  superseded_tail_eviction(); superseded_disk_tail_eviction(); disk_pressure(); disk_commit(); disk_idle_failure(); disk_shared_prefix_cold_oom(); disk_failed_block_cascades_gc(); disk_tail_cascade(); disk_randomized();
  disk_roundtrip(0,0,false,false); disk_roundtrip(1,1,false,false); disk_roundtrip(0,0,true,false); disk_roundtrip(0,0,false,true);
  Fake f(128,4); KvPrefixCacheManager m(config(128,4,256,16),f.ops()); std::vector<int32_t> a(550); for(int i=0;i<550;++i) a[i]=i+100;

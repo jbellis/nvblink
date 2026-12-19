@@ -275,6 +275,9 @@ int main(int argc, char** argv) {
         } else if (a == "--prefill-chunk") {
             opts.prefill_chunk = std::stoi(next_arg());
             serve_cfg.prefill_chunk = opts.prefill_chunk;
+        } else if (a == "--prefix-checkpoint-interval") {
+            serve_cfg.prefix_checkpoint_interval = std::stoi(next_arg());
+            if (serve_cfg.prefix_checkpoint_interval < 0) throw std::invalid_argument("prefix checkpoint interval must be nonnegative");
         } else if (a == "--gpu-mem-util") {
             opts.gpu_mem_util = std::stof(next_arg());
             serve_cfg.gpu_mem_util = opts.gpu_mem_util;

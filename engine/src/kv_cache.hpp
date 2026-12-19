@@ -63,6 +63,9 @@ public:
  int peek_match_length(const std::vector<int32_t>& prompt_tokens) const;
  bool ensure_slot_capacity(int slot,int required_num_tokens);
  void commit_full_blocks(int slot,const std::vector<int32_t>& tokens,int committed_len);
+ bool has_checkpoint_prefix(const std::vector<int32_t>& tokens,int len) const;
+ void save_intermediate_checkpoint(int slot,const std::vector<int32_t>& tokens,bool keep_hot);
+ AcquireResult upgrade_empty_slot_prefix(int slot,const std::vector<int32_t>& prompt,int initial);
  void save_prefill_checkpoint(int slot,const std::vector<int32_t>& prompt_tokens);
  void release_slot(int slot,const std::vector<int32_t>& full_tokens,int committed_len,bool save_checkpoint);
  bool preempt_slot_to_cpu(int slot,const std::vector<int32_t>& full_tokens,int committed_len);
