@@ -77,7 +77,9 @@ struct KvPrefixCacheManager::Impl {
  bool older_tail(int candidate,int victim) const {
   if(victim<0) return true;
   const auto& a=checkpoints[candidate]; const auto& b=checkpoints[victim];
-  return a.superseded!=b.superseded ? a.superseded : a.used<b.used;
+  if(a.superseded!=b.superseded) return a.superseded;
+  if(a.shared_prefix!=b.shared_prefix) return !a.shared_prefix;
+  return a.used<b.used;
  }
  bool disk_tail_room() {
   if(disk_tails<c.max_disk_tail_slots) return true;
@@ -280,7 +282,8 @@ AcquireResult KvPrefixCacheManager::upgrade_empty_slot_prefix(int slot,const std
  auto& p=*p_; if(!p.valid_slot(slot)||p.slots[slot].committed_blocks!=0) return {false,slot,0,{}};
  std::vector<uint64_t> hashes; compute_prefix_hashes(prompt,hashes); if(!peek_match_length_hashed(prompt,hashes)) return {false,slot,0,{}};
  p.release(slot,-1); p.slots[slot]=Impl::Slot{};
- if(p.counters.prefix_misses>0) --p.counters.prefix_misses; if(p.counters.total_prompt_tokens>=prompt.size()) p.counters.total_prompt_tokens-=prompt.size();
+ if(p.counters.prefix_misses>0) --p.counters.prefix_misses;
+ if(p.counters.total_prompt_tokens>=prompt.size()) p.counters.total_prompt_tokens-=prompt.size();
  auto res=acquire_slot_for_prompt_hashed(prompt,hashes,initial); if(res.ok) return res;
  auto& s=p.slots[slot]; s=Impl::Slot{}; s.state=1; p.op.reset_slot(slot); std::vector<int> blocks; p.alloc_batch(p.blocks(initial),blocks);
  for(int b:blocks) { s.blocks.push_back(b); s.nodes.push_back(-1); } p.table(slot); ++p.counters.prefix_misses; p.counters.total_prompt_tokens+=prompt.size();

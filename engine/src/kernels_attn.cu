@@ -292,7 +292,7 @@ __global__ void __maxnreg__(128) attn_tensor(
     const int sp = blockIdx.z;
     const int slot = slots[first_t];
     const int p = t < end_t ? positions[t] : positions[last_t];
-    const int begin = SLIDING ? max(0, positions[first_t] - kSlidingWindow + 1) : 0;
+    const int begin = SLIDING ? max(0, (TREE ? tree.prefix_len[first_t] : positions[first_t]) - kSlidingWindow + 1) : 0;
     const int end = TREE ? tree.prefix_len[first_t] : positions[last_t] + 1;
     int lo, hi;
     if constexpr (SLIDING) {
@@ -940,7 +940,7 @@ __global__ void __maxnreg__(128) attn_tensor_fp8_kv(
     const int sp = blockIdx.z;
     const int slot = slots[first_t];
     const int p = t < end_t ? positions[t] : positions[last_t];
-    const int begin = SLIDING ? max(0, positions[first_t] - kSlidingWindow + 1) : 0;
+    const int begin = SLIDING ? max(0, (TREE ? tree.prefix_len[first_t] : positions[first_t]) - kSlidingWindow + 1) : 0;
     const int end = TREE ? tree.prefix_len[first_t] : positions[last_t] + 1;
     int lo, hi;
     if constexpr (SLIDING) {
