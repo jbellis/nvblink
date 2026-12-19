@@ -443,16 +443,24 @@ quantize_bf16_to_nvfp4_kernel(const __nv_bfloat16* __restrict__ x,
 }
 
 #if NVB_HW_FP4
-struct Sm120GemmSmem {
+__device__ __forceinline__ int swiz_q64(int row, int q) { return q ^ ((row >> 1) & 3); }
+
+template <int BM, int BK, int STAGES>
+struct alignas(16) Sm120GemmSmem {
     union {
         struct {
-            uint8_t a[2][128][64];
-            uint8_t b[2][128][64];
-            uint8_t sfa[2][128][8];
-            uint8_t sfb[2][128][8];
+            uint8_t a[STAGES][BM][BK / 2];
+            uint8_t b[STAGES][BM][BK / 2];
+            uint8_t sfa[STAGES][BM][BK / 16];
+            uint8_t sfb[STAGES][BM][BK / 16];
         } in;
-        uint8_t out[128][129];
+        __nv_bfloat16 out[BM][BM + 8];
     };
+};
+
+struct Sm120BFrag {
+    uint32_t b0, b1, b2, b3;
+    uint32_t sf0, sf1;
 };
 
 __device__ __forceinline__ uint32_t smem_u32addr(const void* p) {
@@ -471,6 +479,11 @@ __device__ __forceinline__ void cp_async_8(uint32_t dst, const void* src, bool v
                  :: "r"(dst), "l"(src), "r"(bytes) : "memory");
 }
 
+template <int N>
+__device__ __forceinline__ void cp_async_wait_group() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+
 __device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
                                             const uint8_t* p) {
     const uint32_t addr = smem_u32addr(p);
@@ -478,27 +491,29 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 }
 
-__device__ __forceinline__ void load_sm120_tile(Sm120GemmSmem& smem, int stage, int m_base, int n_base,
-                                                int k0, int M, int N,
+template <int BM, int BK, int STAGES, int THREADS>
+__device__ __forceinline__ void load_sm120_tile(Sm120GemmSmem<BM, BK, STAGES>& smem, int stage,
+                                                int m_base, int n_base, int k0, int M, int N,
                                                 const uint8_t* __restrict__ x_fp4,
                                                 const uint8_t* __restrict__ x_sf,
                                                 const Nvfp4Matrix& w) {
+    constexpr int kChunksPerRow = BK / 32;
     const size_t a_row_bytes = static_cast<size_t>(w.K) >> 1;
     const size_t sf_row_bytes = static_cast<size_t>(w.K) >> 4;
-    for (int idx = threadIdx.x; idx < 512; idx += 256) {
-        const int r = idx >> 2;
-        const int q = idx & 3;
+    for (int idx = threadIdx.x; idx < BM * kChunksPerRow; idx += THREADS) {
+        const int r = idx / kChunksPerRow;
+        const int q = idx % kChunksPerRow;
+        const int sq = swiz_q64(r, q);
         const bool av = m_base + r < M;
         const bool bv = n_base + r < N;
         const size_t arow = av ? static_cast<size_t>(m_base + r) : 0;
         const size_t brow = bv ? static_cast<size_t>(n_base + r) : 0;
-        cp_async_16(smem_u32addr(&smem.in.a[stage][r][q * 16]),
+        cp_async_16(smem_u32addr(&smem.in.a[stage][r][sq * 16]),
                     x_fp4 + arow * a_row_bytes + (k0 >> 1) + q * 16, av);
-        cp_async_16(smem_u32addr(&smem.in.b[stage][r][q * 16]),
+        cp_async_16(smem_u32addr(&smem.in.b[stage][r][sq * 16]),
                     w.weight + brow * a_row_bytes + (k0 >> 1) + q * 16, bv);
     }
-    if (threadIdx.x < 128) {
-        const int r = threadIdx.x;
+    for (int r = threadIdx.x; r < BM; r += THREADS) {
         const bool av = m_base + r < M;
         const bool bv = n_base + r < N;
         const size_t arow = av ? static_cast<size_t>(m_base + r) : 0;
@@ -510,119 +525,199 @@ __device__ __forceinline__ void load_sm120_tile(Sm120GemmSmem& smem, int stage, 
     }
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
-#endif
 
-__global__ void __launch_bounds__(256)
-nvfp4_gemm_sm120_kernel(const uint8_t* __restrict__ x_fp4,
-                        const uint8_t* __restrict__ x_sf,
-                        const float* __restrict__ x_row_scale2,
-                        const Nvfp4Matrix w,
-                        __nv_bfloat16* __restrict__ y,
-                        int M) {
-#if NVB_HW_FP4
-    constexpr int BM = 128;
-    constexpr int BN = 128;
-    constexpr int BK = 128;
-    __shared__ Sm120GemmSmem smem;
+template <int BM, int BK, int STAGES>
+__device__ __forceinline__ Sm120BFrag load_sm120_b(Sm120GemmSmem<BM, BK, STAGES>& smem, int stage,
+                                                   int n0, int ks, int lane, int g) {
+    Sm120BFrag f;
+    const int bcol = n0 + (lane >> 4) * 8 + (lane & 7);
+    const int q = ks * 2 + ((lane >> 3) & 1);
+    ldmatrix_x4(f.b0, f.b1, f.b2, f.b3,
+                &smem.in.b[stage][bcol][swiz_q64(bcol, q) * 16]);
+    const int kgrp = ks * 4;
+    f.sf0 = *reinterpret_cast<const uint32_t*>(&smem.in.sfb[stage][n0 + g][kgrp]);
+    f.sf1 = *reinterpret_cast<const uint32_t*>(&smem.in.sfb[stage][n0 + 8 + g][kgrp]);
+    return f;
+}
+
+template <int BM, int BN>
+__device__ __forceinline__ void sm120_tile_base(int& m_base, int& n_base, int M, int N) {
+    constexpr int GROUP_M = 8;
+    const int tiles_m = (M + BM - 1) / BM;
+    const int tiles_n = (N + BN - 1) / BN;
+    const int tile = blockIdx.x;
+    const int tiles_per_group = GROUP_M * tiles_n;
+    const int group_id = tile / tiles_per_group;
+    const int first_m = group_id * GROUP_M;
+    const int actual_gm = min(GROUP_M, tiles_m - first_m);
+    const int in_group = tile - group_id * tiles_per_group;
+    const int tile_m = first_m + (in_group % actual_gm);
+    int tile_n = in_group / actual_gm;
+    if (group_id & 1) tile_n = tiles_n - 1 - tile_n;
+    m_base = tile_m * BM;
+    n_base = tile_n * BN;
+}
+
+template <int BM, int BN, int BK, int STAGES, int THREADS>
+__device__ __forceinline__ void nvfp4_gemm_sm120_body(Sm120GemmSmem<BM, BK, STAGES>& smem,
+                                                      const uint8_t* __restrict__ x_fp4,
+                                                      const uint8_t* __restrict__ x_sf,
+                                                      const float* __restrict__ x_row_scale2,
+                                                      const Nvfp4Matrix& w,
+                                                      __nv_bfloat16* __restrict__ y, int M) {
+    constexpr int WARPS_M = THREADS / 64;
+    constexpr int WN = BN / 16;
     const int N = w.N;
     const int K = w.K;
-    const int tiles_n = (N + BN - 1) / BN;
-    const int tiles_m = (M + BM - 1) / BM;
-    const int num_tiles = tiles_n * tiles_m;
+    int m_base, n_base;
+    sm120_tile_base<BM, BN>(m_base, n_base, M, N);
     const int warp = threadIdx.x >> 5;
-    const int warp_m = warp & 3;
-    const int warp_n = warp >> 2;
+    const int warp_m = warp & (WARPS_M - 1);
+    const int warp_n = warp / WARPS_M;
     const int lane = threadIdx.x & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
 
-    for (int tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
-        const int m_base = (tile / tiles_n) * BM;
-        const int n_base = (tile % tiles_n) * BN;
-        float acc[2][8][4];
+    float acc[2][WN][4];
 #pragma unroll
-        for (int wm = 0; wm < 2; ++wm)
+    for (int wm = 0; wm < 2; ++wm)
 #pragma unroll
-            for (int wn = 0; wn < 8; ++wn)
+        for (int wn = 0; wn < WN; ++wn)
 #pragma unroll
-                for (int i = 0; i < 4; ++i) acc[wm][wn][i] = 0.0f;
+            for (int i = 0; i < 4; ++i) acc[wm][wn][i] = 0.0f;
 
-        int stage = 0;
-        load_sm120_tile(smem, stage, m_base, n_base, 0, M, N, x_fp4, x_sf, w);
-        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    const int num_k = K / BK;
+    const int pre = min(STAGES - 1, num_k);
+    for (int s = 0; s < pre; ++s)
+        load_sm120_tile<BM, BK, STAGES, THREADS>(smem, s, m_base, n_base, s * BK, M, N,
+                                                x_fp4, x_sf, w);
+    int cur = 0;
+    int next = (STAGES - 1) % STAGES;
+    for (int ki = 0; ki < num_k; ++ki) {
+        const int rem = min(STAGES - 2, num_k - 1 - ki);
+        if (rem >= 2) cp_async_wait_group<2>();
+        else if (rem == 1) cp_async_wait_group<1>();
+        else cp_async_wait_group<0>();
         __syncthreads();
-        for (int k0 = 0; k0 < K; k0 += BK) {
-            if (k0 + BK < K)
-                load_sm120_tile(smem, stage ^ 1, m_base, n_base, k0 + BK, M, N, x_fp4, x_sf, w);
+        if (ki + STAGES - 1 < num_k) {
+            load_sm120_tile<BM, BK, STAGES, THREADS>(smem, next, m_base, n_base,
+                                                    (ki + STAGES - 1) * BK, M, N,
+                                                    x_fp4, x_sf, w);
+            if (++next == STAGES) next = 0;
+        }
+#pragma unroll 1
+        for (int ks = 0; ks < 2; ++ks) {
+            uint32_t a[2][4];
+            uint32_t sfa[2];
 #pragma unroll
-            for (int ks = 0; ks < 2; ++ks) {
-                const int kbyte = ks * 32;
-                const int kgrp = ks * 4;
+            for (int wm = 0; wm < 2; ++wm) {
+                const int m0 = warp_m * 32 + wm * 16;
+                const int arow = m0 + (lane & 15);
+                const int q = ks * 2 + (lane >> 4);
+                ldmatrix_x4(a[wm][0], a[wm][1], a[wm][2], a[wm][3],
+                            &smem.in.a[cur][arow][swiz_q64(arow, q) * 16]);
+                const int sf_m = m0 + g + 8 * (lane & 1);
+                sfa[wm] = *reinterpret_cast<const uint32_t*>(&smem.in.sfa[cur][sf_m][ks * 4]);
+            }
+            Sm120BFrag b_cur = load_sm120_b(smem, cur, warp_n * (BN / 2), ks, lane, g);
+#pragma unroll
+            for (int wn = 0; wn < WN; wn += 2) {
+                Sm120BFrag b_nxt = b_cur;
+                if (wn + 2 < WN)
+                    b_nxt = load_sm120_b(smem, cur, warp_n * (BN / 2) + (wn + 2) * 8,
+                                         ks, lane, g);
 #pragma unroll
                 for (int wm = 0; wm < 2; ++wm) {
-                    const int m0 = warp_m * 32 + wm * 16;
-                    uint32_t a0, a1, a2, a3;
-                    const int arow = m0 + (lane & 15);
-                    const int acol = kbyte + (lane >> 4) * 16;
-                    ldmatrix_x4(a0, a1, a2, a3, &smem.in.a[stage][arow][acol]);
-                    const int sf_m = m0 + g + 8 * (lane & 1);
-                    const uint32_t sfa = *reinterpret_cast<const uint32_t*>(&smem.in.sfa[stage][sf_m][kgrp]);
-#pragma unroll
-                    for (int wn = 0; wn < 8; wn += 2) {
-                        const int n0 = warp_n * 64 + wn * 8;
-                        uint32_t b00, b10, b01, b11;
-                        const int bcol = n0 + (lane >> 4) * 8 + (lane & 7);
-                        const int bbyte = kbyte + ((lane >> 3) & 1) * 16;
-                        ldmatrix_x4(b00, b10, b01, b11, &smem.in.b[stage][bcol][bbyte]);
-                        const uint32_t sfb0 = *reinterpret_cast<const uint32_t*>(&smem.in.sfb[stage][n0 + g][kgrp]);
-                        const uint32_t sfb1 = *reinterpret_cast<const uint32_t*>(&smem.in.sfb[stage][n0 + 8 + g][kgrp]);
-                        mma_nvfp4_m16n8k64(acc[wm][wn][0], acc[wm][wn][1], acc[wm][wn][2], acc[wm][wn][3],
-                                           a0, a1, a2, a3, b00, b10,
-                                           acc[wm][wn][0], acc[wm][wn][1], acc[wm][wn][2], acc[wm][wn][3],
-                                           sfa, sfb0);
-                        mma_nvfp4_m16n8k64(acc[wm][wn + 1][0], acc[wm][wn + 1][1],
-                                           acc[wm][wn + 1][2], acc[wm][wn + 1][3],
-                                           a0, a1, a2, a3, b01, b11,
-                                           acc[wm][wn + 1][0], acc[wm][wn + 1][1],
-                                           acc[wm][wn + 1][2], acc[wm][wn + 1][3],
-                                           sfa, sfb1);
-                    }
+                    mma_nvfp4_m16n8k64(acc[wm][wn][0], acc[wm][wn][1],
+                                       acc[wm][wn][2], acc[wm][wn][3],
+                                       a[wm][0], a[wm][1], a[wm][2], a[wm][3], b_cur.b0, b_cur.b1,
+                                       acc[wm][wn][0], acc[wm][wn][1],
+                                       acc[wm][wn][2], acc[wm][wn][3], sfa[wm], b_cur.sf0);
+                    mma_nvfp4_m16n8k64(acc[wm][wn + 1][0], acc[wm][wn + 1][1],
+                                       acc[wm][wn + 1][2], acc[wm][wn + 1][3],
+                                       a[wm][0], a[wm][1], a[wm][2], a[wm][3], b_cur.b2, b_cur.b3,
+                                       acc[wm][wn + 1][0], acc[wm][wn + 1][1],
+                                       acc[wm][wn + 1][2], acc[wm][wn + 1][3], sfa[wm], b_cur.sf1);
                 }
-            }
-            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-            __syncthreads();
-            stage ^= 1;
-        }
-
-#pragma unroll
-        for (int wm = 0; wm < 2; ++wm) {
-            const int m0 = warp_m * 32 + wm * 16;
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const int row = m_base + m0 + g + half * 8;
-                if (row >= M) continue;
-                const float as2 = x_row_scale2[row];
-                __nv_bfloat16* yrow = y + static_cast<size_t>(row) * N;
-#pragma unroll
-                for (int wn = 0; wn < 8; ++wn) {
-                    const int col = n_base + warp_n * 64 + wn * 8 + 2 * t;
-                    if (col >= N) continue;
-                    const float scale = as2 * seg_scale2_of_row(w, col);
-                    const int i = half * 2;
-                    const float v0 = acc[wm][wn][i] * scale;
-                    const float v1 = acc[wm][wn][i + 1] * scale;
-                    if (col + 1 < N && (col & 1) == 0) {
-                        const __nv_bfloat162 pair = __floats2bfloat162_rn(v0, v1);
-                        *reinterpret_cast<__nv_bfloat162*>(yrow + col) = pair;
-                    } else {
-                        yrow[col] = __float2bfloat16_rn(v0);
-                        if (col + 1 < N) yrow[col + 1] = __float2bfloat16_rn(v1);
-                    }
-                }
+                b_cur = b_nxt;
             }
         }
-        __syncthreads();
+        if (++cur == STAGES) cur = 0;
     }
+
+    float s2_wn[WN];
+#pragma unroll
+    for (int wn = 0; wn < WN; ++wn) {
+        const int col = n_base + warp_n * (BN / 2) + wn * 8 + 2 * t;
+        s2_wn[wn] = seg_scale2_of_row(w, col);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int wm = 0; wm < 2; ++wm) {
+        const int m0 = warp_m * 32 + wm * 16;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int r = m0 + g + half * 8;
+            const int row = m_base + r;
+            if (row >= M) continue;
+            const float as2 = x_row_scale2[row];
+#pragma unroll
+            for (int wn = 0; wn < WN; ++wn) {
+                const int c = warp_n * (BN / 2) + wn * 8 + 2 * t;
+                const float scale = as2 * s2_wn[wn];
+                const int i = half * 2;
+                *reinterpret_cast<__nv_bfloat162*>(&smem.out[r][c]) =
+                    __floats2bfloat162_rn(acc[wm][wn][i] * scale, acc[wm][wn][i + 1] * scale);
+            }
+        }
+    }
+    __syncthreads();
+    if (n_base + BN <= N && (N & 7) == 0) {
+        constexpr int kChunksPerRow = BN / 8;
+        for (int idx = threadIdx.x; idx < BM * kChunksPerRow; idx += THREADS) {
+            const int r = idx / kChunksPerRow;
+            const int c = idx % kChunksPerRow;
+            const int row = m_base + r;
+            if (row >= M) continue;
+            const uint4 v = *reinterpret_cast<const uint4*>(&smem.out[r][c * 8]);
+            *reinterpret_cast<uint4*>(y + static_cast<size_t>(row) * N + n_base + c * 8) = v;
+        }
+    } else {
+        for (int idx = threadIdx.x; idx < BM * BN; idx += THREADS) {
+            const int r = idx / BN;
+            const int c = idx % BN;
+            const int row = m_base + r;
+            const int col = n_base + c;
+            if (row < M && col < N) y[static_cast<size_t>(row) * N + col] = smem.out[r][c];
+        }
+    }
+}
+#endif
+
+__global__ void __launch_bounds__(256, 1)
+nvfp4_gemm_sm120_128x128_kernel(const uint8_t* __restrict__ x_fp4,
+                                const uint8_t* __restrict__ x_sf,
+                                const float* __restrict__ x_row_scale2,
+                                const Nvfp4Matrix w,
+                                __nv_bfloat16* __restrict__ y,
+                                int M) {
+#if NVB_HW_FP4
+    extern __shared__ uint8_t dyn_smem[];
+    auto& smem = *reinterpret_cast<Sm120GemmSmem<128, 128, 3>*>(dyn_smem);
+    nvfp4_gemm_sm120_body<128, 128, 128, 3, 256>(smem, x_fp4, x_sf, x_row_scale2, w, y, M);
+#endif
+}
+
+__global__ void __launch_bounds__(128, 3)
+nvfp4_gemm_sm120_64x64_kernel(const uint8_t* __restrict__ x_fp4,
+                              const uint8_t* __restrict__ x_sf,
+                              const float* __restrict__ x_row_scale2,
+                              const Nvfp4Matrix w,
+                              __nv_bfloat16* __restrict__ y,
+                              int M) {
+#if NVB_HW_FP4
+    __shared__ Sm120GemmSmem<64, 128, 3> smem;
+    nvfp4_gemm_sm120_body<64, 64, 128, 3, 128>(smem, x_fp4, x_sf, x_row_scale2, w, y, M);
 #endif
 }
 
@@ -638,10 +733,28 @@ void launch_sm120_w4a4(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bfloat
     float* x_row_scale2 = reinterpret_cast<float*>(scratch + row_scale_offset);
     quantize_bf16_to_nvfp4_kernel<<<M, 256, 0, stream>>>(x, x_fp4, x_sf, x_row_scale2, M, w.K);
     CUDA_CHECK(cudaGetLastError());
-    const int tiles_m = (M + 127) / 128;
-    const int tiles_n = (w.N + 127) / 128;
-    const int grid = std::min(tiles_m * tiles_n, 1024);
-    nvfp4_gemm_sm120_kernel<<<grid, 256, 0, stream>>>(x_fp4, x_sf, x_row_scale2, w, y, M);
+    const int tiles_m128 = (M + 127) / 128;
+    const int tiles_n128 = (w.N + 127) / 128;
+    if (tiles_m128 * tiles_n128 < 220) {
+        const int tiles_m = (M + 63) / 64;
+        const int tiles_n = (w.N + 63) / 64;
+        nvfp4_gemm_sm120_64x64_kernel<<<tiles_m * tiles_n, 128, 0, stream>>>(
+            x_fp4, x_sf, x_row_scale2, w, y, M);
+    } else {
+        const int grid = tiles_m128 * tiles_n128;
+        constexpr int kDynamicSmem = 55296;
+        static bool configured[16] = {};
+        int dev = 0;
+        CUDA_CHECK(cudaGetDevice(&dev));
+        if (!configured[dev]) {
+            CUDA_CHECK(cudaFuncSetAttribute(nvfp4_gemm_sm120_128x128_kernel,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            kDynamicSmem));
+            configured[dev] = true;
+        }
+        nvfp4_gemm_sm120_128x128_kernel<<<grid, 256, kDynamicSmem, stream>>>(
+            x_fp4, x_sf, x_row_scale2, w, y, M);
+    }
     CUDA_CHECK(cudaGetLastError());
     (void)scratch_elems;
 }
