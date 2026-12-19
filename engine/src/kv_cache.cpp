@@ -29,7 +29,7 @@ struct KvPrefixCacheManager::Impl {
  };
  struct Node { BlockKey key; int gpu=-1,disk=-1,refs=0; HostBuf cpu; uint64_t used=0; int gp=-1,gn=-1,cp=-1,cn=-1,dp=-1,dn=-1; bool ing=false,inc=false,ind=false; };
  struct Slot { int state=0, checkpoint=-1, committed_blocks=0,matched_cp=-1,prefill_cp=-1; uint64_t matched_gen=0,prefill_gen=0; uint64_t committed_parent=0; std::vector<int32_t> blocks; std::vector<int> nodes; };
- struct Checkpoint { bool live=true; std::vector<int32_t> tokens; std::vector<int> nodes; int idle=-1,partial=-1,disk_tail=-1,base_cp=-1; bool superseded=false; HostBuf tail,part; uint64_t hash=0,used=0,gen=0,base_gen=0; };
+ struct Checkpoint { bool live=true; std::vector<int32_t> tokens; std::vector<int> nodes; int idle=-1,partial=-1,disk_tail=-1,base_cp=-1; bool superseded=false,shared_prefix=false; HostBuf tail,part; uint64_t hash=0,used=0,gen=0,base_gen=0; };
  KvCacheConfig c; KvTransferOps op; KvCacheStats counters; uint64_t tick=0, epoch=1,next_cp_gen=0; size_t cpu_blocks=0,cpu_tails=0,disk_blocks=0,disk_tails=0;
  std::vector<Node> nodes; std::vector<int> free_nodes; std::unordered_map<BlockKey,int,BlockKeyHash> index;
  std::vector<Slot> slots; std::vector<int> owner; // -1 free, -2 active writable, -3 idle cached partial, otherwise node index
@@ -70,9 +70,9 @@ struct KvPrefixCacheManager::Impl {
  std::function<void(void*)> host_release() { return op.free_host?op.free_host:std::function<void(void*)>([](void* p){std::free(p);}); }
  void mark_superseded_lineage(int id,uint64_t gen) {
   if(id<0||id>=static_cast<int>(checkpoints.size())||!checkpoints[id].live||checkpoints[id].gen!=gen) return;
-  auto& cp=checkpoints[id]; cp.superseded=true;
-  if(cp.base_cp>=0 && cp.base_cp<static_cast<int>(checkpoints.size())) {auto& base=checkpoints[cp.base_cp]; if(base.live&&base.gen==cp.base_gen) base.superseded=true;}
-  for(auto& q:checkpoints) if(q.live&&q.base_cp==id&&q.base_gen==gen) q.superseded=true;
+  auto& cp=checkpoints[id]; if(cp.shared_prefix) return; cp.superseded=true;
+  if(cp.base_cp>=0 && cp.base_cp<static_cast<int>(checkpoints.size())) {auto& base=checkpoints[cp.base_cp]; if(base.live&&base.gen==cp.base_gen&&!base.shared_prefix) base.superseded=true;}
+  for(auto& q:checkpoints) if(q.live&&q.base_cp==id&&q.base_gen==gen&&!q.shared_prefix) q.superseded=true;
  }
  bool older_tail(int candidate,int victim) const {
   if(victim<0) return true;
@@ -274,7 +274,7 @@ bool KvPrefixCacheManager::has_checkpoint_prefix(const std::vector<int32_t>& tok
 }
 void KvPrefixCacheManager::save_intermediate_checkpoint(int slot,const std::vector<int32_t>& tokens,bool keep_hot) {
  auto& p=*p_; int len=static_cast<int>(tokens.size()); if(len<64 || (!p.c.max_cpu_tail_slots&&!p.c.max_disk_tail_slots) || has_checkpoint_prefix(tokens,len)) return;
- commit_full_blocks(slot,tokens,len); int id=p.add_checkpoint(slot,tokens,len,false); if(id>=0&&!keep_hot) p.checkpoints[id].superseded=true;
+ commit_full_blocks(slot,tokens,len); int id=p.add_checkpoint(slot,tokens,len,false); if(id>=0) { if(keep_hot) p.checkpoints[id].shared_prefix=true; else p.checkpoints[id].superseded=true; }
 }
 AcquireResult KvPrefixCacheManager::upgrade_empty_slot_prefix(int slot,const std::vector<int32_t>& prompt,int initial) {
  auto& p=*p_; if(!p.valid_slot(slot)||p.slots[slot].committed_blocks!=0) return {false,slot,0,{}};

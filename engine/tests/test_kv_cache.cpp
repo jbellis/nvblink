@@ -210,7 +210,7 @@ void intermediate_preserves_lineage() {
  x=cache.acquire_slot_for_prompt(t,193); assert(x.matched_tokens==160); f.write(x.slot,t,160,192); std::vector<int32_t> d(t.begin(),t.begin()+192); cache.save_prefill_checkpoint(x.slot,d);
  // The new prefill supersedes the matched turn and its original prefill, not the intermediate.
  f.write(x.slot,t,192,193); cache.save_intermediate_checkpoint(x.slot,t,true);
- assert(!cache.has_checkpoint_prefix(t,96)); cache.release_slot(x.slot,t,193,false);
+ assert(!cache.has_checkpoint_prefix(t,96)); assert(cache.has_checkpoint_prefix(t,64)); cache.release_slot(x.slot,t,193,false);
 }
 int main() {
  intermediate_and_upgrade(); intermediate_keeps_matched_checkpoint_hot(); intermediate_preserves_lineage();
