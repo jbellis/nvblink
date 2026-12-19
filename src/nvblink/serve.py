@@ -289,9 +289,9 @@ class ReplicaRouter:
         self._advance(endpoint, 'prefill', now)
         endpoint.in_flight_prefill_reqs = max(0, endpoint.in_flight_prefill_reqs - 1)
         endpoint.ema_prefill_work += max(0.0, uncached_work)
-        if rate > 0.0:
-            endpoint.obs_prefill_rate = float(rate)
-        if uncached_tokens >= 64:
+        if rate > 0.0 and uncached_tokens >= 1024:
+            endpoint.obs_prefill_rate = float(rate) if endpoint.obs_prefill_rate <= 0.0 else (0.7 * endpoint.obs_prefill_rate + 0.3 * float(rate))
+        if uncached_tokens >= 1024:
             endpoint.prefill_samples += 1
         self._advance(endpoint, 'decode', now)
         endpoint.in_flight_decode_reqs += 1
@@ -303,9 +303,9 @@ class ReplicaRouter:
         endpoint.in_flight_decode_reqs = max(0, endpoint.in_flight_decode_reqs - 1)
         if completion_tokens > 0:
             endpoint.ema_decode_tokens += completion_tokens
-        if rate > 0.0:
-            endpoint.obs_decode_rate = float(rate)
-        if completion_tokens >= 4:
+        if rate > 0.0 and completion_tokens >= 32:
+            endpoint.obs_decode_rate = float(rate) if endpoint.obs_decode_rate <= 0.0 else (0.7 * endpoint.obs_decode_rate + 0.3 * float(rate))
+        if completion_tokens >= 16:
             endpoint.decode_samples += 1
         self._recompute_weights(now)
 
@@ -331,13 +331,13 @@ class ReplicaRouter:
                 value = prior
                 if id(r) in rate_by_ep:
                     ratio = (rate_by_ep[id(r)] / max_rate) * max_ready_prior
-                    ratio = max(.15, min(1.0, max(.4 * prior, min(2.5 * prior, ratio))))
+                    ratio = max(.05, min(1.0, max(.25 * prior, min(2.5 * prior, ratio))))
                     alpha = min(.7, getattr(r, phase + '_samples') / 16.0)
                     value = (1 - alpha) * prior + alpha * ratio
                 weights.append(value)
             scale = max(weights)
             for r, value in zip(self.endpoints, weights):
-                setattr(r, phase + '_weight', max(.15, value / scale))
+                setattr(r, phase + '_weight', max(.05, value / scale))
 
     def _prefill_rates(self, connected):
         base_rates = []
@@ -428,7 +428,7 @@ class ReplicaRouter:
             if not is_warm_here:
                 decayed = r.sticky_work * math.exp(-max(0.0, now - r.sticky_ts) / 180.0) if r.sticky_ts > 0.0 else 0.0
                 sticky_s = 0.50 * decayed
-            hysteresis_s = (1.50 * min(1.0, max_match / max(1, length))) if (has_warm_home and not is_warm_here) else 0.0
+            hysteresis_s = (min(8.0, 2.0 + max_match / 8192.0) * min(1.0, max_match / max(1, length))) if (has_warm_home and not is_warm_here) else 0.0
             kv_s = 0.0
             cap = r.soft_prompt_cap if r.soft_prompt_cap is not None else int(capacity * .55)
             if length > cap:
@@ -852,8 +852,9 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
     specs, estimates, priors = [], [], []
     def factors(g):
         c = g.compute_cap
-        pw = 1.0 if c >= 12 else 1.35 if c >= 10 else 1.15 if c >= 9 else .45 if c >= 8.9 else .40 if c >= 8.6 else .70 if c >= 8 else .40
-        dw = 1.0 if c >= 12 else 1.40 if c >= 10 else 1.25 if c >= 9 else .35 if c >= 8.9 else .40 if c >= 8.6 else .80 if c >= 8 else .40
+        # SM120 uses native W4A4 NVFP4 Tensor Core prefill (~5K+ tok/s vs ~700 tok/s on Ada+A4000 TP2)
+        pw = 1.0 if c >= 12 else 1.35 if c >= 10 else 0.45 if c >= 9 else .10 if c >= 8.9 else .08 if c >= 8.6 else .20 if c >= 8 else .08
+        dw = 1.0 if c >= 12 else 1.40 if c >= 10 else 1.15 if c >= 9 else .28 if c >= 8.9 else .25 if c >= 8.6 else .55 if c >= 8 else .25
         if g.mem_clock_mhz > 0 and c not in (8.0, 9.0, 10.0) and g.mem_mib < 70000:
             ref_clk = 14000.0 if c >= 12 else 9500.0 if c >= 8.9 else 7500.0
             scale = .7 + .3 * max(.5, min(1.6, g.mem_clock_mhz / ref_clk))
@@ -871,19 +872,24 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
         scores = [factors(g) for g in group]
         pw, dw = min(x[0] for x in scores), min(x[1] for x in scores)
         if tp == 2:
-            same_cc = round(group[0].compute_cap, 1) == round(group[1].compute_cap, 1)
             pw *= 2
             dw *= 2
         priors.append((pw, dw))
-        specs.append(dict(tp=tp, devices=','.join(str(g.index) for g in group), max_batch=batch, prefill_chunk=4096 if head >= 5 else 2048, gpu_mem_util=util, gpu_reserve_gb=reserve))
+        specs.append(dict(tp=tp, devices=','.join(str(g.index) for g in group), max_batch=batch, prefill_chunk=4096 if head >= 12 else 2048, gpu_mem_util=util, gpu_reserve_gb=reserve, min_vram_gib=vram))
     if not specs:
         return []
+    max_pw = max(p[0] for p in priors)
+    max_dw = max(p[1] for p in priors)
     for spec, estimate, (pw, dw) in zip(specs, estimates, priors):
-        cap = max(8192, int(estimate * .55 // 1024) * 1024)
+        vram_gib = spec.pop('min_vram_gib')
+        norm_pw = round(max(.05, pw / max_pw), 3)
+        norm_dw = round(max(.05, dw / max_dw), 3)
+        # Keep giant long-context prompts on fast high-VRAM replicas; let slower low-VRAM pairs shine on short/mid turns
+        cap = 20480 if (vram_gib < 24 or norm_pw < 0.35) else None
         spec['soft_prompt_cap'] = cap
-        spec['prefill_weight'] = round(max(.15, pw / max(p[0] for p in priors)), 3)
-        spec['decode_weight'] = round(max(.15, dw / max(p[1] for p in priors)), 3)
-        spec['speed_weight'] = round((spec['prefill_weight'] + spec['decode_weight']) / 2, 3)
+        spec['prefill_weight'] = norm_pw
+        spec['decode_weight'] = norm_dw
+        spec['speed_weight'] = round((norm_pw + norm_dw) / 2, 3)
         spec['cpu_kv_gb'], spec['cpu_tail_slots'] = (8.0, 96) if cap else (12.0, 112 if len(specs) == 1 else 64)
     ram = 64.0 if avail_ram_gib is None else avail_ram_gib
     budget = (max(0.0, float(host_ram_gb)) if host_ram_gb is not None else
@@ -990,7 +996,7 @@ def main():
     p.add_argument('--tp-split', default='auto')
     p.add_argument('--max-batch', type=int)
     p.add_argument('--max-context', type=int, default=131072)
-    p.add_argument('--prefill-chunk', type=int, default=2048)
+    p.add_argument('--prefill-chunk', type=int)
     p.add_argument('--gpu-mem-util', type=float)
     p.add_argument('--gpu-reserve-gb', type=float)
     p.add_argument('--host-ram-gb', type=float)
@@ -1027,7 +1033,7 @@ def main():
         managers = []
         for item in specs:
             item['max_context'] = a.max_context
-            item['prefill_chunk'] = a.prefill_chunk
+            if a.prefill_chunk is not None: item['prefill_chunk'] = a.prefill_chunk
             if a.max_batch is not None: item['max_batch'] = a.max_batch
             if a.gpu_mem_util is not None: item['gpu_mem_util'] = a.gpu_mem_util
             if a.gpu_reserve_gb is not None: item['gpu_reserve_gb'] = a.gpu_reserve_gb
