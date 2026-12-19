@@ -90,7 +90,7 @@ __global__ void conv_kernel(const bf16* x,bf16* y,const bf16* base,const bf16* d
 }
 // One CTA per head. Normalize to BF16, then follow the reference's BF16 RoPE operations.
 __global__ void head_rope_kernel(const bf16* src,bf16* dst,const bf16* gain,int stride,int offset,
-                                 int heads,int rows,const DFlash2DraftRequest* req,int start,int ingest) {
+                                 int heads,int rows,const DFlash2DraftRequest* req,int start,int ingest,const int32_t* positions=nullptr) {
     int row=blockIdx.x/heads, head=blockIdx.x%heads, d=threadIdx.x;
     if(row>=rows||d>=128)return;
     __shared__ float sum[128]; __shared__ bf16 v[128];
@@ -99,7 +99,7 @@ __global__ void head_rope_kernel(const bf16* src,bf16* dst,const bf16* gain,int 
     for(int n=64;n;n>>=1){if(d<n)sum[d]+=sum[d+n];__syncthreads();}
     v[d]=__float2bfloat16_rn(x*rsqrtf(sum[0]/128.f+1e-5f)*__bfloat162float(gain[d]));
     __syncthreads();
-    int p=ingest?start+row:req[row/16].start_pos+row%16;
+    int p=positions?positions[row]:(ingest?start+row:req[row/16].start_pos+row%16);
     float f=float(p)*powf(500000.f,-float(2*(d%64))/128.f);
     float c=__bfloat162float(__float2bfloat16_rn(cosf(f)));
     float s=__bfloat162float(__float2bfloat16_rn(sinf(f)));
@@ -114,6 +114,18 @@ __global__ void store_context_kernel(const bf16* k,const bf16* kv,__half* ring,i
     size_t base=((size_t(slot)*5+layer)*2)*RING*kd+size_t(pos)*kd+d;
     ring[base]=__float2half(__bfloat162float(k[i]));
     ring[base+size_t(RING)*kd]=__float2half(__bfloat162float(kv[size_t(row)*2*kd+kd+d]));
+}
+__global__ void gather_capture_feats_kernel(const bf16* src,bf16* dst,const int32_t* rows) {
+ auto* d=reinterpret_cast<uint4*>(dst)+size_t(blockIdx.x)*(5*H/8);
+ auto* s=reinterpret_cast<const uint4*>(src)+size_t(rows[blockIdx.x])*(5*H/8);
+ for(int i=threadIdx.x;i<5*H/8;i+=blockDim.x)d[i]=s[i];
+}
+__global__ void store_context_batch_kernel(const bf16* k,const bf16* kv,__half* ring,const int32_t* slots,const int32_t* positions,int layer,int rows,int kd) {
+ size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=size_t(rows)*kd)return;
+ int row=i/kd,d=i%kd,pos=positions[row]%RING;
+ size_t base=((size_t(slots[row])*5+layer)*2)*RING*kd+size_t(pos)*kd+d;
+ ring[base]=__float2half(__bfloat162float(k[i]));
+ ring[base+size_t(RING)*kd]=__float2half(__bfloat162float(kv[size_t(row)*2*kd+kd+d]));
 }
 __global__ void block_v_kernel(const bf16* qkv,__half* out,int rows,int qd,int kd) {
     size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
@@ -237,7 +249,8 @@ struct DFlash2Worker::Impl {
     Nvfp4Matrix fc; Layer layer[5];
     bf16 *hn=nullptr,*fn=nullptr,*hp=nullptr,*pred=nullptr,*succ=nullptr;
     __half *ring=nullptr,*bk=nullptr,*bv=nullptr;
-    bf16 *ctx=nullptr,*ctxkv=nullptr,*ctxk=nullptr;
+    bf16 *ctx=nullptr,*ctxkv=nullptr,*ctxk=nullptr,*ing_feats=nullptr;
+    int32_t *ing_src=nullptr,*ing_slot=nullptr,*ing_pos=nullptr;
     bf16 *x=nullptr,*res=nullptr,*tmp=nullptr,*delta=nullptr,*qkv=nullptr,*q=nullptr,*k=nullptr,*att=nullptr,*gu=nullptr,*mid=nullptr,*slots=nullptr,*logits=nullptr,*hproj=nullptr;
     int32_t *ids=nullptr,*outids=nullptr,*localids=nullptr,*globalids=nullptr,*outcands=nullptr;
     float *outprob=nullptr,*localvals=nullptr,*globalvals=nullptr,*outcandq=nullptr;
@@ -302,6 +315,8 @@ void DFlash2Worker::init(const std::string& dir,const GlimmerConfig& target,cons
         }
         size_t n=size_t(max_batch)*16, nr=size_t(max_batch)*15;
         w.ring=a.alloc<__half>(size_t(max_batch)*5*2*RING*w.kd);
+        w.ing_src=a.alloc<int32_t>(WINDOW);w.ing_slot=a.alloc<int32_t>(WINDOW);w.ing_pos=a.alloc<int32_t>(WINDOW);
+        w.ing_feats=a.alloc<bf16>(size_t(256)*5*H);
         w.ctx=a.alloc<bf16>(size_t(WINDOW)*H);w.ctxkv=a.alloc<bf16>(size_t(WINDOW)*2*w.kd);w.ctxk=a.alloc<bf16>(size_t(WINDOW)*w.kd);
         w.x=a.alloc<bf16>(n*H);w.res=a.alloc<bf16>(n*H);w.tmp=a.alloc<bf16>(n*H);w.delta=a.alloc<bf16>(n*DELTA);
         w.qkv=a.alloc<bf16>(n*(w.qd+2*w.kd));w.q=a.alloc<bf16>(n*w.qd);w.k=a.alloc<bf16>(n*w.kd);
@@ -337,6 +352,40 @@ void DFlash2Worker::ingest_context(int slot,const bf16* feats,int start,int T,bf
         CUDA_CHECK_LAUNCH();
     }
     w.ctx_len[slot]=start+T;
+}
+__half* DFlash2Worker::ring_ptr() const { return impl_?impl_->ring:nullptr; }
+int DFlash2Worker::local_kv_heads() const { return impl_?impl_->kd/128:0; }
+void DFlash2Worker::set_ctx_len(int slot,int len) {
+ if(!impl_ || slot<0 || slot>=impl_->max_batch || len<0) throw std::invalid_argument("DFlash2Worker: invalid context length");
+ impl_->ctx_len[slot]=len;
+}
+void DFlash2Worker::ingest_context_batch(const std::vector<DFlash2IngestItem>& items,const bf16* feats,bf16* scratch,size_t scratch_n) {
+ if(!impl_)throw std::runtime_error("DFlash2Worker: not initialized");auto& w=*impl_;
+ size_t total=0;for(const auto& x:items){
+  if(x.slot<0||x.slot>=w.max_batch||x.start_pos<0||x.count<0||x.src_row_offset<0||x.start_pos>INT_MAX-x.count||x.src_row_offset>INT_MAX-x.count)throw std::invalid_argument("DFlash2Worker: invalid batch context");
+  total+=std::min(x.count,WINDOW);
+ }
+ if(total && !feats)throw std::invalid_argument("DFlash2Worker: missing features");
+ if(total>WINDOW){for(const auto& x:items)ingest_context(x.slot,feats+size_t(x.src_row_offset)*5*H,x.start_pos,x.count,scratch,scratch_n);return;}
+ if(total>16 && (!scratch||scratch_n<size_t(16)*5*H))throw std::invalid_argument("DFlash2Worker: insufficient ingestion dequant scratch");
+ std::vector<int32_t> src,slots,pos;src.reserve(total);slots.reserve(total);pos.reserve(total);
+ for(const auto& x:items){int skip=std::max(0,x.count-WINDOW);for(int j=skip;j<x.count;++j){src.push_back(x.src_row_offset+j);slots.push_back(x.slot);pos.push_back(x.start_pos+j);}}
+ CUDA_CHECK(cudaSetDevice(w.dev));if(w.blas->stream!=w.stream){w.blas->stream=w.stream;CUBLAS_CHECK(cublasSetStream(w.blas->handle,w.stream));}
+ for(size_t off=0;off<total;off+=256){int n=int(std::min(size_t(256),total-off));
+  CUDA_CHECK(cudaMemcpyAsync(w.ing_src,src.data()+off,n*sizeof(int32_t),cudaMemcpyHostToDevice,w.stream));
+  CUDA_CHECK(cudaMemcpyAsync(w.ing_slot,slots.data()+off,n*sizeof(int32_t),cudaMemcpyHostToDevice,w.stream));
+  CUDA_CHECK(cudaMemcpyAsync(w.ing_pos,pos.data()+off,n*sizeof(int32_t),cudaMemcpyHostToDevice,w.stream));
+  gather_capture_feats_kernel<<<n,256,0,w.stream>>>(feats,w.ing_feats,w.ing_src);
+  launch_nvfp4_linear(w.fc,w.ing_feats,w.ctx,n,scratch,scratch_n,*w.blas,w.stream);
+  launch_rmsnorm(w.ctx,w.hn,w.ctx,n,H,config_.rms_norm_eps,false,w.stream);
+  for(int l=0;l<5;++l){auto& a=w.layer[l];
+   launch_nvfp4_linear(a.kv,w.ctx,w.ctxkv,n,scratch,scratch_n,*w.blas,w.stream);
+   head_rope_kernel<<<n*(w.kd/128),128,0,w.stream>>>(w.ctxkv,w.ctxk,a.kn,2*w.kd,0,w.kd/128,n,nullptr,0,1,w.ing_pos);
+   size_t count=size_t(n)*w.kd;store_context_batch_kernel<<<(count+255)/256,256,0,w.stream>>>(w.ctxk,w.ctxkv,w.ring,w.ing_slot,w.ing_pos,l,n,w.kd);
+  }
+ }
+ if(total){CUDA_CHECK_LAUNCH();CUDA_CHECK(cudaStreamSynchronize(w.stream));}
+ for(const auto& x:items)w.ctx_len[x.slot]=x.start_pos+x.count;
 }
 void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs,const Nvfp4Matrix& embed,const Nvfp4Matrix& lm,bf16* scratch,size_t scratch_n,DualGpuComm* comm,std::vector<DFlash2DraftResult>& results) {
     if(!impl_)throw std::runtime_error("DFlash2Worker: not initialized");auto& w=*impl_;

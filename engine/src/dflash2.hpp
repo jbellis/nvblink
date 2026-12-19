@@ -26,6 +26,8 @@ struct DFlash2Config {
     static DFlash2Config load(const std::string& draft_dir);
 };
 
+struct DFlash2IngestItem { int slot=0, start_pos=0, count=0, src_row_offset=0; };
+
 struct DFlash2DraftRequest {
     int slot = 0;
     int32_t anchor_id = 0;
@@ -55,6 +57,10 @@ public:
     const DFlash2Config& config() const { return config_; }
     void ingest_context(int slot, const bf16* d_feats_cat, int start_pos, int T,
                         bf16* d_dequant_scratch, size_t scratch_elems);
+    __half* ring_ptr() const;
+    int local_kv_heads() const;
+    void set_ctx_len(int slot,int len);
+    void ingest_context_batch(const std::vector<DFlash2IngestItem>& items,const bf16* feats,bf16* scratch,size_t scratch_elems);
     void draft_batch(const std::vector<DFlash2DraftRequest>& reqs,
                      const Nvfp4Matrix& target_embed, const Nvfp4Matrix& target_lm_head,
                      bf16* d_dequant_scratch, size_t scratch_elems, DualGpuComm* comm,

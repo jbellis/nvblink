@@ -1,4 +1,6 @@
 #include "kernels_core.cuh"
+#include "cuda_utils.cuh"
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 namespace nvb {
@@ -268,4 +270,21 @@ __global__ void sample_full_kernel(const bf16* x,int V,int off,float mul,float c
  best=-INFINITY;bi=-1;uint64_t base=seeds[t]^splitmix64(pos[t]);for(int j=tid;j<V;j+=256){float z=cap*tanhf(__bfloat162float(row[j])*mul/cap);int id=off+j;if(isnan(z)||sample_key(z,id)<cutoff)continue;float u=rng_u01_f32_from_base(base,uint64_t(id)+1),score=z/temp-logf(-logf(u));if(sample_better(score,id,best,bi)){best=score;bi=id;}}maxs[tid]=best;maxid[tid]=bi;__syncthreads();for(int d=128;d;d>>=1){if(tid<d&&sample_better(maxs[tid+d],maxid[tid+d],maxs[tid],maxid[tid])){maxs[tid]=maxs[tid+d];maxid[tid]=maxid[tid+d];}__syncthreads();}if(!tid)out[t]=maxid[0];
 }
 void launch_sample_full_vocab_tp1(const bf16* x,int T,int V,int off,float mul,float cap,const float* temp,const float* p,const int32_t* k,const uint64_t* seeds,const uint64_t* pos,int32_t* out,cudaStream_t s){if(T>0)sample_full_kernel<<<T,256,0,s>>>(x,V,off,mul,cap,temp,p,k,seeds,pos,out);}
+}
+
+namespace nvb {
+__global__ void copy_ring_tail_f16_kernel(__half* ring,__half* tail,int slot,int n,int start,int layers,int stride,int heads,bool restore) {
+ int plane=blockIdx.x, layer=plane/2, kv=plane%2, row_u4=heads*16;
+ for(int i=blockIdx.y;i<n;i+=gridDim.y) {
+  int pos=(start+i)%stride;
+  auto* r=reinterpret_cast<uint4*>(ring+(((size_t(slot)*layers+layer)*2+kv)*stride+pos)*heads*128);
+  auto* t=reinterpret_cast<uint4*>(tail+((size_t(layer)*2+kv)*n+i)*heads*128);
+  for(int j=threadIdx.x;j<row_u4;j+=blockDim.x) { if(restore) r[j]=t[j]; else t[j]=r[j]; }
+ }
+}
+void launch_copy_ring_tail_f16(__half* ring,__half* tail,int slot,int len,int layers,int stride,int window,int heads,bool restore,cudaStream_t stream) {
+ int n=std::min(len,window); if(n<=0)return;
+ copy_ring_tail_f16_kernel<<<dim3(layers*2,std::min(n,256)),256,0,stream>>>(ring,tail,slot,n,len-n,layers,stride,heads,restore);
+ CUDA_CHECK_LAUNCH();
+}
 }

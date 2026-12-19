@@ -9,6 +9,10 @@ namespace nvb {
 inline constexpr int kNumLayers=52, kNumGlobalLayers=13, kNumLocalLayers=39;
 inline constexpr int kHeadDim=128, kSlidingWindow=2048, kLocalRingStride=2080;
 inline constexpr int kGlobalBlockTokens=32;
+inline constexpr int kDraftNumLayers=5;
+constexpr size_t draft_slot_elements(int heads) { return size_t(kDraftNumLayers)*2*kLocalRingStride*heads*kHeadDim; }
+constexpr size_t draft_slot_bytes(int heads) { return draft_slot_elements(heads)*sizeof(__half); }
+constexpr size_t draft_tail_elements(int seq_len,int heads) { return size_t(kDraftNumLayers)*2*std::min(seq_len,kSlidingWindow)*heads*kHeadDim; }
 constexpr size_t global_block_elements(int heads) { return size_t(kNumGlobalLayers)*2*kGlobalBlockTokens*heads*kHeadDim; }
 constexpr size_t local_slot_elements(int heads) { return size_t(kNumLocalLayers)*2*kLocalRingStride*heads*kHeadDim; }
 constexpr size_t global_block_bytes(int heads) { return global_block_elements(heads)*sizeof(__half); }

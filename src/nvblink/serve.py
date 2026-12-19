@@ -898,8 +898,8 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
     return specs
 
 
-HOST_TAIL_GIB = .093
-DISK_TAIL_GIB = .094
+HOST_TAIL_GIB = .120
+DISK_TAIL_GIB = .121
 
 
 def _scale_host_cache(specs, budget, explicit=False):

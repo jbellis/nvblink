@@ -258,6 +258,9 @@ public:
 
     bool has_dflash2() const { return !workers_.empty() && workers_[0]->dflash != nullptr; }
     int dflash_n_draft() const { return opts_.dflash_n_draft; }
+    void dflash2_set_ctx_len(int slot,int len);
+    void dflash2_ingest_batch(const std::vector<DFlash2IngestItem>& items);
+    bool all_sm120() const;
     void dflash2_ingest(int slot, int start_pos, int T, int feat_row_offset = 0);
     std::vector<DFlash2DraftResult> dflash2_draft(const std::vector<DFlash2DraftRequest>& reqs);
 

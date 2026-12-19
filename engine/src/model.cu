@@ -544,7 +544,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
 
     const bool graph_eligible = use_cuda_graphs && !req.use_sliding_chunk &&
                                 (req.trace == nullptr) && !req.return_top10 &&
-                                (T <= 96) && (sample_mode != 2);
+                                (T <= 192) && (sample_mode != 2);
     if (graph_eligible) {
         DecodeGraphKey key{T, num_logits, splits_sliding, splits_global, attn_bq, sample_mode, custom_logit_idx, req.capture_dflash_feats};
         auto& entry = decode_graphs[key];
@@ -862,6 +862,14 @@ ForwardResult GlimmerEngine::forward_sample(const ForwardRequest& req, const std
         copy.sample_params = params.data();
     }
     return forward(copy);
+}
+
+bool GlimmerEngine::all_sm120() const { for(const auto& w:workers_)if(w->cc_major<12)return false;return !workers_.empty(); }
+void GlimmerEngine::dflash2_set_ctx_len(int slot,int len) { if(has_dflash2())for(auto& w:workers_)w->dflash->set_ctx_len(slot,len); }
+void GlimmerEngine::dflash2_ingest_batch(const std::vector<DFlash2IngestItem>& items) {
+ if(!has_dflash2() || items.empty())return;
+ auto run_rank=[&](int r){auto& w=*workers_[r];w.dflash->ingest_context_batch(items,w.d_capture_feats,w.d_dequant_scratch,w.dequant_scratch_elems);};
+ if(tp_size_==1)run_rank(0);else dispatch_tp2(run_rank);
 }
 
 void GlimmerEngine::dflash2_ingest(int slot, int start_pos, int T, int feat_row_offset) {
