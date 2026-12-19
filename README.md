@@ -34,18 +34,20 @@ Hardware: **2× RTX PRO 5000 Blackwell 48 GB (`sm_120`, P2P=yes, 1238 GB/s) + 1�
 
 ### Concurrent Long-Context Coding-Agent Traces (45 agents × 3 turns = 135 turns, `2K–70K` prompts, `T=1.0, top_p=0.95, top_k=64`)
 
-Exact apples-to-apples comparison on `bench/bench_agents_89.py` (all topologies: `0` failed requests, `100.0%` valid tool calls, `0` CPU/disk block restores):
+Exact apples-to-apples comparison on `bench/bench_agents_89.py` (all runs: `0` failed requests, `100.0%` valid tool calls):
 
 | Configuration / Topology | GPUs Used | `turns/min` | Wall Time | Uncached Prefill | Output Tok/s | TTFT p50 / p99 | Mean Accept | vs Baseline |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| *Original 4-GPU Baseline (`1f43540`)* | 4 GPUs (`1\|3\|0,2`) | 19.34 | 418.9s | 3,204 tok/s | 51.9 tok/s | — | 5.29 | 1.00× |
-| **1× Blackwell TP=1** (`--replicas 1`) | 1× B5000 | **57.20** | 141.6s | 8,112 tok/s | 157.0 tok/s | 15.1s / 129.1s | 5.76 | 2.96× |
-| **Blackwell TP=2 + Ada/A4000 TP=2** (`1,3\|0,2`) | 4 GPUs (2 replicas) | **73.26** | 110.6s | 10,389 tok/s | 204.4 tok/s | 15.0s / 88.4s | 6.04 | 3.79× |
-| **2× Blackwell DP** (`--replicas "1\|3"`) | 2× B5000 | **111.09** | 72.9s | 15,756 tok/s | 299.8 tok/s | 9.0s / 54.0s | 5.80 | 5.74× |
-| **4-GPU Hetero Auto (`--replicas auto`)** | **All 4 GPUs (`1\|3\|0,2`)** | **117.21** | **69.1s** | **16,962 tok/s** | **320.0 tok/s** | **6.5s / 49.3s** | **6.05** | **6.06×** |
+| **`muse-inference 0.1.0rc5` (2× TP=1 + sticky proxy, DFlash) — *Baseline*** | 2× B5000 | 26.05 | 310.9s | 9,704 tok/s | 74.7 tok/s | 85.4s / 108.4s | — | 1.00× |
+| *`nvblink` v0 (naive `i2engine` port, `1f43540`)* | 4 GPUs (`1\|3\|0,2`) | 19.34 | 418.9s | 3,204 tok/s | 51.9 tok/s | 48.3s / — | 5.29 | 0.74× |
+| **`nvblink` 1× Blackwell TP=1** (`--replicas 1`) | 1× B5000 | **57.20** | 141.6s | 8,112 tok/s | 157.0 tok/s | 15.1s / 129.1s | 5.76 | 2.20× |
+| **`nvblink` Blackwell TP=2 + Ada/A4000 TP=2** (`1,3\|0,2`) | 4 GPUs (2 replicas) | **73.26** | 110.6s | 10,389 tok/s | 204.4 tok/s | 15.0s / 88.4s | 6.04 | 2.81× |
+| **`nvblink` 2× Blackwell DP** (`--replicas "1\|3"`) | 2× B5000 | **111.09** | 72.9s | 15,756 tok/s | 299.8 tok/s | 9.0s / 54.0s | 5.80 | **4.26×** |
+| **`nvblink` 4-GPU Hetero Auto (`--replicas auto`)** | **All 4 GPUs (`1\|3\|0,2`)** | **117.21** | **69.1s** | **16,962 tok/s** | **320.0 tok/s** | **6.5s / 49.3s** | **6.05** | **4.50×** |
 
+- **`muse-inference` baseline details:** Meta's official `Muse-Glimmer-1.5-30B-ExecuTorch/cuda-nvfp4-text/model.pte` on `muse-inference==0.1.0rc5` (native `sm120` CUDA AOTI + Helion prefill + captured CUDA graphs, `--dflash --dflash-n-draft 15 --concurrency 4 --prefix-cache-entries 8`, the max allowed by the `.pte`'s `--max-kv-seqs=16` cap) behind an async sticky-prefix queueing proxy across both Blackwells (the published NVFP4 `.pte` cannot run on the Ada 4000 or Ampere A4000). On `1× B5000` alone, `muse-inference` scored `13.23 turns/min` with DFlash (`612.4s`, `4,935` uncached tok/s) and `13.51 turns/min` without DFlash (`599.4s`, `5,054` uncached tok/s). The `4.26×` per-GPU (`4.50×` full-box) gain combines 3-tier prefix caching (`63–64%` hit / `93%` Turn 2+ vs `6.1%` under `muse-inference`'s 8-entry GPU cache cap) with ~`1.6–2.0×` faster raw NVFP4+FP8 kernels.
 - Adding the Ada 4000 + A4000 INT4 W4A8 replica (`0,2`) on top of 2× Blackwell DP adds **+5.5% throughput** (`2.05×` single Blackwell) and cuts **median TTFT by 28%** (`9.0s → 6.5s`).
-- See [docs/autoresearch.md](docs/autoresearch.md) for the complete 25-experiment optimization record, including discarded experiments, failure postmortems, and `nsys` profile evolution.
+- See [docs/autoresearch.md](docs/autoresearch.md) for the complete 25-experiment optimization record (**6.06×** from the initial v0 port `19.34 → 117.21 turns/min`), including discarded experiments, failure postmortems, and `nsys` profile evolution.
 
 ### Single-Stream Long-Context & Golden Parity
 
