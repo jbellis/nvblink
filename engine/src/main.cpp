@@ -86,7 +86,7 @@ int run_verify_ref(nvb::GlimmerEngine& engine, const std::string& ref_path, bool
                                 : 0.0;
 
         std::printf("[%s] len=%zu | step0 top1=%d (ref=%d, %s) logit=%.4f (ref=%.4f, diff=%.4f) | "
-                    "prefix=%d/%d | prefill=%.0f tok/s | decode=%.1f tok/s\n",
+                    "prefix=%d/%d | prefill=%.0f tok/s | decode=%.1f tok/s (accept=%.2f)\n",
                     name.c_str(), prompt_ids.size(),
                     top10.empty() ? -1 : top10[0].first,
                     ref_top10_ids.empty() ? -1 : ref_top10_ids[0],
@@ -95,7 +95,7 @@ int run_verify_ref(nvb::GlimmerEngine& engine, const std::string& ref_path, bool
                     ref_top10_logits.empty() ? 0.0f : ref_top10_logits[0],
                     top1_logit_diff,
                     prefix_match, cmp_n,
-                    prefill_tps, decode_tps);
+                    prefill_tps, decode_tps, timing.mean_accept_len);
 
         if (trace.enabled && p.contains("layer_traces")) {
             const auto& ref_traces = p.at("layer_traces");
@@ -255,7 +255,8 @@ int main(int argc, char** argv) {
             opts.model_dir = next_arg();
             serve_cfg.model_dir = opts.model_dir;
         } else if (a == "--draft-model-dir") {
-            serve_cfg.draft_model_dir = next_arg();
+            opts.draft_model_dir = next_arg();
+            serve_cfg.draft_model_dir = opts.draft_model_dir;
         } else if (a == "--devices") {
             opts.devices = parse_devices(next_arg());
             serve_cfg.devices = opts.devices;
@@ -300,7 +301,10 @@ int main(int argc, char** argv) {
         } else if (a == "--speculative") {
             serve_cfg.speculative = next_arg();
         } else if (a == "--dflash-n-draft") {
-            serve_cfg.dflash_n_draft = std::stoi(next_arg());
+            opts.dflash_n_draft = std::stoi(next_arg());
+            serve_cfg.dflash_n_draft = opts.dflash_n_draft;
+        } else if (a == "--no-cuda-graphs") {
+            opts.use_cuda_graphs = false;
         } else if (a == "--tree-size") {
             (void)next_arg(); // accepted for compatibility
         } else if (a == "--verify-ref") {

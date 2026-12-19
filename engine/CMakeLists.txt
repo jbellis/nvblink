@@ -27,6 +27,7 @@ add_executable(nvblink_engine
     src/server_ipc.cpp
     src/kv_cache.cpp
     src/disk_kv.cpp
+    src/dflash2.cu
     src/model.cu
     src/kernels_core.cu
     src/kernels_attn.cu

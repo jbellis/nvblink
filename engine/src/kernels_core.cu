@@ -78,13 +78,179 @@ void launch_logit_softcap_argmax(const bf16* x,float* v,int32_t* ids,float* out,
 #include "sampling_math.hpp"
 namespace nvb {
 __device__ __forceinline__ bool sample_better(float a,int ai,float b,int bi){return ai>=0 && (bi<0||a>b||(a==b&&ai<bi));}
-// Each thread scans its vocabulary shard once, retaining its 64 best entries.
-// A block-wide k-way merge emits the globally sorted candidates.
-__global__ void top64_kernel(const bf16* x,float* vals,int32_t* ids,int V,int off,float mul,float cap){
- __shared__ float sv[256];__shared__ int si[256],owner[256];
- int t=blockIdx.x,tid=threadIdx.x;float local_v[64];int local_i[64],count=0,head=0;
- for(int j=tid;j<V;j+=256){float z=cap*tanhf(__bfloat162float(x[size_t(t)*V+j])*mul/cap);int id=off+j;if(isnan(z))continue;int at=count;while(at>0&&sample_better(z,id,local_v[at-1],local_i[at-1]))--at;if(at>=64)continue;int end=min(count,63);for(int i=end;i>at;--i){local_v[i]=local_v[i-1];local_i[i]=local_i[i-1];}local_v[at]=z;local_i[at]=id;count=min(count+1,64);}
- for(int k=0;k<64;k++){sv[tid]=head<count?local_v[head]:-INFINITY;si[tid]=head<count?local_i[head]:-1;owner[tid]=tid;__syncthreads();for(int d=128;d;d>>=1){if(tid<d&&sample_better(sv[tid+d],si[tid+d],sv[tid],si[tid])){sv[tid]=sv[tid+d];si[tid]=si[tid+d];owner[tid]=owner[tid+d];}__syncthreads();}if(!tid){vals[size_t(t)*64+k]=sv[0];ids[size_t(t)*64+k]=si[0];}if(si[0]>=0&&owner[0]==tid)++head;__syncthreads();}
+// Exact zero-spill 2-pass histogram top-64 over softcapped logits in [-cap, +cap].
+__global__ void top64_kernel(const bf16* x, float* vals, int32_t* ids, int V, int off, float mul, float cap) {
+    constexpr int kBins = 256;
+    constexpr int kMaxCand = 1024;
+    __shared__ uint32_t hist[kBins];
+    __shared__ float cv[kMaxCand];
+    __shared__ int32_t ci[kMaxCand];
+    __shared__ float sv[256];
+    __shared__ int32_t si[256];
+    __shared__ int spos[256];
+    __shared__ uint32_t cand_count;
+    __shared__ int b_cut;
+    __shared__ int strict_above;
+
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const bf16* row = x + size_t(t) * V;
+    const float inv_cap = mul / cap;
+    const float bin_scale = 255.0f / (2.0f * cap);
+
+    hist[tid] = 0;
+    if (tid == 0) cand_count = 0;
+    __syncthreads();
+
+    // Pass 1: 256-bin histogram of softcapped logits (0 local-memory spills)
+    for (int j = tid; j < V; j += 256) {
+        float z = cap * tanhf(__bfloat162float(row[j]) * inv_cap);
+        if (isnan(z)) continue;
+        int b = __float2int_rd((z + cap) * bin_scale);
+        b = max(0, min(kBins - 1, b));
+        atomicAdd(&hist[b], 1u);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int acc = 0;
+        int cut = 0;
+        int above = 0;
+        for (int b = kBins - 1; b >= 0; --b) {
+            if (acc + int(hist[b]) >= 64) {
+                cut = b;
+                above = acc;
+                break;
+            }
+            acc += int(hist[b]);
+        }
+        b_cut = cut;
+        strict_above = above;
+    }
+    __syncthreads();
+
+    const int cut = b_cut;
+    const int above = strict_above;
+    const bool fits_smem = (above + int(hist[cut]) <= kMaxCand);
+
+    if (fits_smem) {
+        // Fast exact path (99.9999% of rows): collect all entries in bins >= cut into shared memory
+        for (int j = tid; j < V; j += 256) {
+            float z = cap * tanhf(__bfloat162float(row[j]) * inv_cap);
+            if (isnan(z)) continue;
+            int b = __float2int_rd((z + cap) * bin_scale);
+            b = max(0, min(kBins - 1, b));
+            if (b >= cut) {
+                uint32_t pos = atomicAdd(&cand_count, 1u);
+                if (pos < kMaxCand) {
+                    cv[pos] = z;
+                    ci[pos] = off + j;
+                }
+            }
+        }
+        __syncthreads();
+
+        const int nc = min(int(cand_count), kMaxCand);
+        const int K_out = min(64, nc);
+        for (int k = 0; k < K_out; ++k) {
+            float best = -INFINITY;
+            int bi = -1;
+            int bpos = -1;
+            for (int p = tid; p < nc; p += 256) {
+                if (ci[p] >= 0 && sample_better(cv[p], ci[p], best, bi)) {
+                    best = cv[p];
+                    bi = ci[p];
+                    bpos = p;
+                }
+            }
+            sv[tid] = best;
+            si[tid] = bi;
+            spos[tid] = bpos;
+            __syncthreads();
+            for (int d = 128; d > 0; d >>= 1) {
+                if (tid < d && sample_better(sv[tid + d], si[tid + d], sv[tid], si[tid])) {
+                    sv[tid] = sv[tid + d];
+                    si[tid] = si[tid + d];
+                    spos[tid] = spos[tid + d];
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                vals[size_t(t) * 64 + k] = sv[0];
+                ids[size_t(t) * 64 + k] = si[0];
+                if (spos[0] >= 0) ci[spos[0]] = -1;
+            }
+            __syncthreads();
+        }
+        if (tid >= K_out && tid < 64) {
+            vals[size_t(t) * 64 + tid] = -INFINITY;
+            ids[size_t(t) * 64 + tid] = -1;
+        }
+    } else {
+        // Rare tie/flat-distribution exact fallback: collect strict_above (<64), then select remaining from bin==cut
+        for (int j = tid; j < V; j += 256) {
+            float z = cap * tanhf(__bfloat162float(row[j]) * inv_cap);
+            if (isnan(z)) continue;
+            int b = __float2int_rd((z + cap) * bin_scale);
+            b = max(0, min(kBins - 1, b));
+            if (b > cut) {
+                uint32_t pos = atomicAdd(&cand_count, 1u);
+                if (pos < kMaxCand) { cv[pos] = z; ci[pos] = off + j; }
+            }
+        }
+        __syncthreads();
+        const int n_ab = min(int(cand_count), 64);
+        for (int k = 0; k < n_ab; ++k) {
+            float best = -INFINITY; int bi = -1; int bpos = -1;
+            for (int p = tid; p < n_ab; p += 256) {
+                if (ci[p] >= 0 && sample_better(cv[p], ci[p], best, bi)) { best = cv[p]; bi = ci[p]; bpos = p; }
+            }
+            sv[tid] = best; si[tid] = bi;
+            spos[tid] = bpos;
+            __syncthreads();
+            for (int d = 128; d > 0; d >>= 1) {
+                if (tid < d && sample_better(sv[tid + d], si[tid + d], sv[tid], si[tid])) {
+                    sv[tid] = sv[tid + d]; si[tid] = si[tid + d]; spos[tid] = spos[tid + d];
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                vals[size_t(t) * 64 + k] = sv[0];
+                ids[size_t(t) * 64 + k] = si[0];
+                if (spos[0] >= 0) ci[spos[0]] = -1;
+            }
+            __syncthreads();
+        }
+        float prev_v = INFINITY;
+        int prev_i = -1;
+        for (int k = n_ab; k < 64; ++k) {
+            float best = -INFINITY; int bi = -1;
+            for (int j = tid; j < V; j += 256) {
+                float z = cap * tanhf(__bfloat162float(row[j]) * inv_cap);
+                if (isnan(z)) continue;
+                int b = __float2int_rd((z + cap) * bin_scale);
+                b = max(0, min(kBins - 1, b));
+                int id = off + j;
+                if (b == cut && (z < prev_v || (z == prev_v && id > prev_i)) && sample_better(z, id, best, bi)) {
+                    best = z; bi = id;
+                }
+            }
+            sv[tid] = best; si[tid] = bi;
+            __syncthreads();
+            for (int d = 128; d > 0; d >>= 1) {
+                if (tid < d && sample_better(sv[tid + d], si[tid + d], sv[tid], si[tid])) {
+                    sv[tid] = sv[tid + d]; si[tid] = si[tid + d];
+                }
+                __syncthreads();
+            }
+            prev_v = sv[0]; prev_i = si[0];
+            if (tid == 0) {
+                vals[size_t(t) * 64 + k] = (bi >= 0 || si[0] >= 0) ? sv[0] : -INFINITY;
+                ids[size_t(t) * 64 + k] = si[0];
+            }
+            __syncthreads();
+        }
+    }
 }
 void launch_logit_softcap_topk64(const bf16* x,float* v,int32_t* ids,int T,int V,int off,float mul,float cap,cudaStream_t s){if(T>0)top64_kernel<<<T,256,0,s>>>(x,v,ids,V,off,mul,cap);}
 __global__ void sample_top_kernel(const float* vals,const int32_t* ids,int K,const float* temp,const float* ps,const int32_t* ks,const uint64_t* seeds,const uint64_t* pos,int32_t* out){

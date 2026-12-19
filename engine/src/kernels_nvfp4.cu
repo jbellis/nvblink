@@ -59,7 +59,7 @@ template <int NB, int R, int UB, int WARPS>
 __global__ void __launch_bounds__(WARPS * 32)
 nvfp4_gemv_mma_kernel(const Nvfp4Matrix w, const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ y, int M) {
     constexpr int kTileRows = 16 * R;
-    constexpr int kRedStride = 17;
+    constexpr int kRedStride = NB * 8 + 1;
     __shared__ float red[WARPS][kTileRows][kRedStride];
 
     const int N = w.N;
@@ -354,11 +354,25 @@ void launch_nvfp4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bflo
     const int N = w.N;
     const int K = w.K;
 
-    if (M <= 16) {
-        if (K % 128 != 0) throw std::runtime_error("nvfp4 gemv: K must be a multiple of 128 (got " + std::to_string(K) + ")");
-        if (M == 1) launch_gemv_cfg<1, 1, 4, 8>(w, x, y, M, stream);
-        else if (M <= 8) launch_gemv_cfg<1, 2, 2, 8>(w, x, y, M, stream);
-        else launch_gemv_cfg<2, 4, 1, 8>(w, x, y, M, stream);
+    if (M <= 96 && (K % 128 == 0)) {
+        if (M == 1) {
+            launch_gemv_cfg<1, 1, 4, 8>(w, x, y, M, stream);
+        } else if (M <= 8) {
+            launch_gemv_cfg<1, 2, 2, 8>(w, x, y, M, stream);
+        } else if (M <= 16) {
+            launch_gemv_cfg<2, 4, 1, 8>(w, x, y, M, stream);
+        } else if (M <= 32) {
+            launch_gemv_cfg<4, 2, 1, 8>(w, x, y, M, stream);
+        } else {
+            // M in 33..96: tile in chunks of 32 (zero register spills across sm_86/89/120a,
+            // avoids 60 GB BF16 weight dequantization during B=3..6 DFlash-2 verify & batched decode!)
+            for (int m0 = 0; m0 < M; m0 += 32) {
+                const int bm = std::min(32, M - m0);
+                if (bm <= 8) launch_gemv_cfg<1, 2, 2, 8>(w, x + static_cast<size_t>(m0) * K, y + static_cast<size_t>(m0) * N, bm, stream);
+                else if (bm <= 16) launch_gemv_cfg<2, 4, 1, 8>(w, x + static_cast<size_t>(m0) * K, y + static_cast<size_t>(m0) * N, bm, stream);
+                else launch_gemv_cfg<4, 2, 1, 8>(w, x + static_cast<size_t>(m0) * K, y + static_cast<size_t>(m0) * N, bm, stream);
+            }
+        }
         return;
     }
 

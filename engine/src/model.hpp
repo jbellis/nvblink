@@ -4,6 +4,7 @@
 #include "config.hpp"
 #include "cublas_helpers.cuh"
 #include "cuda_utils.cuh"
+#include "dflash2.hpp"
 #include "kernels_attn.cuh"
 #include "kernels_core.cuh"
 #include "kernels_nvfp4.cuh"
@@ -20,6 +21,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -38,6 +40,7 @@ struct LayerTrace {
 
 struct EngineOptions {
     std::string model_dir;
+    std::string draft_model_dir;
     std::vector<int> devices = {0};
     float tp_split = -1.0f; // <0 means auto bandwidth-weighted; (0,1) explicit rank0 fraction
     int max_batch = 8;
@@ -46,6 +49,8 @@ struct EngineOptions {
     float gpu_mem_util = 0.90f;
     float gpu_reserve_gb = 0.75f;
     int ar_blocks = 24;
+    int dflash_n_draft = 15;
+    bool use_cuda_graphs = true;
     bool verbose = true;
 };
 
@@ -54,6 +59,8 @@ struct StepTiming {
     double decode_ms = 0.0;
     int prompt_tokens = 0;
     int gen_tokens = 0;
+    int verify_steps = 0;
+    double mean_accept_len = 1.0;
 };
 
 struct ForwardRequest {
@@ -71,6 +78,10 @@ struct ForwardRequest {
     int chunk_start_pos = 0;
     // Optional per-logit-row sampling parameters (nullptr -> greedy argmax)
     const ServeSampleParams* sample_params = nullptr;
+    // Capture post-residual target hidden states for DFlash-2 layers [1,13,25,37,49]
+    bool capture_dflash_feats = false;
+    // Return [num_logits * 64] global softcapped top-64 (vals, ids) for lossless stochastic DFlash-2 verify
+    bool return_topk64 = false;
     // Optional diagnostic outputs (populated on rank 0 / merged across TP2)
     bool return_top10 = false;
     LayerTrace* trace = nullptr;
@@ -79,6 +90,35 @@ struct ForwardRequest {
 struct ForwardResult {
     std::vector<int32_t> argmax_ids;
     std::vector<std::pair<int32_t, float>> top10; // for last logit row when return_top10=true
+    std::vector<float> topk64_vals;   // [num_logits * 64] when return_topk64=true
+    std::vector<int32_t> topk64_ids;  // [num_logits * 64] when return_topk64=true
+};
+
+struct DecodeGraphKey {
+    int T = 0;
+    int num_logits = 0;
+    int splits_sliding = 1;
+    int splits_global = 1;
+    int sample_mode = 0;       // 0 = greedy, 1 = topk64
+    bool custom_logit_idx = false;
+    bool capture_feats = false;
+    bool operator==(const DecodeGraphKey&) const = default;
+};
+
+struct DecodeGraphKeyHash {
+    size_t operator()(const DecodeGraphKey& k) const noexcept {
+        size_t h = size_t(k.T) * 1315423911ULL;
+        h ^= size_t(k.num_logits) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= size_t(k.splits_sliding) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= size_t(k.splits_global) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= size_t((k.sample_mode << 2) | (int(k.custom_logit_idx) << 1) | int(k.capture_feats));
+        return h;
+    }
+};
+
+struct DecodeGraphEntry {
+    int hits = 0;
+    cudaGraphExec_t exec = nullptr;
 };
 
 struct GlimmerWorker {
@@ -143,12 +183,28 @@ struct GlimmerWorker {
     float* d_attn_scratch = nullptr;
     size_t attn_scratch_elems = 0;
 
+    // Optional DFlash-2 captured target features [max_capture_T, 5 * hidden]
+    static constexpr int kDFlashNumCaptureLayers = 5;
+    static constexpr int kDFlashCaptureLayers[5] = {1, 13, 25, 37, 49};
+    bf16* d_capture_feats = nullptr;
+    int max_capture_T = 0;
+
     // Pinned host staging for fast H2D/D2H
     int32_t* h_pinned_i32 = nullptr;
+    float* h_pinned_sample_f32 = nullptr;    // [2 * max_logits]: temps, top_ps
+    int32_t* h_pinned_sample_i32 = nullptr;  // [max_logits]: top_ks
+    uint64_t* h_pinned_sample_u64 = nullptr; // [2 * max_logits]: seeds, pos
+
+    bool use_cuda_graphs = true;
+    std::unordered_map<DecodeGraphKey, DecodeGraphEntry, DecodeGraphKeyHash> decode_graphs;
+
+    // Optional DFlash-2 speculative draft model
+    std::unique_ptr<DFlash2Worker> dflash;
 
     void init(const GlimmerConfig& config,
               const RankShard& rank_shard,
               const std::string& model_dir,
+              const std::string& draft_model_dir,
               int dev,
               int max_b,
               int max_ctx,
@@ -156,6 +212,7 @@ struct GlimmerWorker {
               int forced_global_blocks,
               float gpu_mem_util,
               float gpu_reserve_gb,
+              bool enable_cuda_graphs,
               bool verbose);
 
     void destroy();
@@ -196,6 +253,11 @@ public:
 
     ForwardResult forward(const ForwardRequest& req);
     ForwardResult forward_sample(const ForwardRequest& req, const std::vector<ServeSampleParams>& params);
+
+    bool has_dflash2() const { return !workers_.empty() && workers_[0]->dflash != nullptr; }
+    int dflash_n_draft() const { return opts_.dflash_n_draft; }
+    void dflash2_ingest(int slot, int start_pos, int T, int feat_row_offset = 0);
+    std::vector<DFlash2DraftResult> dflash2_draft(const std::vector<DFlash2DraftRequest>& reqs);
 
     // Offline helper: prefill prompt in chunks and greedily generate max_new_tokens.
     void generate_greedy(int slot,

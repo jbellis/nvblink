@@ -47,12 +47,38 @@ __global__ void softcap_row_to_f32_kernel(
     }
 }
 
+__global__ void copy_capture_layer_bf16_kernel(
+    const bf16* __restrict__ src,
+    bf16* __restrict__ dst,
+    int src_row_start,
+    int cap_T,
+    int H,
+    int slot_idx,
+    int num_slots) {
+    int t = blockIdx.x;
+    if (t >= cap_T) return;
+    const uint4* s4 = reinterpret_cast<const uint4*>(src + size_t(src_row_start + t) * H);
+    uint4* d4 = reinterpret_cast<uint4*>(dst + (size_t(t) * num_slots + slot_idx) * H);
+    const int n4 = H / 8;
+    for (int j = threadIdx.x; j < n4; j += blockDim.x) {
+        d4[j] = s4[j];
+    }
+}
+
+void launch_copy_capture_layer(
+    const bf16* src, bf16* dst, int src_row_start, int cap_T, int H, int slot_idx, int num_slots, cudaStream_t s) {
+    if (cap_T > 0) {
+        copy_capture_layer_bf16_kernel<<<cap_T, 256, 0, s>>>(src, dst, src_row_start, cap_T, H, slot_idx, num_slots);
+    }
+}
+
 } // namespace
 
 void GlimmerWorker::init(
     const GlimmerConfig& config,
     const RankShard& rank_shard,
     const std::string& model_dir,
+    const std::string& draft_model_dir,
     int dev,
     int max_b,
     int max_ctx,
@@ -60,14 +86,17 @@ void GlimmerWorker::init(
     int forced_global_blocks,
     float gpu_mem_util,
     float gpu_reserve_gb,
+    bool enable_cuda_graphs,
     bool verbose) {
     cfg = config;
     shard = rank_shard;
     device_id = dev;
+    use_cuda_graphs = enable_cuda_graphs;
     max_batch = max_b;
     max_context = max_ctx;
     max_T = std::max(prefill_chunk, max_b * 16);
     max_logits = std::max(64, max_b * 16);
+    max_capture_T = std::min(max_T, kSlidingWindow);
     max_blocks_per_slot = (max_context + kGlobalBlockTokens - 1) / kGlobalBlockTokens + 2;
 
     CUDA_CHECK(cudaSetDevice(dev));
@@ -116,6 +145,7 @@ void GlimmerWorker::init(
     scratch_bytes += align_up(size_t(max_logits) * sizeof(uint64_t)) * 2;        // sample seeds, pos
     scratch_bytes += align_up(dequant_scratch_elems * sizeof(bf16));
     scratch_bytes += align_up(attn_scratch_elems * sizeof(float));
+    scratch_bytes += align_up(size_t(max_capture_T) * kDFlashNumCaptureLayers * H * sizeof(bf16));
     scratch_bytes += 4ULL * 1024 * 1024; // alignment slack
 
     scratch_arena.init(dev, scratch_bytes);
@@ -151,6 +181,7 @@ void GlimmerWorker::init(
     d_sample_pos = scratch_arena.alloc<uint64_t>(max_logits);
     d_dequant_scratch = scratch_arena.alloc<bf16>(dequant_scratch_elems);
     d_attn_scratch = scratch_arena.alloc<float>(attn_scratch_elems);
+    d_capture_feats = scratch_arena.alloc<bf16>(size_t(max_capture_T) * kDFlashNumCaptureLayers * H);
 
     // Local SWA ring buffer
     const size_t local_ring_bytes = size_t(max_batch) * local_slot_bytes(shard.local_kv_heads);
@@ -161,8 +192,17 @@ void GlimmerWorker::init(
     CUDA_CHECK(cudaMalloc(&d_block_table, bt_bytes));
     CUDA_CHECK(cudaMemset(d_block_table, 0, bt_bytes));
 
-    // Pinned host staging (4 * max_T + max_logits ints)
+    // Pinned host staging (3 * max_T + 2 * max_logits ints + sample params)
     CUDA_CHECK(cudaHostAlloc(&h_pinned_i32, (size_t(max_T) * 3 + max_logits * 2) * sizeof(int32_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_pinned_sample_f32, size_t(max_logits) * 2 * sizeof(float), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_pinned_sample_i32, size_t(max_logits) * sizeof(int32_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_pinned_sample_u64, size_t(max_logits) * 2 * sizeof(uint64_t), cudaHostAllocDefault));
+
+    // Load optional DFlash-2 draft model BEFORE sizing global KV pool so VRAM budget accounts for it!
+    if (!draft_model_dir.empty()) {
+        dflash = std::make_unique<DFlash2Worker>();
+        dflash->init(draft_model_dir, cfg, shard, dev, max_batch, stream, &cublas, verbose);
+    }
 
     // Size global paged KV pool from remaining free VRAM
     CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
@@ -200,10 +240,18 @@ void GlimmerWorker::init(
 
 void GlimmerWorker::destroy() {
     CUDA_CHECK(cudaSetDevice(device_id));
+    for (auto& kv : decode_graphs) {
+        if (kv.second.exec) cudaGraphExecDestroy(kv.second.exec);
+    }
+    decode_graphs.clear();
+    if (dflash) { dflash->destroy(); dflash.reset(); }
     if (d_global_pool) { cudaFree(d_global_pool); d_global_pool = nullptr; }
     if (d_local_ring) { cudaFree(d_local_ring); d_local_ring = nullptr; }
     if (d_block_table) { cudaFree(d_block_table); d_block_table = nullptr; }
     if (h_pinned_i32) { cudaFreeHost(h_pinned_i32); h_pinned_i32 = nullptr; }
+    if (h_pinned_sample_f32) { cudaFreeHost(h_pinned_sample_f32); h_pinned_sample_f32 = nullptr; }
+    if (h_pinned_sample_i32) { cudaFreeHost(h_pinned_sample_i32); h_pinned_sample_i32 = nullptr; }
+    if (h_pinned_sample_u64) { cudaFreeHost(h_pinned_sample_u64); h_pinned_sample_u64 = nullptr; }
     scratch_arena.destroy();
     weights.destroy();
     cublas.destroy(device_id);
@@ -300,12 +348,8 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     const int kd = shard.local_kv_dim();
     const int inter = shard.local_inter;
 
-    // 1. Embedding lookup + weightless RMSNorm (eps=1e-5)
-    launch_nvfp4_embed(weights.embed_tokens, d_token_ids, d_x, T, true, cfg.rms_norm_eps, stream);
-    if (req.trace && req.trace->enabled &&
-        std::find(req.trace->record_layers.begin(), req.trace->record_layers.end(), -1) != req.trace->record_layers.end()) {
-        record_trace_tensor(d_x, T - 1, H, "embed", req.trace);
-    }
+    const int splits_sliding = choose_attn_splits(T, max_pos + 1, true);
+    const int splits_global = choose_attn_splits(T, max_pos + 1, false);
 
     AttentionCache cache{};
     cache.global_pool = d_global_pool;
@@ -321,85 +365,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         chunk.start_pos = req.chunk_start_pos;
     }
 
-    const int splits_sliding = choose_attn_splits(T, max_pos + 1, true);
-    const int splits_global = choose_attn_splits(T, max_pos + 1, false);
-
-    // 2. 52 Decoder layers
-    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
-        const LayerWeights& L = weights.layers[i];
-        const bool sliding = cfg.is_sliding[i];
-        const int kv_layer = sliding ? cfg.local_layer_idx[i] : cfg.global_layer_idx[i];
-
-        // Input centered RMSNorm (eps=1e-5)
-        launch_rmsnorm(d_x, L.in_norm, d_h, T, H, cfg.rms_norm_eps, true, stream);
-
-        // Fused QKV + Attention Gate projection
-        launch_nvfp4_linear(L.qkvg_proj, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
-
-        // QK weightless RMSNorm + Q*3.87 + conditional RoPE + KV cache store
-        SlidingChunkBuffer layer_chunk = sliding ? chunk : SlidingChunkBuffer{};
-        launch_qk_norm_rope_kv_store(
-            d_qkvg, d_q, d_slots, d_positions, T, q_heads, kv_heads, kv_layer,
-            sliding, cfg.layer_rope_theta[i], cfg.rms_norm_eps, cfg.qk_scale_factor,
-            cache, layer_chunk, stream);
-
-        // GQA-16 Attention
-        launch_attention_gqa16(
-            d_q, d_attn_out, d_slots, d_positions, T, q_heads, kv_layer,
-            sliding, cache, layer_chunk, sliding ? splits_sliding : splits_global,
-            d_attn_scratch, stream);
-
-        // Commit sliding prefill chunk into ring after attention completes
-        if (sliding && layer_chunk.k != nullptr) {
-            launch_commit_sliding_chunk_to_ring(
-                layer_chunk.k, layer_chunk.v, d_local_ring, req.chunk_slot, kv_layer,
-                kv_heads, req.chunk_start_pos, T, stream);
-        }
-
-        // Attention output sigmoid gate + o_proj
-        launch_attention_gate(d_qkvg, d_attn_out, d_gated, T, qd, kd, stream);
-        launch_nvfp4_linear(L.o_proj, d_gated, d_o_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
-        if (shard.tp_size == 2) {
-            launch_allreduce_bf16_2gpu(*comm, shard.rank, d_o_out, d_o_out, T * H, stream);
-        }
-
-        // Fused post_attention_layernorm (eps=1e-8) + residual add + pre_feedforward_layernorm (eps=1e-5)
-        launch_post_norm_res_pre_norm(
-            d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_h,
-            T, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream);
-
-        // SwiGLU MLP: fused gate_up -> silu(gate)*up -> down_proj
-        launch_nvfp4_linear(L.mlp_gate_up, d_h, d_gate_up, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
-        launch_swiglu(d_gate_up, d_mlp_mid, T, inter, stream);
-        launch_nvfp4_linear(L.mlp_down, d_mlp_mid, d_mlp_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
-        if (shard.tp_size == 2) {
-            launch_allreduce_bf16_2gpu(*comm, shard.rank, d_mlp_out, d_mlp_out, T * H, stream);
-        }
-
-        // post_feedforward_layernorm (eps=1e-8) + residual add
-        launch_post_norm_res(d_x, d_mlp_out, L.post_ff_norm, T, H, cfg.post_norm_eps, stream);
-
-        if (req.trace && req.trace->enabled &&
-            std::find(req.trace->record_layers.begin(), req.trace->record_layers.end(), i) != req.trace->record_layers.end()) {
-            record_trace_tensor(d_x, T - 1, H, "layer_" + std::to_string(i), req.trace);
-        }
-    }
-
-    // 3. Gather tokens needing logits + Final PLAIN RMSNorm (gain = w, NOT 1+w!)
-    const bf16* norm_in = d_x;
-    if (num_logits != T || req.logit_indices != nullptr) {
-        launch_gather_rows_bf16(d_x, d_logit_indices, d_h, num_logits, H, stream);
-        norm_in = d_h;
-    }
-    launch_rmsnorm(norm_in, weights.final_norm, d_final_h, num_logits, H, cfg.rms_norm_eps, false, stream);
-    if (req.trace && req.trace->enabled &&
-        std::find(req.trace->record_layers.begin(), req.trace->record_layers.end(), 999) != req.trace->record_layers.end()) {
-        record_trace_tensor(d_final_h, num_logits - 1, H, "final_norm", req.trace);
-    }
-
-    // 4. LM head + softcap argmax / stochastic sampling
-    launch_nvfp4_linear(weights.lm_head, d_final_h, d_logits, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
-
+    // Determine sampling mode & stage sample params BEFORE graph body
     bool any_stochastic = false;
     bool all_topk64 = true;
     if (req.sample_params != nullptr) {
@@ -412,20 +378,15 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             }
         }
     }
-
-    const int32_t* out_id_ptr = d_max_id;
-    if (!any_stochastic) {
-        launch_logit_softcap_argmax(
-            d_logits, d_max_val, d_max_id, nullptr, num_logits, shard.local_vocab,
-            shard.vocab_start, cfg.output_multiplier, cfg.final_logit_softcapping, stream);
-        if (shard.tp_size == 2) {
-            launch_argmax_reduce_2gpu(*comm, shard.rank, d_max_val, d_max_id, d_global_id, num_logits, stream);
-            out_id_ptr = d_global_id;
-        }
-    } else {
-        std::vector<float> h_temps(num_logits), h_top_ps(num_logits);
-        std::vector<int32_t> h_top_ks(num_logits);
-        std::vector<uint64_t> h_seeds(num_logits), h_pos(num_logits);
+    int sample_mode = 0; // 0 = greedy, 1 = topk64, 2 = full_vocab_tp1, 3 = topk64_only
+    if (req.return_topk64) {
+        sample_mode = 3;
+    } else if (any_stochastic) {
+        float* h_temps = h_pinned_sample_f32;
+        float* h_top_ps = h_pinned_sample_f32 + max_logits;
+        int32_t* h_top_ks = h_pinned_sample_i32;
+        uint64_t* h_seeds = h_pinned_sample_u64;
+        uint64_t* h_pos = h_pinned_sample_u64 + max_logits;
         for (int i = 0; i < num_logits; ++i) {
             h_temps[i] = req.sample_params[i].temperature;
             h_top_ps[i] = req.sample_params[i].top_p;
@@ -433,19 +394,116 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             h_seeds[i] = req.sample_params[i].seed;
             h_pos[i] = req.sample_params[i].pos;
         }
-        CUDA_CHECK(cudaMemcpyAsync(d_sample_temps, h_temps.data(), size_t(num_logits) * sizeof(float), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_sample_top_ps, h_top_ps.data(), size_t(num_logits) * sizeof(float), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_sample_top_ks, h_top_ks.data(), size_t(num_logits) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_sample_seeds, h_seeds.data(), size_t(num_logits) * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_sample_pos, h_pos.data(), size_t(num_logits) * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_sample_temps, h_temps, size_t(num_logits) * sizeof(float), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_sample_top_ps, h_top_ps, size_t(num_logits) * sizeof(float), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_sample_top_ks, h_top_ks, size_t(num_logits) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_sample_seeds, h_seeds, size_t(num_logits) * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_sample_pos, h_pos, size_t(num_logits) * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+        sample_mode = (shard.tp_size == 1 && !all_topk64) ? 2 : 1;
+    }
 
-        if (shard.tp_size == 1 && !all_topk64) {
+    const bool custom_logit_idx = (num_logits != T || req.logit_indices != nullptr);
+    const int cap_T = req.capture_dflash_feats ? std::min(T, max_capture_T) : 0;
+    const int cap_src_start = T - cap_T;
+
+    const int32_t* out_id_ptr = (sample_mode == 0 && shard.tp_size == 1) ? d_max_id : d_global_id;
+
+    auto launch_body = [&]() {
+        // 1. Embedding lookup + weightless RMSNorm (eps=1e-5)
+        launch_nvfp4_embed(weights.embed_tokens, d_token_ids, d_x, T, true, cfg.rms_norm_eps, stream);
+        if (req.trace && req.trace->enabled &&
+            std::find(req.trace->record_layers.begin(), req.trace->record_layers.end(), -1) != req.trace->record_layers.end()) {
+            record_trace_tensor(d_x, T - 1, H, "embed", req.trace);
+        }
+
+        // 2. 52 Decoder layers
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            const LayerWeights& L = weights.layers[i];
+            const bool sliding = cfg.is_sliding[i];
+            const int kv_layer = sliding ? cfg.local_layer_idx[i] : cfg.global_layer_idx[i];
+
+            launch_rmsnorm(d_x, L.in_norm, d_h, T, H, cfg.rms_norm_eps, true, stream);
+            launch_nvfp4_linear(L.qkvg_proj, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+
+            SlidingChunkBuffer layer_chunk = sliding ? chunk : SlidingChunkBuffer{};
+            launch_qk_norm_rope_kv_store(
+                d_qkvg, d_q, d_slots, d_positions, T, q_heads, kv_heads, kv_layer,
+                sliding, cfg.layer_rope_theta[i], cfg.rms_norm_eps, cfg.qk_scale_factor,
+                cache, layer_chunk, stream);
+
+            launch_attention_gqa16(
+                d_q, d_attn_out, d_slots, d_positions, T, q_heads, kv_layer,
+                sliding, cache, layer_chunk, sliding ? splits_sliding : splits_global,
+                d_attn_scratch, stream);
+
+            if (sliding && layer_chunk.k != nullptr) {
+                launch_commit_sliding_chunk_to_ring(
+                    layer_chunk.k, layer_chunk.v, d_local_ring, req.chunk_slot, kv_layer,
+                    kv_heads, req.chunk_start_pos, T, stream);
+            }
+
+            launch_attention_gate(d_qkvg, d_attn_out, d_gated, T, qd, kd, stream);
+            launch_nvfp4_linear(L.o_proj, d_gated, d_o_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+            if (shard.tp_size == 2) {
+                launch_allreduce_bf16_2gpu(*comm, shard.rank, d_o_out, d_o_out, T * H, stream);
+            }
+
+            launch_post_norm_res_pre_norm(
+                d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_h,
+                T, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream);
+
+            launch_nvfp4_linear(L.mlp_gate_up, d_h, d_gate_up, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+            launch_swiglu(d_gate_up, d_mlp_mid, T, inter, stream);
+            launch_nvfp4_linear(L.mlp_down, d_mlp_mid, d_mlp_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+            if (shard.tp_size == 2) {
+                launch_allreduce_bf16_2gpu(*comm, shard.rank, d_mlp_out, d_mlp_out, T * H, stream);
+            }
+
+            launch_post_norm_res(d_x, d_mlp_out, L.post_ff_norm, T, H, cfg.post_norm_eps, stream);
+
+            if (cap_T > 0) {
+                for (int cs = 0; cs < kDFlashNumCaptureLayers; ++cs) {
+                    if (i == kDFlashCaptureLayers[cs]) {
+                        launch_copy_capture_layer(d_x, d_capture_feats, cap_src_start, cap_T, H, cs, kDFlashNumCaptureLayers, stream);
+                        break;
+                    }
+                }
+            }
+
+            if (req.trace && req.trace->enabled &&
+                std::find(req.trace->record_layers.begin(), req.trace->record_layers.end(), i) != req.trace->record_layers.end()) {
+                record_trace_tensor(d_x, T - 1, H, "layer_" + std::to_string(i), req.trace);
+            }
+        }
+
+        // 3. Final PLAIN RMSNorm (gain = w, NOT 1+w!)
+        const bf16* norm_in = d_x;
+        if (custom_logit_idx) {
+            launch_gather_rows_bf16(d_x, d_logit_indices, d_h, num_logits, H, stream);
+            norm_in = d_h;
+        }
+        launch_rmsnorm(norm_in, weights.final_norm, d_final_h, num_logits, H, cfg.rms_norm_eps, false, stream);
+        if (req.trace && req.trace->enabled &&
+            std::find(req.trace->record_layers.begin(), req.trace->record_layers.end(), 999) != req.trace->record_layers.end()) {
+            record_trace_tensor(d_final_h, num_logits - 1, H, "final_norm", req.trace);
+        }
+
+        // 4. LM head + softcap argmax / stochastic sampling
+        launch_nvfp4_linear(weights.lm_head, d_final_h, d_logits, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+
+        if (sample_mode == 0) {
+            launch_logit_softcap_argmax(
+                d_logits, d_max_val, d_max_id, nullptr, num_logits, shard.local_vocab,
+                shard.vocab_start, cfg.output_multiplier, cfg.final_logit_softcapping, stream);
+            if (shard.tp_size == 2) {
+                launch_argmax_reduce_2gpu(*comm, shard.rank, d_max_val, d_max_id, d_global_id, num_logits, stream);
+            }
+        } else if (sample_mode == 2) {
             launch_sample_full_vocab_tp1(
                 d_logits, num_logits, shard.local_vocab, shard.vocab_start,
                 cfg.output_multiplier, cfg.final_logit_softcapping,
                 d_sample_temps, d_sample_top_ps, d_sample_top_ks, d_sample_seeds, d_sample_pos,
                 d_global_id, stream);
-            out_id_ptr = d_global_id;
         } else {
             launch_logit_softcap_topk64(
                 d_logits, d_topk_vals, d_topk_ids, num_logits, shard.local_vocab, shard.vocab_start,
@@ -459,12 +517,41 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 vals_ptr = d_global_topk_vals;
                 ids_ptr = d_global_topk_ids;
             }
-            launch_sample_from_topk(
-                vals_ptr, ids_ptr, 64,
-                d_sample_temps, d_sample_top_ps, d_sample_top_ks, d_sample_seeds, d_sample_pos,
-                d_global_id, num_logits, stream);
-            out_id_ptr = d_global_id;
+            if (sample_mode == 1) {
+                launch_sample_from_topk(
+                    vals_ptr, ids_ptr, 64,
+                    d_sample_temps, d_sample_top_ps, d_sample_top_ks, d_sample_seeds, d_sample_pos,
+                    d_global_id, num_logits, stream);
+            }
         }
+    };
+
+    const bool graph_eligible = use_cuda_graphs && !req.use_sliding_chunk &&
+                                (req.trace == nullptr) && !req.return_top10 &&
+                                (T <= 96) && (sample_mode != 2);
+    if (graph_eligible) {
+        DecodeGraphKey key{T, num_logits, splits_sliding, splits_global, sample_mode, custom_logit_idx, req.capture_dflash_feats};
+        auto& entry = decode_graphs[key];
+        ++entry.hits;
+        if (entry.exec != nullptr) {
+            CUDA_CHECK(cudaGraphLaunch(entry.exec, stream));
+        } else if (entry.hits >= 2 && decode_graphs.size() <= 64) {
+            // Capture on 2nd hit (1st hit warmed cuBLASLt plan cache)
+            bool prev_tune = cublas.enable_autotune;
+            cublas.enable_autotune = false;
+            cudaGraph_t graph = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            launch_body();
+            CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            cublas.enable_autotune = prev_tune;
+            CUDA_CHECK(cudaGraphInstantiate(&entry.exec, graph, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+            CUDA_CHECK(cudaGraphLaunch(entry.exec, stream));
+        } else {
+            launch_body();
+        }
+    } else {
+        launch_body();
     }
 
     // Optional top-10 logits extraction (used for --verify-ref)
@@ -507,11 +594,23 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     }
 
     if (shard.rank == 0 && out_result != nullptr) {
-        out_result->argmax_ids.resize(num_logits);
-        CUDA_CHECK(cudaMemcpyAsync(
-            out_result->argmax_ids.data(), out_id_ptr,
-            size_t(num_logits) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (req.return_topk64) {
+            const float* vals_ptr = (shard.tp_size == 2) ? d_global_topk_vals : d_topk_vals;
+            const int32_t* ids_ptr = (shard.tp_size == 2) ? d_global_topk_ids : d_topk_ids;
+            out_result->topk64_vals.resize(size_t(num_logits) * 64);
+            out_result->topk64_ids.resize(size_t(num_logits) * 64);
+            CUDA_CHECK(cudaMemcpyAsync(out_result->topk64_vals.data(), vals_ptr, size_t(num_logits) * 64 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(out_result->topk64_ids.data(), ids_ptr, size_t(num_logits) * 64 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            out_result->argmax_ids.resize(num_logits);
+            for (int i = 0; i < num_logits; ++i) out_result->argmax_ids[i] = out_result->topk64_ids[size_t(i) * 64];
+        } else {
+            out_result->argmax_ids.resize(num_logits);
+            CUDA_CHECK(cudaMemcpyAsync(
+                out_result->argmax_ids.data(), out_id_ptr,
+                size_t(num_logits) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
         if (req.return_top10) {
             out_result->top10 = std::move(local_top10);
         }
@@ -581,8 +680,8 @@ void GlimmerEngine::init(const EngineOptions& opts) {
 
     if (tp_size_ == 1) {
         RankShard s = make_rank_shard(cfg_, 1, 0, 1.0f);
-        workers_[0]->init(cfg_, s, opts_.model_dir, opts_.devices[0], opts_.max_batch, max_context_,
-                          opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, opts_.verbose);
+        workers_[0]->init(cfg_, s, opts_.model_dir, opts_.draft_model_dir, opts_.devices[0], opts_.max_batch, max_context_,
+                          opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, opts_.use_cuda_graphs, opts_.verbose);
         num_global_blocks_ = workers_[0]->num_global_blocks;
     } else {
         // Probe uniform global block count across both TP2 ranks (min of both cards' capacity)
@@ -592,14 +691,14 @@ void GlimmerEngine::init(const EngineOptions& opts) {
         std::exception_ptr e0, e1;
         std::thread t0([&] {
             try {
-                workers_[0]->init(cfg_, s0, opts_.model_dir, opts_.devices[0], opts_.max_batch, max_context_,
-                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, opts_.verbose);
+                workers_[0]->init(cfg_, s0, opts_.model_dir, opts_.draft_model_dir, opts_.devices[0], opts_.max_batch, max_context_,
+                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, opts_.use_cuda_graphs, opts_.verbose);
             } catch (...) { e0 = std::current_exception(); }
         });
         std::thread t1([&] {
             try {
-                workers_[1]->init(cfg_, s1, opts_.model_dir, opts_.devices[1], opts_.max_batch, max_context_,
-                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, opts_.verbose);
+                workers_[1]->init(cfg_, s1, opts_.model_dir, opts_.draft_model_dir, opts_.devices[1], opts_.max_batch, max_context_,
+                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, opts_.use_cuda_graphs, opts_.verbose);
             } catch (...) { e1 = std::current_exception(); }
         });
         t0.join();
@@ -749,6 +848,41 @@ ForwardResult GlimmerEngine::forward_sample(const ForwardRequest& req, const std
     return forward(copy);
 }
 
+void GlimmerEngine::dflash2_ingest(int slot, int start_pos, int T, int feat_row_offset) {
+    if (!has_dflash2() || T <= 0) return;
+    const size_t row_stride = size_t(GlimmerWorker::kDFlashNumCaptureLayers) * cfg_.hidden_size;
+    auto run_rank = [&](int r) {
+        auto& w = *workers_[r];
+        w.dflash->ingest_context(
+            slot, w.d_capture_feats + size_t(feat_row_offset) * row_stride,
+            start_pos, T, w.d_dequant_scratch, w.dequant_scratch_elems);
+    };
+    if (tp_size_ == 1) {
+        run_rank(0);
+    } else {
+        dispatch_tp2(run_rank);
+    }
+}
+
+std::vector<DFlash2DraftResult> GlimmerEngine::dflash2_draft(const std::vector<DFlash2DraftRequest>& reqs) {
+    std::vector<DFlash2DraftResult> res0;
+    if (!has_dflash2() || reqs.empty()) return res0;
+    if (tp_size_ == 1) {
+        auto& w = *workers_[0];
+        w.dflash->draft_batch(reqs, w.weights.embed_tokens, w.weights.lm_head,
+                              w.d_dequant_scratch, w.dequant_scratch_elems, nullptr, res0);
+    } else {
+        std::vector<DFlash2DraftResult> res1;
+        dispatch_tp2([&](int r) {
+            auto& w = *workers_[r];
+            w.dflash->draft_batch(reqs, w.weights.embed_tokens, w.weights.lm_head,
+                                  w.d_dequant_scratch, w.dequant_scratch_elems, comm_.get(),
+                                  r == 0 ? res0 : res1);
+        });
+    }
+    return res0;
+}
+
 void GlimmerEngine::generate_greedy(
     int slot,
     const std::vector<int32_t>& prompt_ids,
@@ -760,16 +894,20 @@ void GlimmerEngine::generate_greedy(
     out_generated.clear();
     if (prompt_ids.empty() || max_new_tokens <= 0) return;
 
+    const bool use_df = has_dflash2() && (opts_.dflash_n_draft > 0);
+    const int extra_slack = use_df ? 16 : 0;
     reset_slot(slot);
     const int prompt_len = static_cast<int>(prompt_ids.size());
-    ensure_slot_blocks(slot, prompt_len + max_new_tokens);
+    ensure_slot_blocks(slot, prompt_len + max_new_tokens + extra_slack);
 
     auto t_prefill0 = std::chrono::steady_clock::now();
     ForwardResult step0_res;
     const int chunk_sz = opts_.prefill_chunk;
+    const int df_win_start = std::max(0, prompt_len - kSlidingWindow);
     for (int start = 0; start < prompt_len; start += chunk_sz) {
         const int len = std::min(chunk_sz, prompt_len - start);
         const bool is_last = (start + len == prompt_len);
+        const bool need_cap = use_df && (start + len > df_win_start);
         std::vector<int32_t> slots(len, slot);
         std::vector<int32_t> pos(len);
         for (int j = 0; j < len; ++j) pos[j] = start + j;
@@ -783,10 +921,16 @@ void GlimmerEngine::generate_greedy(
         req.use_sliding_chunk = true;
         req.chunk_slot = slot;
         req.chunk_start_pos = start;
+        req.capture_dflash_feats = need_cap;
         req.return_top10 = is_last && (out_step0_top10 != nullptr);
         req.trace = is_last ? trace : nullptr;
 
         ForwardResult r = forward(req);
+        if (need_cap) {
+            int cap_T = std::min(len, workers_[0]->max_capture_T);
+            int cap_start_pos = start + (len - cap_T);
+            dflash2_ingest(slot, cap_start_pos, cap_T, 0);
+        }
         if (is_last) step0_res = std::move(r);
     }
     auto t_prefill1 = std::chrono::steady_clock::now();
@@ -799,22 +943,87 @@ void GlimmerEngine::generate_greedy(
 
     auto t_dec0 = std::chrono::steady_clock::now();
     int cur_pos = prompt_len;
-    for (int step = 1; step < max_new_tokens; ++step) {
-        int32_t tok = next_tok;
-        int32_t s = slot;
-        int32_t p = cur_pos;
-        ForwardRequest req{};
-        req.token_ids = &tok;
-        req.slots = &s;
-        req.positions = &p;
-        req.T = 1;
-        req.num_logits = 1;
-        req.use_sliding_chunk = false;
+    int verify_steps = 0;
+    int total_committed_in_decode = 0;
 
-        ForwardResult r = forward(req);
-        next_tok = r.argmax_ids[0];
-        out_generated.push_back(next_tok);
-        ++cur_pos;
+    if (!use_df) {
+        for (int step = 1; step < max_new_tokens; ++step) {
+            int32_t tok = next_tok;
+            int32_t s = slot;
+            int32_t p = cur_pos;
+            ForwardRequest req{};
+            req.token_ids = &tok;
+            req.slots = &s;
+            req.positions = &p;
+            req.T = 1;
+            req.num_logits = 1;
+            req.use_sliding_chunk = false;
+
+            ForwardResult r = forward(req);
+            next_tok = r.argmax_ids[0];
+            out_generated.push_back(next_tok);
+            ++cur_pos;
+            ++verify_steps;
+            ++total_committed_in_decode;
+        }
+    } else {
+        const int max_nd = std::min(opts_.dflash_n_draft, 15);
+        while (static_cast<int>(out_generated.size()) < max_new_tokens) {
+            int remain = max_new_tokens - static_cast<int>(out_generated.size());
+            int nd = std::min(max_nd, remain);
+            DFlash2DraftRequest dreq{};
+            dreq.slot = slot;
+            dreq.anchor_id = next_tok;
+            dreq.start_pos = cur_pos;
+            dreq.ctx_len = cur_pos;
+            dreq.n_draft = nd;
+            dreq.temperature = 0.0f;
+            dreq.seed = 0;
+
+            auto dres = dflash2_draft({dreq});
+            const auto& dr = dres[0];
+
+            // Build [anchor, d_1, ..., d_nd] (T = nd + 1, up to 16)
+            int32_t blk_ids[16];
+            int32_t blk_slots[16];
+            int32_t blk_pos[16];
+            blk_ids[0] = next_tok;
+            blk_slots[0] = slot;
+            blk_pos[0] = cur_pos;
+            for (int j = 0; j < nd; ++j) {
+                blk_ids[j + 1] = dr.draft_ids[j];
+                blk_slots[j + 1] = slot;
+                blk_pos[j + 1] = cur_pos + j + 1;
+            }
+
+            ForwardRequest vreq{};
+            vreq.token_ids = blk_ids;
+            vreq.slots = blk_slots;
+            vreq.positions = blk_pos;
+            vreq.T = nd + 1;
+            vreq.num_logits = nd + 1;
+            vreq.use_sliding_chunk = false;
+            vreq.capture_dflash_feats = true;
+
+            ForwardResult vres = forward(vreq);
+            int accepted = 0;
+            while (accepted < nd && vres.argmax_ids[accepted] == dr.draft_ids[accepted]) {
+                ++accepted;
+            }
+            for (int j = 0; j < accepted && static_cast<int>(out_generated.size()) < max_new_tokens; ++j) {
+                out_generated.push_back(dr.draft_ids[j]);
+            }
+            int32_t bonus = vres.argmax_ids[accepted];
+            if (static_cast<int>(out_generated.size()) < max_new_tokens) {
+                out_generated.push_back(bonus);
+            }
+            const int advance = accepted + 1;
+            dflash2_ingest(slot, cur_pos, advance, 0);
+            cur_pos += advance;
+            next_tok = bonus;
+            ++verify_steps;
+            total_committed_in_decode += advance;
+        }
     }
     auto t_dec1 = std::chrono::steady_clock::now();
 
@@ -823,6 +1032,8 @@ void GlimmerEngine::generate_greedy(
         out_timing->gen_tokens = static_cast<int>(out_generated.size());
         out_timing->prefill_ms = std::chrono::duration<double, std::milli>(t_prefill1 - t_prefill0).count();
         out_timing->decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
+        out_timing->verify_steps = verify_steps;
+        out_timing->mean_accept_len = verify_steps > 0 ? (double(total_committed_in_decode) / double(verify_steps)) : 1.0;
     }
 }
 
