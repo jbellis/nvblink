@@ -1,0 +1,225 @@
+#pragma once
+
+#include "comm.cuh"
+#include "config.hpp"
+#include "cublas_helpers.cuh"
+#include "cuda_utils.cuh"
+#include "kernels_attn.cuh"
+#include "kernels_core.cuh"
+#include "kernels_nvfp4.cuh"
+#include "target_kv_layout.hpp"
+#include "weights.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace nvb {
+
+struct LayerTraceEntry {
+    float rms = 0.0f;
+    float first8[8] = {};
+};
+
+struct LayerTrace {
+    bool enabled = false;
+    std::vector<int> record_layers; // -1=embed, 0..51=layer, 999=final_norm
+    std::map<std::string, LayerTraceEntry> entries;
+};
+
+struct EngineOptions {
+    std::string model_dir;
+    std::vector<int> devices = {0};
+    float tp_split = -1.0f; // <0 means auto bandwidth-weighted; (0,1) explicit rank0 fraction
+    int max_batch = 8;
+    int max_context = 131072;
+    int prefill_chunk = 2048;
+    float gpu_mem_util = 0.90f;
+    float gpu_reserve_gb = 0.75f;
+    int ar_blocks = 24;
+    bool verbose = true;
+};
+
+struct StepTiming {
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    int prompt_tokens = 0;
+    int gen_tokens = 0;
+};
+
+struct ForwardRequest {
+    const int32_t* token_ids = nullptr; // host [T]
+    const int32_t* slots = nullptr;     // host [T]
+    const int32_t* positions = nullptr; // host [T]
+    int T = 0;
+    // Which token indices in [0, T) need logits computed (if empty, only token T-1).
+    const int32_t* logit_indices = nullptr;
+    int num_logits = 1;
+    // If true, all T tokens belong to `chunk_slot` starting at `chunk_start_pos`
+    // and sliding layers use the contiguous chunk scratch buffer before committing to ring.
+    bool use_sliding_chunk = false;
+    int chunk_slot = 0;
+    int chunk_start_pos = 0;
+    // Optional diagnostic outputs (populated on rank 0 / merged across TP2)
+    bool return_top10 = false;
+    LayerTrace* trace = nullptr;
+};
+
+struct ForwardResult {
+    std::vector<int32_t> argmax_ids;
+    std::vector<std::pair<int32_t, float>> top10; // for last logit row when return_top10=true
+};
+
+struct GlimmerWorker {
+    int device_id = 0;
+    int sm_count = 0;
+    int cc_major = 0;
+    int cc_minor = 0;
+    GlimmerConfig cfg;
+    RankShard shard;
+    GlimmerWeights weights;
+    CublasLtRunner cublas;
+    cudaStream_t stream = nullptr;
+
+    int max_batch = 8;
+    int max_context = 131072;
+    int max_T = 2048;
+    int max_logits = 64;
+    int max_blocks_per_slot = 0;
+    int num_global_blocks = 0;
+
+    // KV caches
+    __half* d_global_pool = nullptr;
+    __half* d_local_ring = nullptr;
+    int32_t* d_block_table = nullptr;
+
+    // Scratch & activations (DeviceArena for zero-alloc forward)
+    DeviceArena scratch_arena;
+    int32_t* d_token_ids = nullptr;
+    int32_t* d_slots = nullptr;
+    int32_t* d_positions = nullptr;
+    int32_t* d_logit_indices = nullptr;
+
+    bf16* d_x = nullptr;
+    bf16* d_h = nullptr;
+    bf16* d_qkvg = nullptr;
+    __half* d_q = nullptr;
+    __half* d_chunk_k = nullptr;
+    __half* d_chunk_v = nullptr;
+    bf16* d_attn_out = nullptr;
+    bf16* d_gated = nullptr;
+    bf16* d_o_out = nullptr;
+    bf16* d_gate_up = nullptr;
+    bf16* d_mlp_mid = nullptr;
+    bf16* d_mlp_out = nullptr;
+    bf16* d_final_h = nullptr;
+    bf16* d_logits = nullptr;
+    float* d_max_val = nullptr;
+    int32_t* d_max_id = nullptr;
+    int32_t* d_global_id = nullptr;
+
+    bf16* d_dequant_scratch = nullptr;
+    size_t dequant_scratch_elems = 0;
+    float* d_attn_scratch = nullptr;
+    size_t attn_scratch_elems = 0;
+
+    // Pinned host staging for fast H2D/D2H
+    int32_t* h_pinned_i32 = nullptr;
+
+    void init(const GlimmerConfig& config,
+              const RankShard& rank_shard,
+              const std::string& model_dir,
+              int dev,
+              int max_b,
+              int max_ctx,
+              int prefill_chunk,
+              int forced_global_blocks,
+              float gpu_mem_util,
+              float gpu_reserve_gb,
+              bool verbose);
+
+    void destroy();
+
+    void set_block_table_entry(int slot, int logical_block, int physical_block);
+    void sync_block_table_slot(int slot, const std::vector<int32_t>& blocks);
+
+    void run_forward(const ForwardRequest& req,
+                     DualGpuComm* comm,
+                     ForwardResult* out_result);
+
+private:
+    int choose_attn_splits(int T, int max_kv_len, bool sliding) const;
+    void record_trace_tensor(const bf16* d_buf, int tok_idx, int H, const std::string& key, LayerTrace* trace);
+};
+
+class GlimmerEngine {
+public:
+    GlimmerEngine() = default;
+    ~GlimmerEngine();
+
+    GlimmerEngine(const GlimmerEngine&) = delete;
+    GlimmerEngine& operator=(const GlimmerEngine&) = delete;
+
+    void init(const EngineOptions& opts);
+    void destroy();
+
+    const GlimmerConfig& config() const { return cfg_; }
+    int tp_size() const { return tp_size_; }
+    int num_global_blocks() const { return num_global_blocks_; }
+    int max_batch() const { return opts_.max_batch; }
+    int max_context() const { return max_context_; }
+    GlimmerWorker& worker(int r) { return *workers_[r]; }
+
+    // Simple offline slot block allocator (used by CLI verify/bench)
+    void reset_slot(int slot);
+    void ensure_slot_blocks(int slot, int seq_len);
+
+    ForwardResult forward(const ForwardRequest& req);
+
+    // Offline helper: prefill prompt in chunks and greedily generate max_new_tokens.
+    void generate_greedy(int slot,
+                         const std::vector<int32_t>& prompt_ids,
+                         int max_new_tokens,
+                         std::vector<int32_t>& out_generated,
+                         std::vector<std::pair<int32_t, float>>* out_step0_top10 = nullptr,
+                         StepTiming* out_timing = nullptr,
+                         LayerTrace* trace = nullptr);
+
+private:
+    void worker_thread_loop(int rank);
+    void dispatch_tp2(std::function<void(int)> fn);
+
+    EngineOptions opts_;
+    GlimmerConfig cfg_;
+    int tp_size_ = 1;
+    int max_context_ = 131072;
+    int num_global_blocks_ = 0;
+
+    std::vector<std::unique_ptr<GlimmerWorker>> workers_;
+    std::unique_ptr<DualGpuComm> comm_;
+
+    // Simple offline block pool
+    std::vector<int32_t> free_blocks_;
+    std::vector<std::vector<int32_t>> slot_blocks_;
+
+    // Persistent TP=2 worker threads
+    std::thread threads_[2];
+    std::mutex tp_mu_;
+    std::condition_variable tp_cv_start_;
+    std::condition_variable tp_cv_done_;
+    std::function<void(int)> tp_task_;
+    uint64_t tp_gen_ = 0;
+    int tp_done_count_ = 0;
+    bool tp_stop_ = false;
+    std::exception_ptr tp_exc_[2];
+};
+
+} // namespace nvb

@@ -1,0 +1,71 @@
+#pragma once
+
+#include "kernels_core.cuh"
+#include "target_kv_layout.hpp"
+
+namespace nvb {
+
+// Device arrays slots and positions have one entry per input token.
+// block_table is [max_batch, max_blocks_per_slot] containing physical block indices.
+struct AttentionCache {
+    __half* global_pool = nullptr;
+    __half* local_ring = nullptr;
+    const int32_t* block_table = nullptr;
+    int max_blocks_per_slot = 0;
+    int local_kv_heads = 2;
+};
+
+// Optional contiguous scratch for sliding-window prefill chunks so arbitrarily
+// large prefill chunks never overwrite needed prior entries in the 2080-slot ring.
+struct SlidingChunkBuffer {
+    __half* k = nullptr;       // [T, local_kv_heads, 128]
+    __half* v = nullptr;       // [T, local_kv_heads, 128]
+    int start_pos = 0;         // absolute position of token 0 in chunk
+};
+
+void launch_qk_norm_rope_kv_store(
+    const bf16* qkvg,
+    __half* q,
+    const int32_t* slots,
+    const int32_t* positions,
+    int T,
+    int q_heads,
+    int kv_heads,
+    int layer,
+    bool sliding,
+    float theta,
+    float eps,
+    float q_scale,
+    AttentionCache cache,
+    SlidingChunkBuffer chunk,
+    cudaStream_t stream);
+
+void launch_commit_sliding_chunk_to_ring(
+    const __half* chunk_k,
+    const __half* chunk_v,
+    __half* local_ring,
+    int slot,
+    int local_layer,
+    int kv_heads,
+    int start_pos,
+    int T,
+    cudaStream_t stream);
+
+size_t attention_scratch_elements(int T, int q_heads, int num_splits);
+
+void launch_attention_gqa16(
+    const __half* q,
+    bf16* out,
+    const int32_t* slots,
+    const int32_t* positions,
+    int T,
+    int q_heads,
+    int layer,
+    bool sliding,
+    AttentionCache cache,
+    SlidingChunkBuffer chunk,
+    int num_splits,
+    float* scratch,
+    cudaStream_t stream);
+
+} // namespace nvb

@@ -1,0 +1,49 @@
+#pragma once
+
+#include "cublas_helpers.cuh"
+#include "cuda_utils.cuh"
+#include "weights.hpp"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace nvb {
+
+// out[t, :] = dequant(embed row token_ids[t]) (FP32 math, BF16 store), optionally followed by a
+// weightless RMSNorm  x * rsqrt(mean(x^2) + rms_eps).  Out-of-range token ids produce zeros.
+// out: [T, embed.K] BF16.
+void launch_nvfp4_embed(
+    const Nvfp4Matrix& embed,
+    const int32_t* token_ids,
+    __nv_bfloat16* out,
+    int T,
+    bool apply_rms_norm,
+    float rms_eps,
+    cudaStream_t stream);
+
+// Dequantises rows [row_start, row_start + row_count) of `w` to BF16 [row_count, K]:
+//   W[n, k] = E2M1(nibble) * fp8_e4m3(scale[n, k/16]) * seg_scale2[seg(n)]
+// Requires K % 32 == 0.
+void launch_nvfp4_dequant_rows_bf16(
+    const Nvfp4Matrix& w,
+    int row_start,
+    int row_count,
+    __nv_bfloat16* out_bf16,
+    cudaStream_t stream);
+
+// y[M, N] = x[M, K] * W^T  (row-major, BF16 in/out, FP32 accumulate).
+//  * M <= 16: tensor-core NVFP4 GEMV (weights streamed once from HBM, no scratch). Needs K % 128 == 0.
+//  * M  > 16: rows of W are dequantised in chunks into `dequant_scratch` and multiplied with cuBLASLt.
+//    The per-segment weight_scale_2 is applied as the GEMM alpha, so the BF16 copy of W is exact.
+// `cublas` must be initialised for the same device; its stream is switched to `stream` if different.
+void launch_nvfp4_linear(
+    const Nvfp4Matrix& w,
+    const __nv_bfloat16* x,   // [M, K]
+    __nv_bfloat16* y,         // [M, N]
+    int M,
+    __nv_bfloat16* dequant_scratch, // reusable scratch buffer
+    size_t scratch_elems,           // e.g. 64M bf16 elems = 128 MB
+    CublasLtRunner& cublas,
+    cudaStream_t stream);
+
+} // namespace nvb

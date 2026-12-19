@@ -1,0 +1,746 @@
+#include "model.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <numeric>
+#include <stdexcept>
+
+namespace nvb {
+
+namespace {
+
+__global__ void gather_rows_bf16_kernel(
+    const bf16* __restrict__ src,
+    const int32_t* __restrict__ indices,
+    bf16* __restrict__ dst,
+    int num_rows,
+    int H) {
+    int r = blockIdx.x;
+    if (r >= num_rows) return;
+    int src_row = indices[r];
+    const bf16* in = src + size_t(src_row) * H;
+    bf16* out = dst + size_t(r) * H;
+    for (int j = threadIdx.x; j < H; j += blockDim.x) {
+        out[j] = in[j];
+    }
+}
+
+void launch_gather_rows_bf16(const bf16* src, const int32_t* indices, bf16* dst, int num_rows, int H, cudaStream_t s) {
+    if (num_rows > 0) {
+        gather_rows_bf16_kernel<<<num_rows, 256, 0, s>>>(src, indices, dst, num_rows, H);
+    }
+}
+
+__global__ void softcap_row_to_f32_kernel(
+    const bf16* __restrict__ logits,
+    float* __restrict__ out_f32,
+    int V,
+    float mul,
+    float cap) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < V) {
+        float x = __bfloat162float(logits[i]);
+        out_f32[i] = cap * tanhf(x * (mul / cap));
+    }
+}
+
+} // namespace
+
+void GlimmerWorker::init(
+    const GlimmerConfig& config,
+    const RankShard& rank_shard,
+    const std::string& model_dir,
+    int dev,
+    int max_b,
+    int max_ctx,
+    int prefill_chunk,
+    int forced_global_blocks,
+    float gpu_mem_util,
+    float gpu_reserve_gb,
+    bool verbose) {
+    cfg = config;
+    shard = rank_shard;
+    device_id = dev;
+    max_batch = max_b;
+    max_context = max_ctx;
+    max_T = std::max(prefill_chunk, max_b * 16);
+    max_logits = std::max(64, max_b * 16);
+    max_blocks_per_slot = (max_context + kGlobalBlockTokens - 1) / kGlobalBlockTokens + 2;
+
+    CUDA_CHECK(cudaSetDevice(dev));
+    cudaDeviceProp prop{};
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
+    sm_count = prop.multiProcessorCount;
+    cc_major = prop.major;
+    cc_minor = prop.minor;
+
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    cublas.init(dev, stream);
+
+    // Load weights first
+    weights.load(model_dir, cfg, shard, dev);
+
+    // Size scratch buffers (smaller dequant scratch on <=20GB cards to preserve KV headroom)
+    size_t total_mem = 0, free_mem = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
+    const bool small_gpu = (total_mem < 24ULL * 1024 * 1024 * 1024);
+    dequant_scratch_elems = small_gpu ? (32ULL * 1024 * 1024) : (64ULL * 1024 * 1024); // 64 MB or 128 MB BF16
+    attn_scratch_elems = 16ULL * 1024 * 1024; // 64 MB FP32
+
+    const int H = cfg.hidden_size;
+    const int qd = shard.local_q_dim();
+    const int kd = shard.local_kv_dim();
+    const int inter = shard.local_inter;
+
+    size_t scratch_bytes = 0;
+    scratch_bytes += align_up(size_t(max_T) * 4 * sizeof(int32_t));
+    scratch_bytes += align_up(size_t(max_logits) * sizeof(int32_t));
+    scratch_bytes += align_up(size_t(max_T) * H * sizeof(bf16)) * 4;              // x, h, o_out, mlp_out
+    scratch_bytes += align_up(size_t(max_T) * (2 * qd + 2 * kd) * sizeof(bf16)); // qkvg
+    scratch_bytes += align_up(size_t(max_T) * qd * sizeof(__half));              // q
+    scratch_bytes += align_up(size_t(max_T) * kd * sizeof(__half)) * 2;          // chunk_k, chunk_v
+    scratch_bytes += align_up(size_t(max_T) * qd * sizeof(bf16)) * 2;            // attn_out, gated
+    scratch_bytes += align_up(size_t(max_T) * 2 * inter * sizeof(bf16));         // gate_up
+    scratch_bytes += align_up(size_t(max_T) * inter * sizeof(bf16));             // mlp_mid
+    scratch_bytes += align_up(size_t(max_logits) * H * sizeof(bf16));            // final_h
+    scratch_bytes += align_up(size_t(max_logits) * shard.local_vocab * sizeof(bf16)); // logits
+    scratch_bytes += align_up(size_t(max_logits) * sizeof(float));               // max_val
+    scratch_bytes += align_up(size_t(max_logits) * sizeof(int32_t)) * 2;         // max_id, global_id
+    scratch_bytes += align_up(dequant_scratch_elems * sizeof(bf16));
+    scratch_bytes += align_up(attn_scratch_elems * sizeof(float));
+    scratch_bytes += 4ULL * 1024 * 1024; // alignment slack
+
+    scratch_arena.init(dev, scratch_bytes);
+    d_token_ids = scratch_arena.alloc<int32_t>(max_T);
+    d_slots = scratch_arena.alloc<int32_t>(max_T);
+    d_positions = scratch_arena.alloc<int32_t>(max_T);
+    d_logit_indices = scratch_arena.alloc<int32_t>(max_logits);
+    d_x = scratch_arena.alloc<bf16>(size_t(max_T) * H);
+    d_h = scratch_arena.alloc<bf16>(size_t(max_T) * H);
+    d_qkvg = scratch_arena.alloc<bf16>(size_t(max_T) * (2 * qd + 2 * kd));
+    d_q = scratch_arena.alloc<__half>(size_t(max_T) * qd);
+    d_chunk_k = scratch_arena.alloc<__half>(size_t(max_T) * kd);
+    d_chunk_v = scratch_arena.alloc<__half>(size_t(max_T) * kd);
+    d_attn_out = scratch_arena.alloc<bf16>(size_t(max_T) * qd);
+    d_gated = scratch_arena.alloc<bf16>(size_t(max_T) * qd);
+    d_o_out = scratch_arena.alloc<bf16>(size_t(max_T) * H);
+    d_gate_up = scratch_arena.alloc<bf16>(size_t(max_T) * 2 * inter);
+    d_mlp_mid = scratch_arena.alloc<bf16>(size_t(max_T) * inter);
+    d_mlp_out = scratch_arena.alloc<bf16>(size_t(max_T) * H);
+    d_final_h = scratch_arena.alloc<bf16>(size_t(max_logits) * H);
+    d_logits = scratch_arena.alloc<bf16>(size_t(max_logits) * shard.local_vocab);
+    d_max_val = scratch_arena.alloc<float>(max_logits);
+    d_max_id = scratch_arena.alloc<int32_t>(max_logits);
+    d_global_id = scratch_arena.alloc<int32_t>(max_logits);
+    d_dequant_scratch = scratch_arena.alloc<bf16>(dequant_scratch_elems);
+    d_attn_scratch = scratch_arena.alloc<float>(attn_scratch_elems);
+
+    // Local SWA ring buffer
+    const size_t local_ring_bytes = size_t(max_batch) * local_slot_bytes(shard.local_kv_heads);
+    CUDA_CHECK(cudaMalloc(&d_local_ring, local_ring_bytes));
+    CUDA_CHECK(cudaMemset(d_local_ring, 0, local_ring_bytes));
+
+    const size_t bt_bytes = size_t(max_batch) * max_blocks_per_slot * sizeof(int32_t);
+    CUDA_CHECK(cudaMalloc(&d_block_table, bt_bytes));
+    CUDA_CHECK(cudaMemset(d_block_table, 0, bt_bytes));
+
+    // Pinned host staging (4 * max_T + max_logits ints)
+    CUDA_CHECK(cudaHostAlloc(&h_pinned_i32, (size_t(max_T) * 3 + max_logits * 2) * sizeof(int32_t), cudaHostAllocDefault));
+
+    // Size global paged KV pool from remaining free VRAM
+    CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
+    const size_t block_bytes = global_block_bytes(shard.local_kv_heads);
+    if (forced_global_blocks > 0) {
+        num_global_blocks = forced_global_blocks;
+    } else {
+        const size_t reserve_bytes = static_cast<size_t>(gpu_reserve_gb * 1024.0 * 1024.0 * 1024.0);
+        const size_t usable = (free_mem > reserve_bytes) ? static_cast<size_t>((free_mem - reserve_bytes) * gpu_mem_util) : 0;
+        // Cap global blocks at a sensible ceiling (e.g. max_batch * max_blocks_per_slot or 65536 blocks = 2M tokens)
+        size_t max_useful = std::min<size_t>(65536, size_t(max_batch) * max_blocks_per_slot);
+        num_global_blocks = static_cast<int>(std::min(usable / block_bytes, max_useful));
+        if (num_global_blocks < 64) {
+            throw std::runtime_error("Insufficient VRAM on GPU " + std::to_string(dev) +
+                                     " for global KV cache (free=" + std::to_string(free_mem / (1024 * 1024)) + " MiB)");
+        }
+    }
+    const size_t global_pool_bytes = size_t(num_global_blocks) * block_bytes;
+    CUDA_CHECK(cudaMalloc(&d_global_pool, global_pool_bytes));
+
+    if (verbose) {
+        std::fprintf(stderr,
+                     "[nvblink] GPU %d (%s, SM %d.%d, %d SMs) rank %d/%d | inter=[%d..%d) vocab=[%d..%d) | "
+                     "weights=%.2f GB, local_ring=%.1f MB, global_kv=%d blocks (%.2f GB = %lld toks)\n",
+                     dev, prop.name, cc_major, cc_minor, sm_count, shard.rank, shard.tp_size,
+                     shard.inter_start, shard.inter_start + shard.local_inter,
+                     shard.vocab_start, shard.vocab_start + shard.local_vocab,
+                     double(weights.total_bytes) / 1e9,
+                     double(local_ring_bytes) / (1024.0 * 1024.0),
+                     num_global_blocks,
+                     double(global_pool_bytes) / 1e9,
+                     static_cast<long long>(num_global_blocks) * kGlobalBlockTokens);
+    }
+}
+
+void GlimmerWorker::destroy() {
+    CUDA_CHECK(cudaSetDevice(device_id));
+    if (d_global_pool) { cudaFree(d_global_pool); d_global_pool = nullptr; }
+    if (d_local_ring) { cudaFree(d_local_ring); d_local_ring = nullptr; }
+    if (d_block_table) { cudaFree(d_block_table); d_block_table = nullptr; }
+    if (h_pinned_i32) { cudaFreeHost(h_pinned_i32); h_pinned_i32 = nullptr; }
+    scratch_arena.destroy();
+    weights.destroy();
+    cublas.destroy(device_id);
+    if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+}
+
+void GlimmerWorker::set_block_table_entry(int slot, int logical_block, int physical_block) {
+    CUDA_CHECK(cudaSetDevice(device_id));
+    int32_t val = physical_block;
+    CUDA_CHECK(cudaMemcpyAsync(
+        d_block_table + size_t(slot) * max_blocks_per_slot + logical_block,
+        &val, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+}
+
+void GlimmerWorker::sync_block_table_slot(int slot, const std::vector<int32_t>& blocks) {
+    if (blocks.empty()) return;
+    CUDA_CHECK(cudaSetDevice(device_id));
+    CUDA_CHECK(cudaMemcpyAsync(
+        d_block_table + size_t(slot) * max_blocks_per_slot,
+        blocks.data(), blocks.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+}
+
+int GlimmerWorker::choose_attn_splits(int T, int max_kv_len, bool sliding) const {
+    const int eff_kv = sliding ? std::min(max_kv_len, kSlidingWindow) : max_kv_len;
+    const int base_ctas = T * shard.local_kv_heads;
+    if (base_ctas >= sm_count * 2 || eff_kv < 128) {
+        return 1;
+    }
+    int target_ctas = std::max(sm_count * 2, 64);
+    int splits = std::max(1, (target_ctas + base_ctas - 1) / base_ctas);
+    int max_by_len = std::max(1, eff_kv / 64);
+    int max_by_scratch = static_cast<int>(attn_scratch_elems / (size_t(T) * shard.local_q_heads * 130));
+    splits = std::min({splits, max_by_len, max_by_scratch, 64});
+    return std::max(1, splits);
+}
+
+void GlimmerWorker::record_trace_tensor(const bf16* d_buf, int tok_idx, int H, const std::string& key, LayerTrace* trace) {
+    if (!trace || !trace->enabled || shard.rank != 0) return;
+    std::vector<bf16> h_row(H);
+    CUDA_CHECK(cudaMemcpyAsync(h_row.data(), d_buf + size_t(tok_idx) * H, size_t(H) * sizeof(bf16), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    double sum_sq = 0.0;
+    LayerTraceEntry e{};
+    for (int i = 0; i < H; ++i) {
+        float v = __bfloat162float(h_row[i]);
+        sum_sq += double(v) * double(v);
+        if (i < 8) e.first8[i] = v;
+    }
+    e.rms = static_cast<float>(std::sqrt(sum_sq / double(H)));
+    trace->entries[key] = e;
+}
+
+void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, ForwardResult* out_result) {
+    const int T = req.T;
+    if (T <= 0 || T > max_T) {
+        throw std::invalid_argument("ForwardRequest T out of range: " + std::to_string(T));
+    }
+    const int num_logits = req.num_logits;
+    if (num_logits <= 0 || num_logits > max_logits) {
+        throw std::invalid_argument("ForwardRequest num_logits out of range: " + std::to_string(num_logits));
+    }
+
+    CUDA_CHECK(cudaSetDevice(device_id));
+
+    // Stage token_ids, slots, positions, logit_indices via pinned memory
+    int32_t* p_tok = h_pinned_i32;
+    int32_t* p_slt = p_tok + max_T;
+    int32_t* p_pos = p_slt + max_T;
+    int32_t* p_lidx = p_pos + max_T;
+
+    std::memcpy(p_tok, req.token_ids, size_t(T) * sizeof(int32_t));
+    std::memcpy(p_slt, req.slots, size_t(T) * sizeof(int32_t));
+    std::memcpy(p_pos, req.positions, size_t(T) * sizeof(int32_t));
+    int max_pos = 0;
+    for (int t = 0; t < T; ++t) max_pos = std::max(max_pos, req.positions[t]);
+
+    if (req.logit_indices != nullptr) {
+        std::memcpy(p_lidx, req.logit_indices, size_t(num_logits) * sizeof(int32_t));
+    } else {
+        for (int i = 0; i < num_logits; ++i) {
+            p_lidx[i] = T - num_logits + i;
+        }
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(d_token_ids, p_tok, size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_slots, p_slt, size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_positions, p_pos, size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_logit_indices, p_lidx, size_t(num_logits) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+
+    const int H = cfg.hidden_size;
+    const int q_heads = shard.local_q_heads;
+    const int kv_heads = shard.local_kv_heads;
+    const int qd = shard.local_q_dim();
+    const int kd = shard.local_kv_dim();
+    const int inter = shard.local_inter;
+
+    // 1. Embedding lookup + weightless RMSNorm (eps=1e-5)
+    launch_nvfp4_embed(weights.embed_tokens, d_token_ids, d_x, T, true, cfg.rms_norm_eps, stream);
+    if (req.trace && req.trace->enabled &&
+        std::find(req.trace->record_layers.begin(), req.trace->record_layers.end(), -1) != req.trace->record_layers.end()) {
+        record_trace_tensor(d_x, T - 1, H, "embed", req.trace);
+    }
+
+    AttentionCache cache{};
+    cache.global_pool = d_global_pool;
+    cache.local_ring = d_local_ring;
+    cache.block_table = d_block_table;
+    cache.max_blocks_per_slot = max_blocks_per_slot;
+    cache.local_kv_heads = kv_heads;
+
+    SlidingChunkBuffer chunk{};
+    if (req.use_sliding_chunk) {
+        chunk.k = d_chunk_k;
+        chunk.v = d_chunk_v;
+        chunk.start_pos = req.chunk_start_pos;
+    }
+
+    const int splits_sliding = choose_attn_splits(T, max_pos + 1, true);
+    const int splits_global = choose_attn_splits(T, max_pos + 1, false);
+
+    // 2. 52 Decoder layers
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        const LayerWeights& L = weights.layers[i];
+        const bool sliding = cfg.is_sliding[i];
+        const int kv_layer = sliding ? cfg.local_layer_idx[i] : cfg.global_layer_idx[i];
+
+        // Input centered RMSNorm (eps=1e-5)
+        launch_rmsnorm(d_x, L.in_norm, d_h, T, H, cfg.rms_norm_eps, true, stream);
+
+        // Fused QKV + Attention Gate projection
+        launch_nvfp4_linear(L.qkvg_proj, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+
+        // QK weightless RMSNorm + Q*3.87 + conditional RoPE + KV cache store
+        SlidingChunkBuffer layer_chunk = sliding ? chunk : SlidingChunkBuffer{};
+        launch_qk_norm_rope_kv_store(
+            d_qkvg, d_q, d_slots, d_positions, T, q_heads, kv_heads, kv_layer,
+            sliding, cfg.layer_rope_theta[i], cfg.rms_norm_eps, cfg.qk_scale_factor,
+            cache, layer_chunk, stream);
+
+        // GQA-16 Attention
+        launch_attention_gqa16(
+            d_q, d_attn_out, d_slots, d_positions, T, q_heads, kv_layer,
+            sliding, cache, layer_chunk, sliding ? splits_sliding : splits_global,
+            d_attn_scratch, stream);
+
+        // Commit sliding prefill chunk into ring after attention completes
+        if (sliding && layer_chunk.k != nullptr) {
+            launch_commit_sliding_chunk_to_ring(
+                layer_chunk.k, layer_chunk.v, d_local_ring, req.chunk_slot, kv_layer,
+                kv_heads, req.chunk_start_pos, T, stream);
+        }
+
+        // Attention output sigmoid gate + o_proj
+        launch_attention_gate(d_qkvg, d_attn_out, d_gated, T, qd, kd, stream);
+        launch_nvfp4_linear(L.o_proj, d_gated, d_o_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+        if (shard.tp_size == 2) {
+            launch_allreduce_bf16_2gpu(*comm, shard.rank, d_o_out, d_o_out, T * H, stream);
+        }
+
+        // Fused post_attention_layernorm (eps=1e-8) + residual add + pre_feedforward_layernorm (eps=1e-5)
+        launch_post_norm_res_pre_norm(
+            d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_h,
+            T, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream);
+
+        // SwiGLU MLP: fused gate_up -> silu(gate)*up -> down_proj
+        launch_nvfp4_linear(L.mlp_gate_up, d_h, d_gate_up, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+        launch_swiglu(d_gate_up, d_mlp_mid, T, inter, stream);
+        launch_nvfp4_linear(L.mlp_down, d_mlp_mid, d_mlp_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+        if (shard.tp_size == 2) {
+            launch_allreduce_bf16_2gpu(*comm, shard.rank, d_mlp_out, d_mlp_out, T * H, stream);
+        }
+
+        // post_feedforward_layernorm (eps=1e-8) + residual add
+        launch_post_norm_res(d_x, d_mlp_out, L.post_ff_norm, T, H, cfg.post_norm_eps, stream);
+
+        if (req.trace && req.trace->enabled &&
+            std::find(req.trace->record_layers.begin(), req.trace->record_layers.end(), i) != req.trace->record_layers.end()) {
+            record_trace_tensor(d_x, T - 1, H, "layer_" + std::to_string(i), req.trace);
+        }
+    }
+
+    // 3. Gather tokens needing logits + Final PLAIN RMSNorm (gain = w, NOT 1+w!)
+    const bf16* norm_in = d_x;
+    if (num_logits != T || req.logit_indices != nullptr) {
+        launch_gather_rows_bf16(d_x, d_logit_indices, d_h, num_logits, H, stream);
+        norm_in = d_h;
+    }
+    launch_rmsnorm(norm_in, weights.final_norm, d_final_h, num_logits, H, cfg.rms_norm_eps, false, stream);
+    if (req.trace && req.trace->enabled &&
+        std::find(req.trace->record_layers.begin(), req.trace->record_layers.end(), 999) != req.trace->record_layers.end()) {
+        record_trace_tensor(d_final_h, num_logits - 1, H, "final_norm", req.trace);
+    }
+
+    // 4. LM head + softcap argmax
+    launch_nvfp4_linear(weights.lm_head, d_final_h, d_logits, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+    launch_logit_softcap_argmax(
+        d_logits, d_max_val, d_max_id, nullptr, num_logits, shard.local_vocab,
+        shard.vocab_start, cfg.output_multiplier, cfg.final_logit_softcapping, stream);
+
+    const int32_t* out_id_ptr = d_max_id;
+    if (shard.tp_size == 2) {
+        launch_argmax_reduce_2gpu(*comm, shard.rank, d_max_val, d_max_id, d_global_id, num_logits, stream);
+        out_id_ptr = d_global_id;
+    }
+
+    // Optional top-10 logits extraction (used for --verify-ref)
+    std::vector<std::pair<int32_t, float>> local_top10;
+    if (req.return_top10) {
+        float* d_sc = reinterpret_cast<float*>(d_attn_scratch); // reuse scratch (>= 202048 floats)
+        const bf16* last_row = d_logits + size_t(num_logits - 1) * shard.local_vocab;
+        int blocks = (shard.local_vocab + 255) / 256;
+        softcap_row_to_f32_kernel<<<blocks, 256, 0, stream>>>(
+            last_row, d_sc, shard.local_vocab, cfg.output_multiplier, cfg.final_logit_softcapping);
+        std::vector<float> h_logits(shard.local_vocab);
+        CUDA_CHECK(cudaMemcpyAsync(h_logits.data(), d_sc, size_t(shard.local_vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<int32_t> order(shard.local_vocab);
+        std::iota(order.begin(), order.end(), 0);
+        int k = std::min(10, shard.local_vocab);
+        std::partial_sort(order.begin(), order.begin() + k, order.end(),
+                          [&](int32_t a, int32_t b) { return h_logits[a] > h_logits[b]; });
+        for (int j = 0; j < k; ++j) {
+            local_top10.emplace_back(shard.vocab_start + order[j], h_logits[order[j]]);
+        }
+        if (shard.tp_size == 2) {
+            float send_buf[20];
+            float recv_buf[20];
+            for (int j = 0; j < 10; ++j) {
+                send_buf[2 * j] = (j < (int)local_top10.size()) ? float(local_top10[j].first) : -1.0f;
+                send_buf[2 * j + 1] = (j < (int)local_top10.size()) ? local_top10[j].second : -1e30f;
+            }
+            comm->exchange_f32_host(shard.rank, send_buf, recv_buf, 20);
+            if (shard.rank == 0) {
+                for (int j = 0; j < 10; ++j) {
+                    int32_t tid = static_cast<int32_t>(std::llround(recv_buf[2 * j]));
+                    if (tid >= 0) local_top10.emplace_back(tid, recv_buf[2 * j + 1]);
+                }
+                std::sort(local_top10.begin(), local_top10.end(),
+                          [](const auto& a, const auto& b) { return a.second > b.second; });
+                if (local_top10.size() > 10) local_top10.resize(10);
+            }
+        }
+    }
+
+    if (shard.rank == 0 && out_result != nullptr) {
+        out_result->argmax_ids.resize(num_logits);
+        CUDA_CHECK(cudaMemcpyAsync(
+            out_result->argmax_ids.data(), out_id_ptr,
+            size_t(num_logits) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (req.return_top10) {
+            out_result->top10 = std::move(local_top10);
+        }
+    } else {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+}
+
+// ------------------------- GlimmerEngine -------------------------
+
+GlimmerEngine::~GlimmerEngine() {
+    destroy();
+}
+
+void GlimmerEngine::init(const EngineOptions& opts) {
+    opts_ = opts;
+    if (opts_.devices.empty() || opts_.devices.size() > 2) {
+        throw std::invalid_argument("GlimmerEngine supports 1 or 2 devices per replica");
+    }
+    tp_size_ = static_cast<int>(opts_.devices.size());
+    cfg_ = GlimmerConfig::load(opts_.model_dir);
+    max_context_ = std::min(opts_.max_context, cfg_.max_position_embeddings);
+
+    // Determine TP=2 rank0 split fraction (heterogeneous bandwidth-weighted when auto!)
+    float rank0_frac = 0.5f;
+    if (tp_size_ == 2) {
+        if (opts_.tp_split > 0.0f && opts_.tp_split < 1.0f) {
+            rank0_frac = opts_.tp_split;
+        } else {
+            float bw0 = probe_gpu_bandwidth_gbps(opts_.devices[0]);
+            float bw1 = probe_gpu_bandwidth_gbps(opts_.devices[1]);
+            if (bw0 > 1.0f && bw1 > 1.0f) {
+                float raw_frac = bw0 / (bw0 + bw1);
+                // Check VRAM bounds so neither card gets squeezed out of KV headroom
+                size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
+                CUDA_CHECK(cudaSetDevice(opts_.devices[0]));
+                CUDA_CHECK(cudaMemGetInfo(&free0, &tot0));
+                CUDA_CHECK(cudaSetDevice(opts_.devices[1]));
+                CUDA_CHECK(cudaMemGetInfo(&free1, &tot1));
+                // If the faster card has <=16GB VRAM (e.g. A4000 15.6GB), cap its weight share at 0.56
+                float min_frac = (tot1 < 18ULL * 1024 * 1024 * 1024) ? 0.44f : 0.35f;
+                float max_frac = (tot0 < 18ULL * 1024 * 1024 * 1024) ? 0.56f : 0.65f;
+                rank0_frac = std::clamp(raw_frac, min_frac, max_frac);
+                // If within 5% of 0.50 (homogeneous pair), keep exact 0.50
+                if (std::fabs(rank0_frac - 0.5f) < 0.04f) rank0_frac = 0.5f;
+            }
+            if (opts_.verbose) {
+                std::fprintf(stderr, "[nvblink] TP=2 bandwidth probe: GPU %d=%.1f GB/s, GPU %d=%.1f GB/s -> rank0_split=%.3f\n",
+                             opts_.devices[0], bw0, opts_.devices[1], bw1, rank0_frac);
+            }
+        }
+        comm_ = std::make_unique<DualGpuComm>();
+        size_t max_ar_bytes = size_t(std::max(opts_.prefill_chunk, opts_.max_batch * 16)) * cfg_.hidden_size * sizeof(bf16);
+        comm_->ar_blocks = opts_.ar_blocks;
+        comm_->init(opts_.devices[0], opts_.devices[1], max_ar_bytes);
+        if (opts_.verbose) {
+            std::fprintf(stderr, "[nvblink] DualGpuComm(%d, %d): p2p=%s, max_ar_bytes=%.2f MB\n",
+                         opts_.devices[0], opts_.devices[1], comm_->p2p_enabled ? "yes" : "no (mapped-host)",
+                         double(max_ar_bytes) / (1024.0 * 1024.0));
+        }
+    }
+
+    workers_.resize(tp_size_);
+    for (int r = 0; r < tp_size_; ++r) {
+        workers_[r] = std::make_unique<GlimmerWorker>();
+    }
+
+    if (tp_size_ == 1) {
+        RankShard s = make_rank_shard(cfg_, 1, 0, 1.0f);
+        workers_[0]->init(cfg_, s, opts_.model_dir, opts_.devices[0], opts_.max_batch, max_context_,
+                          opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, opts_.verbose);
+        num_global_blocks_ = workers_[0]->num_global_blocks;
+    } else {
+        // Probe uniform global block count across both TP2 ranks (min of both cards' capacity)
+        RankShard s0 = make_rank_shard(cfg_, 2, 0, rank0_frac);
+        RankShard s1 = make_rank_shard(cfg_, 2, 1, rank0_frac);
+        // Load weights and init both workers in parallel; cap global blocks to min(card0, card1)
+        std::exception_ptr e0, e1;
+        std::thread t0([&] {
+            try {
+                workers_[0]->init(cfg_, s0, opts_.model_dir, opts_.devices[0], opts_.max_batch, max_context_,
+                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, opts_.verbose);
+            } catch (...) { e0 = std::current_exception(); }
+        });
+        std::thread t1([&] {
+            try {
+                workers_[1]->init(cfg_, s1, opts_.model_dir, opts_.devices[1], opts_.max_batch, max_context_,
+                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, opts_.verbose);
+            } catch (...) { e1 = std::current_exception(); }
+        });
+        t0.join();
+        t1.join();
+        if (e0) std::rethrow_exception(e0);
+        if (e1) std::rethrow_exception(e1);
+        num_global_blocks_ = std::min(workers_[0]->num_global_blocks, workers_[1]->num_global_blocks);
+
+        // Start persistent lockstep TP=2 worker threads
+        tp_stop_ = false;
+        tp_gen_ = 0;
+        for (int r = 0; r < 2; ++r) {
+            threads_[r] = std::thread(&GlimmerEngine::worker_thread_loop, this, r);
+        }
+    }
+
+    // Clamp max_context to actual global KV pool capacity
+    const int64_t kv_cap_tokens = static_cast<int64_t>(num_global_blocks_) * kGlobalBlockTokens;
+    if (max_context_ > kv_cap_tokens) {
+        max_context_ = static_cast<int>(kv_cap_tokens);
+    }
+
+    // Initialize simple offline block pool
+    free_blocks_.resize(num_global_blocks_);
+    for (int i = 0; i < num_global_blocks_; ++i) {
+        free_blocks_[i] = num_global_blocks_ - 1 - i;
+    }
+    slot_blocks_.assign(opts_.max_batch, {});
+}
+
+void GlimmerEngine::destroy() {
+    if (tp_size_ == 2 && threads_[0].joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(tp_mu_);
+            tp_stop_ = true;
+            ++tp_gen_;
+        }
+        tp_cv_start_.notify_all();
+        for (int r = 0; r < 2; ++r) {
+            if (threads_[r].joinable()) threads_[r].join();
+        }
+    }
+    for (auto& w : workers_) {
+        if (w) w->destroy();
+    }
+    workers_.clear();
+    if (comm_) {
+        comm_->destroy();
+        comm_.reset();
+    }
+}
+
+void GlimmerEngine::worker_thread_loop(int rank) {
+    CUDA_CHECK(cudaSetDevice(opts_.devices[rank]));
+    uint64_t seen_gen = 0;
+    while (true) {
+        std::function<void(int)> fn;
+        {
+            std::unique_lock<std::mutex> lk(tp_mu_);
+            tp_cv_start_.wait(lk, [&] { return tp_gen_ != seen_gen; });
+            if (tp_stop_) break;
+            seen_gen = tp_gen_;
+            fn = tp_task_;
+        }
+        try {
+            fn(rank);
+        } catch (...) {
+            tp_exc_[rank] = std::current_exception();
+        }
+        {
+            std::lock_guard<std::mutex> lk(tp_mu_);
+            if (++tp_done_count_ == 2) {
+                tp_cv_done_.notify_one();
+            }
+        }
+    }
+}
+
+void GlimmerEngine::dispatch_tp2(std::function<void(int)> fn) {
+    {
+        std::lock_guard<std::mutex> lk(tp_mu_);
+        tp_task_ = std::move(fn);
+        tp_exc_[0] = nullptr;
+        tp_exc_[1] = nullptr;
+        tp_done_count_ = 0;
+        ++tp_gen_;
+    }
+    tp_cv_start_.notify_all();
+    {
+        std::unique_lock<std::mutex> lk(tp_mu_);
+        tp_cv_done_.wait(lk, [&] { return tp_done_count_ == 2; });
+    }
+    if (tp_exc_[0]) std::rethrow_exception(tp_exc_[0]);
+    if (tp_exc_[1]) std::rethrow_exception(tp_exc_[1]);
+}
+
+void GlimmerEngine::reset_slot(int slot) {
+    for (int32_t b : slot_blocks_[slot]) {
+        free_blocks_.push_back(b);
+    }
+    slot_blocks_[slot].clear();
+}
+
+void GlimmerEngine::ensure_slot_blocks(int slot, int seq_len) {
+    int need = (seq_len + kGlobalBlockTokens - 1) / kGlobalBlockTokens;
+    bool changed = false;
+    while (static_cast<int>(slot_blocks_[slot].size()) < need) {
+        if (free_blocks_.empty()) {
+            throw std::runtime_error("Out of global KV blocks for slot " + std::to_string(slot));
+        }
+        int32_t b = free_blocks_.back();
+        free_blocks_.pop_back();
+        slot_blocks_[slot].push_back(b);
+        changed = true;
+    }
+    if (changed) {
+        if (tp_size_ == 1) {
+            workers_[0]->sync_block_table_slot(slot, slot_blocks_[slot]);
+        } else {
+            for (int r = 0; r < 2; ++r) {
+                workers_[r]->sync_block_table_slot(slot, slot_blocks_[slot]);
+            }
+        }
+    }
+}
+
+ForwardResult GlimmerEngine::forward(const ForwardRequest& req) {
+    ForwardResult res;
+    if (tp_size_ == 1) {
+        workers_[0]->run_forward(req, nullptr, &res);
+    } else {
+        dispatch_tp2([&](int r) {
+            workers_[r]->run_forward(req, comm_.get(), r == 0 ? &res : nullptr);
+        });
+    }
+    return res;
+}
+
+void GlimmerEngine::generate_greedy(
+    int slot,
+    const std::vector<int32_t>& prompt_ids,
+    int max_new_tokens,
+    std::vector<int32_t>& out_generated,
+    std::vector<std::pair<int32_t, float>>* out_step0_top10,
+    StepTiming* out_timing,
+    LayerTrace* trace) {
+    out_generated.clear();
+    if (prompt_ids.empty() || max_new_tokens <= 0) return;
+
+    reset_slot(slot);
+    const int prompt_len = static_cast<int>(prompt_ids.size());
+    ensure_slot_blocks(slot, prompt_len + max_new_tokens);
+
+    auto t_prefill0 = std::chrono::steady_clock::now();
+    ForwardResult step0_res;
+    const int chunk_sz = opts_.prefill_chunk;
+    for (int start = 0; start < prompt_len; start += chunk_sz) {
+        const int len = std::min(chunk_sz, prompt_len - start);
+        const bool is_last = (start + len == prompt_len);
+        std::vector<int32_t> slots(len, slot);
+        std::vector<int32_t> pos(len);
+        for (int j = 0; j < len; ++j) pos[j] = start + j;
+
+        ForwardRequest req{};
+        req.token_ids = prompt_ids.data() + start;
+        req.slots = slots.data();
+        req.positions = pos.data();
+        req.T = len;
+        req.num_logits = 1;
+        req.use_sliding_chunk = true;
+        req.chunk_slot = slot;
+        req.chunk_start_pos = start;
+        req.return_top10 = is_last && (out_step0_top10 != nullptr);
+        req.trace = is_last ? trace : nullptr;
+
+        ForwardResult r = forward(req);
+        if (is_last) step0_res = std::move(r);
+    }
+    auto t_prefill1 = std::chrono::steady_clock::now();
+
+    if (out_step0_top10 != nullptr) {
+        *out_step0_top10 = step0_res.top10;
+    }
+    int32_t next_tok = step0_res.argmax_ids[0];
+    out_generated.push_back(next_tok);
+
+    auto t_dec0 = std::chrono::steady_clock::now();
+    int cur_pos = prompt_len;
+    for (int step = 1; step < max_new_tokens; ++step) {
+        int32_t tok = next_tok;
+        int32_t s = slot;
+        int32_t p = cur_pos;
+        ForwardRequest req{};
+        req.token_ids = &tok;
+        req.slots = &s;
+        req.positions = &p;
+        req.T = 1;
+        req.num_logits = 1;
+        req.use_sliding_chunk = false;
+
+        ForwardResult r = forward(req);
+        next_tok = r.argmax_ids[0];
+        out_generated.push_back(next_tok);
+        ++cur_pos;
+    }
+    auto t_dec1 = std::chrono::steady_clock::now();
+
+    if (out_timing != nullptr) {
+        out_timing->prompt_tokens = prompt_len;
+        out_timing->gen_tokens = static_cast<int>(out_generated.size());
+        out_timing->prefill_ms = std::chrono::duration<double, std::milli>(t_prefill1 - t_prefill0).count();
+        out_timing->decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
+    }
+}
+
+} // namespace nvb
