@@ -32,9 +32,12 @@ void launch_nvfp4_dequant_rows_bf16(
     cudaStream_t stream);
 
 // y[M, N] = x[M, K] * W^T  (row-major, BF16 in/out, FP32 accumulate).
-//  * M <= 16: tensor-core NVFP4 GEMV (weights streamed once from HBM, no scratch). Needs K % 128 == 0.
-//  * M  > 16: rows of W are dequantised in chunks into `dequant_scratch` and multiplied with cuBLASLt.
-//    The per-segment weight_scale_2 is applied as the GEMM alpha, so the BF16 copy of W is exact.
+//  * M <= 32: tensor-core NVFP4 GEMV (weights streamed once from HBM, no scratch). Needs K % 128 == 0.
+//  * M <= 64: single-pass tensor-core NVFP4 GEMM with the same weight-streaming scheme.
+//  * M  > 64 on SM120: dynamically quantized W4A4 block-scaled FP4 tensor-core GEMM when scratch fits.
+//    Set NVBLINK_DISABLE_W4A4=1 to disable this path.
+//  * Other large M: rows of W are dequantised in chunks into `dequant_scratch` and multiplied with
+//    cuBLASLt. The per-segment weight_scale_2 is applied as the GEMM alpha, so the BF16 copy is exact.
 // `cublas` must be initialised for the same device; its stream is switched to `stream` if different.
 void launch_nvfp4_linear(
     const Nvfp4Matrix& w,

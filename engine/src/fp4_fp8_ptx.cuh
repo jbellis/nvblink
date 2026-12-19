@@ -31,6 +31,20 @@ __device__ __forceinline__ float e2m1_nibble_to_f32_sw(uint32_t code) {
     return kLut[code & 0xFu];
 }
 
+#if NVB_HW_FP4
+__device__ __forceinline__ uint8_t f32x2_to_fp4x2(float lo, float hi) {
+    uint16_t out;
+    asm volatile(
+        "{\n"
+        "  .reg .b8 b;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 b, %1, %2;\n"
+        "  mov.b16 %0, {b, 0};\n"
+        "}\n"
+        : "=h"(out) : "f"(hi), "f"(lo));
+    return static_cast<uint8_t>(out & 0xFFu);
+}
+#endif
+
 // Decode 2 packed E2M1 FP4 nibbles (low nibble = elem 0, high nibble = elem 1) to half2.
 __device__ __forceinline__ __half2 fp4x2_to_half2(uint8_t packed) {
 #if NVB_HW_FP4
