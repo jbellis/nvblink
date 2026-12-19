@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
@@ -86,8 +87,10 @@ void GlimmerWorker::init(
     int forced_global_blocks,
     float gpu_mem_util,
     float gpu_reserve_gb,
+    bool enable_fp8_kv,
     bool enable_cuda_graphs,
     bool verbose) {
+    use_fp8_kv = enable_fp8_kv;
     cfg = config;
     shard = rank_shard;
     device_id = dev;
@@ -159,6 +162,7 @@ void GlimmerWorker::init(
     d_q = scratch_arena.alloc<__half>(size_t(max_T) * qd);
     d_chunk_k = scratch_arena.alloc<__half>(size_t(max_T) * kd);
     d_chunk_v = scratch_arena.alloc<__half>(size_t(max_T) * kd);
+    if (use_fp8_kv) CUDA_CHECK(cudaMemset(d_chunk_v, 0, size_t(max_T) * kd * sizeof(__half)));
     d_attn_out = scratch_arena.alloc<bf16>(size_t(max_T) * qd);
     d_gated = scratch_arena.alloc<bf16>(size_t(max_T) * qd);
     d_o_out = scratch_arena.alloc<bf16>(size_t(max_T) * H);
@@ -184,7 +188,8 @@ void GlimmerWorker::init(
     d_capture_feats = scratch_arena.alloc<bf16>(size_t(max_capture_T) * kDFlashNumCaptureLayers * H);
 
     // Local SWA ring buffer
-    const size_t local_ring_bytes = size_t(max_batch) * local_slot_bytes(shard.local_kv_heads);
+    const size_t local_ring_bytes = size_t(max_batch) * (use_fp8_kv ? local_slot_bytes_fp8(shard.local_kv_heads)
+                                                                    : local_slot_bytes(shard.local_kv_heads));
     CUDA_CHECK(cudaMalloc(&d_local_ring, local_ring_bytes));
     CUDA_CHECK(cudaMemset(d_local_ring, 0, local_ring_bytes));
 
@@ -206,7 +211,8 @@ void GlimmerWorker::init(
 
     // Size global paged KV pool from remaining free VRAM
     CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
-    const size_t block_bytes = global_block_bytes(shard.local_kv_heads);
+    const size_t block_bytes = use_fp8_kv ? global_block_bytes_fp8(shard.local_kv_heads)
+                                          : global_block_bytes(shard.local_kv_heads);
     if (forced_global_blocks > 0) {
         num_global_blocks = forced_global_blocks;
     } else {
@@ -222,11 +228,12 @@ void GlimmerWorker::init(
     }
     const size_t global_pool_bytes = size_t(num_global_blocks) * block_bytes;
     CUDA_CHECK(cudaMalloc(&d_global_pool, global_pool_bytes));
+    if (use_fp8_kv) CUDA_CHECK(cudaMemset(d_global_pool, 0, global_pool_bytes));
 
     if (verbose) {
         std::fprintf(stderr,
                      "[nvblink] GPU %d (%s, SM %d.%d, %d SMs) rank %d/%d | inter=[%d..%d) vocab=[%d..%d) | "
-                     "weights=%.2f GB, local_ring=%.1f MB, global_kv=%d blocks (%.2f GB = %lld toks)\n",
+                     "weights=%.2f GB, local_ring=%.1f MB, global_kv=%d blocks (%.2f GB = %lld toks), kv=%s\n",
                      dev, prop.name, cc_major, cc_minor, sm_count, shard.rank, shard.tp_size,
                      shard.inter_start, shard.inter_start + shard.local_inter,
                      shard.vocab_start, shard.vocab_start + shard.local_vocab,
@@ -234,7 +241,8 @@ void GlimmerWorker::init(
                      double(local_ring_bytes) / (1024.0 * 1024.0),
                      num_global_blocks,
                      double(global_pool_bytes) / 1e9,
-                     static_cast<long long>(num_global_blocks) * kGlobalBlockTokens);
+                     static_cast<long long>(num_global_blocks) * kGlobalBlockTokens,
+                     use_fp8_kv ? "FP8" : "FP16");
     }
 }
 
@@ -373,6 +381,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     cache.block_table = d_block_table;
     cache.max_blocks_per_slot = max_blocks_per_slot;
     cache.local_kv_heads = kv_heads;
+    cache.fp8_kv = use_fp8_kv;
 
     SlidingChunkBuffer chunk{};
     if (req.use_sliding_chunk) {
@@ -455,7 +464,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             if (sliding && layer_chunk.k != nullptr) {
                 launch_commit_sliding_chunk_to_ring(
                     layer_chunk.k, layer_chunk.v, d_local_ring, req.chunk_slot, kv_layer,
-                    kv_heads, req.chunk_start_pos, T, stream);
+                    kv_heads, req.chunk_start_pos, T, stream, use_fp8_kv);
             }
 
             launch_attention_gate(d_qkvg, d_attn_out, d_gated, T, qd, kd, stream);
@@ -649,6 +658,13 @@ void GlimmerEngine::init(const EngineOptions& opts) {
     tp_size_ = static_cast<int>(opts_.devices.size());
     cfg_ = GlimmerConfig::load(opts_.model_dir);
     max_context_ = std::min(opts_.max_context, cfg_.max_position_embeddings);
+    bool enable_fp8_kv = std::getenv("NVBLINK_DISABLE_FP8_KV") == nullptr;
+    for (int dev : opts_.devices) {
+        int major = 0, minor = 0;
+        CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+        CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+        enable_fp8_kv = enable_fp8_kv && (major > 8 || (major == 8 && minor >= 9));
+    }
 
     // Determine TP=2 rank0 split fraction (heterogeneous bandwidth-weighted when auto!)
     float rank0_frac = 0.5f;
@@ -697,7 +713,7 @@ void GlimmerEngine::init(const EngineOptions& opts) {
     if (tp_size_ == 1) {
         RankShard s = make_rank_shard(cfg_, 1, 0, 1.0f);
         workers_[0]->init(cfg_, s, opts_.model_dir, opts_.draft_model_dir, opts_.devices[0], opts_.max_batch, max_context_,
-                          opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, opts_.use_cuda_graphs, opts_.verbose);
+                          opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose);
         num_global_blocks_ = workers_[0]->num_global_blocks;
     } else {
         // Probe uniform global block count across both TP2 ranks (min of both cards' capacity)
@@ -708,13 +724,13 @@ void GlimmerEngine::init(const EngineOptions& opts) {
         std::thread t0([&] {
             try {
                 workers_[0]->init(cfg_, s0, opts_.model_dir, opts_.draft_model_dir, opts_.devices[0], opts_.max_batch, max_context_,
-                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, opts_.use_cuda_graphs, opts_.verbose);
+                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose);
             } catch (...) { e0 = std::current_exception(); }
         });
         std::thread t1([&] {
             try {
                 workers_[1]->init(cfg_, s1, opts_.model_dir, opts_.draft_model_dir, opts_.devices[1], opts_.max_batch, max_context_,
-                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, opts_.use_cuda_graphs, opts_.verbose);
+                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose);
             } catch (...) { e1 = std::current_exception(); }
         });
         t0.join();
@@ -865,6 +881,15 @@ ForwardResult GlimmerEngine::forward_sample(const ForwardRequest& req, const std
 }
 
 bool GlimmerEngine::all_sm120() const { for(const auto& w:workers_)if(w->cc_major<12)return false;return !workers_.empty(); }
+bool GlimmerEngine::use_fp8_kv() const { return !workers_.empty() && workers_[0]->use_fp8_kv; }
+size_t GlimmerEngine::global_block_bytes_active() const {
+    return use_fp8_kv() ? global_block_bytes_fp8(workers_[0]->shard.local_kv_heads)
+                        : global_block_bytes(workers_[0]->shard.local_kv_heads);
+}
+size_t GlimmerEngine::local_slot_bytes_active() const {
+    return use_fp8_kv() ? local_slot_bytes_fp8(workers_[0]->shard.local_kv_heads)
+                        : local_slot_bytes(workers_[0]->shard.local_kv_heads);
+}
 void GlimmerEngine::dflash2_set_ctx_len(int slot,int len) { if(has_dflash2())for(auto& w:workers_)w->dflash->set_ctx_len(slot,len); }
 void GlimmerEngine::dflash2_ingest_batch(const std::vector<DFlash2IngestItem>& items) {
  if(!has_dflash2() || items.empty())return;

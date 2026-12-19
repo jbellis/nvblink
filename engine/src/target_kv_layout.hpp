@@ -17,6 +17,11 @@ constexpr size_t global_block_elements(int heads) { return size_t(kNumGlobalLaye
 constexpr size_t local_slot_elements(int heads) { return size_t(kNumLocalLayers)*2*kLocalRingStride*heads*kHeadDim; }
 constexpr size_t global_block_bytes(int heads) { return global_block_elements(heads)*sizeof(__half); }
 constexpr size_t local_slot_bytes(int heads) { return local_slot_elements(heads)*sizeof(__half); }
+__host__ __device__ constexpr size_t global_block_bytes_fp8(int heads) { return size_t(kNumGlobalLayers)*2*kGlobalBlockTokens*heads*kHeadDim; }
+__host__ __device__ constexpr size_t local_slot_bytes_fp8(int heads) { return size_t(kNumLocalLayers)*2*kLocalRingStride*heads*kHeadDim; }
+__host__ __device__ __forceinline__ int fp8_v_perm_slot(int k16) {
+    return (((k16 & 7) >> 1) << 2) | ((k16 >> 3) << 1) | (k16 & 1);
+}
 constexpr size_t local_tail_elements(int seq_len, int heads) { return size_t(kNumLocalLayers)*2*std::min(seq_len,kSlidingWindow)*heads*kHeadDim; }
 // Snapshot is chronological [layer, K/V, min(seq_len,2048), head, dim].
 // Caller owns both device buffers and must keep them alive until stream completes.

@@ -128,6 +128,7 @@ struct GlimmerWorker {
     int sm_count = 0;
     int cc_major = 0;
     int cc_minor = 0;
+    bool use_fp8_kv = false;
     GlimmerConfig cfg;
     RankShard shard;
     GlimmerWeights weights;
@@ -214,6 +215,7 @@ struct GlimmerWorker {
               int forced_global_blocks,
               float gpu_mem_util,
               float gpu_reserve_gb,
+              bool enable_fp8_kv,
               bool enable_cuda_graphs,
               bool verbose);
 
@@ -261,6 +263,9 @@ public:
     void dflash2_set_ctx_len(int slot,int len);
     void dflash2_ingest_batch(const std::vector<DFlash2IngestItem>& items);
     bool all_sm120() const;
+    bool use_fp8_kv() const;
+    size_t global_block_bytes_active() const;
+    size_t local_slot_bytes_active() const;
     void dflash2_ingest(int slot, int start_pos, int T, int feat_row_offset = 0);
     std::vector<DFlash2DraftResult> dflash2_draft(const std::vector<DFlash2DraftRequest>& reqs);
 

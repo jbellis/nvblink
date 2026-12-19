@@ -7,12 +7,14 @@ namespace nvb {
 
 // Device arrays slots and positions have one entry per input token.
 // block_table is [max_batch, max_blocks_per_slot] containing physical block indices.
+// When fp8_kv is true, pools and Q/chunk buffers use the FP8 layouts in target_kv_layout.hpp.
 struct AttentionCache {
     __half* global_pool = nullptr;
     __half* local_ring = nullptr;
     const int32_t* block_table = nullptr;
     int max_blocks_per_slot = 0;
     int local_kv_heads = 2;
+    bool fp8_kv = false;
 };
 
 // Optional contiguous scratch for sliding-window prefill chunks so arbitrarily
@@ -49,7 +51,8 @@ void launch_commit_sliding_chunk_to_ring(
     int kv_heads,
     int start_pos,
     int T,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool fp8_kv = false);
 
 size_t attention_scratch_elements(int T, int q_heads, int num_splits);
 

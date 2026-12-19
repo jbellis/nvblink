@@ -46,13 +46,16 @@ struct Pinned {
 struct Transfers {
     GlimmerEngine& engine;
     int tp;
+    bool fp8;
     size_t bb, tb_target, tb_draft, tb;
     std::vector<__half*> stage;
-    Transfers(GlimmerEngine& e) : engine(e), tp(e.tp_size()), bb(global_block_bytes(e.worker(0).shard.local_kv_heads)), tb_target(local_tail_elements(kSlidingWindow,e.worker(0).shard.local_kv_heads)*sizeof(__half)), tb_draft(e.has_dflash2()?draft_tail_elements(kSlidingWindow,e.worker(0).dflash->local_kv_heads())*sizeof(__half):0), tb(tb_target+tb_draft), stage(tp,nullptr) {
+    Transfers(GlimmerEngine& e) : engine(e), tp(e.tp_size()), fp8(e.use_fp8_kv()), bb(e.global_block_bytes_active()), tb_target(fp8 ? e.local_slot_bytes_active() : local_tail_elements(kSlidingWindow,e.worker(0).shard.local_kv_heads)*sizeof(__half)), tb_draft(e.has_dflash2()?draft_tail_elements(kSlidingWindow,e.worker(0).dflash->local_kv_heads())*sizeof(__half):0), tb(tb_target+tb_draft), stage(tp,nullptr) {
         try {
             for (int r=0;r<tp;++r) {
                 auto& w=engine.worker(r);
-                if (global_block_bytes(w.shard.local_kv_heads)!=bb || local_tail_elements(kSlidingWindow,w.shard.local_kv_heads)*sizeof(__half)!=tb_target || (engine.has_dflash2() && draft_tail_elements(kSlidingWindow,w.dflash->local_kv_heads())*sizeof(__half)!=tb_draft))
+                const size_t rank_bb = fp8 ? global_block_bytes_fp8(w.shard.local_kv_heads) : global_block_bytes(w.shard.local_kv_heads);
+                const size_t rank_tb = fp8 ? local_slot_bytes_fp8(w.shard.local_kv_heads) : local_tail_elements(kSlidingWindow,w.shard.local_kv_heads)*sizeof(__half);
+                if (rank_bb!=bb || rank_tb!=tb_target || (engine.has_dflash2() && draft_tail_elements(kSlidingWindow,w.dflash->local_kv_heads())*sizeof(__half)!=tb_draft))
                     throw std::runtime_error("unequal KV shards are not supported");
                 CUDA_CHECK(cudaSetDevice(w.device_id));
                 CUDA_CHECK(cudaMalloc(&stage[r],tb));
@@ -74,16 +77,25 @@ struct Transfers {
     void block_d2d(int d,int s) { for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id)); CUDA_CHECK(cudaMemcpyAsync(block(r,d),block(r,s),bb,cudaMemcpyDeviceToDevice,w.stream)); } sync(); }
     void partial(int d,int s,const void* host,int n) {
         if(n<0||n>kGlobalBlockTokens) throw std::invalid_argument("invalid partial block");
-        for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id)); size_t row=size_t(w.shard.local_kv_heads)*kHeadDim*sizeof(__half), plane=kGlobalBlockTokens*row;
+        for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id));
             const char* src=host?static_cast<const char*>(host)+r*bb:static_cast<const char*>(block(r,s)); char* dst=static_cast<char*>(block(r,d));
-            for(int i=0;i<kNumGlobalLayers*2;++i) CUDA_CHECK(cudaMemcpyAsync(dst+i*plane,src+i*plane,size_t(n)*row,host?cudaMemcpyHostToDevice:cudaMemcpyDeviceToDevice,w.stream));
+            if(fp8) {
+                CUDA_CHECK(cudaMemcpyAsync(dst,src,bb,host?cudaMemcpyHostToDevice:cudaMemcpyDeviceToDevice,w.stream));
+            } else {
+                size_t row=size_t(w.shard.local_kv_heads)*kHeadDim*sizeof(__half), plane=kGlobalBlockTokens*row;
+                for(int i=0;i<kNumGlobalLayers*2;++i) CUDA_CHECK(cudaMemcpyAsync(dst+i*plane,src+i*plane,size_t(n)*row,host?cudaMemcpyHostToDevice:cudaMemcpyDeviceToDevice,w.stream));
+            }
         } sync();
     }
     void tail_d2h(int slot,void* host,int len) {
         for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id));
-            launch_copy_ring_tail_f16(w.d_local_ring,stage[r],slot,len,kNumLocalLayers,kLocalRingStride,kSlidingWindow,w.shard.local_kv_heads,false,w.stream);
-            size_t n=local_tail_elements(len,w.shard.local_kv_heads)*sizeof(__half);
-            CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(host)+r*tb,stage[r],n,cudaMemcpyDeviceToHost,w.stream));
+            if(fp8) {
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(host)+r*tb,reinterpret_cast<const char*>(w.d_local_ring)+size_t(slot)*tb_target,tb_target,cudaMemcpyDeviceToHost,w.stream));
+            } else {
+                launch_copy_ring_tail_f16(w.d_local_ring,stage[r],slot,len,kNumLocalLayers,kLocalRingStride,kSlidingWindow,w.shard.local_kv_heads,false,w.stream);
+                size_t n=local_tail_elements(len,w.shard.local_kv_heads)*sizeof(__half);
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(host)+r*tb,stage[r],n,cudaMemcpyDeviceToHost,w.stream));
+            }
             if(tb_draft){int h=w.dflash->local_kv_heads();auto* t=stage[r]+tb_target/sizeof(__half);
                 launch_copy_ring_tail_f16(w.dflash->ring_ptr(),t,slot,len,kDraftNumLayers,kLocalRingStride,kSlidingWindow,h,false,w.stream);
                 CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(host)+r*tb+tb_target,t,draft_tail_elements(len,h)*sizeof(__half),cudaMemcpyDeviceToHost,w.stream));}
@@ -91,16 +103,20 @@ struct Transfers {
     }
     void tail_h2d(int slot,const void* host,int len) {
         for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id));
-            size_t n=local_tail_elements(len,w.shard.local_kv_heads)*sizeof(__half);
-            CUDA_CHECK(cudaMemcpyAsync(stage[r],static_cast<const char*>(host)+r*tb,n,cudaMemcpyHostToDevice,w.stream));
-            launch_copy_ring_tail_f16(w.d_local_ring,stage[r],slot,len,kNumLocalLayers,kLocalRingStride,kSlidingWindow,w.shard.local_kv_heads,true,w.stream);
+            if(fp8) {
+                CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<char*>(w.d_local_ring)+size_t(slot)*tb_target,static_cast<const char*>(host)+r*tb,tb_target,cudaMemcpyHostToDevice,w.stream));
+            } else {
+                size_t n=local_tail_elements(len,w.shard.local_kv_heads)*sizeof(__half);
+                CUDA_CHECK(cudaMemcpyAsync(stage[r],static_cast<const char*>(host)+r*tb,n,cudaMemcpyHostToDevice,w.stream));
+                launch_copy_ring_tail_f16(w.d_local_ring,stage[r],slot,len,kNumLocalLayers,kLocalRingStride,kSlidingWindow,w.shard.local_kv_heads,true,w.stream);
+            }
             if(tb_draft){int h=w.dflash->local_kv_heads();auto* t=stage[r]+tb_target/sizeof(__half);
                 CUDA_CHECK(cudaMemcpyAsync(t,static_cast<const char*>(host)+r*tb+tb_target,draft_tail_elements(len,h)*sizeof(__half),cudaMemcpyHostToDevice,w.stream));
                 launch_copy_ring_tail_f16(w.dflash->ring_ptr(),t,slot,len,kDraftNumLayers,kLocalRingStride,kSlidingWindow,h,true,w.stream);w.dflash->set_ctx_len(slot,len);}
         } sync();
     }
     void tail_d2d(int d,int s) { if(d==s)return;for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id));
-        size_t n=local_slot_bytes(w.shard.local_kv_heads);CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<char*>(w.d_local_ring)+size_t(d)*n,reinterpret_cast<char*>(w.d_local_ring)+size_t(s)*n,n,cudaMemcpyDeviceToDevice,w.stream));
+        size_t n=tb_target;CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<char*>(w.d_local_ring)+size_t(d)*n,reinterpret_cast<char*>(w.d_local_ring)+size_t(s)*n,n,cudaMemcpyDeviceToDevice,w.stream));
         if(tb_draft){n=draft_slot_bytes(w.dflash->local_kv_heads());auto* ring=reinterpret_cast<char*>(w.dflash->ring_ptr());CUDA_CHECK(cudaMemcpyAsync(ring+size_t(d)*n,ring+size_t(s)*n,n,cudaMemcpyDeviceToDevice,w.stream));}
     } sync(); }
 
