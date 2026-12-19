@@ -76,7 +76,7 @@ struct CublasLtRunner {
     cublasLtHandle_t lt_handle = nullptr;
     cudaStream_t stream = nullptr;
     void* workspace = nullptr;
-    bool enable_autotune = true;
+    bool enable_autotune = false;
     size_t workspace_size = 32 * 1024 * 1024; // 32 MB
     cudaEvent_t ev0 = nullptr;
     cudaEvent_t ev1 = nullptr;

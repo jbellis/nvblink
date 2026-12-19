@@ -99,6 +99,7 @@ struct DecodeGraphKey {
     int num_logits = 0;
     int splits_sliding = 1;
     int splits_global = 1;
+    int attn_bq = 1;
     int sample_mode = 0;       // 0 = greedy, 1 = topk64
     bool custom_logit_idx = false;
     bool capture_feats = false;
@@ -111,6 +112,7 @@ struct DecodeGraphKeyHash {
         h ^= size_t(k.num_logits) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= size_t(k.splits_sliding) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= size_t(k.splits_global) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= size_t(k.attn_bq) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= size_t((k.sample_mode << 2) | (int(k.custom_logit_idx) << 1) | int(k.capture_feats));
         return h;
     }
@@ -225,7 +227,7 @@ struct GlimmerWorker {
                      ForwardResult* out_result);
 
 private:
-    int choose_attn_splits(int T, int max_kv_len, bool sliding) const;
+    int choose_attn_splits(int T, int max_kv_len, bool sliding, int group_bq) const;
     void record_trace_tensor(const bf16* d_buf, int tok_idx, int H, const std::string& key, LayerTrace* trace);
 };
 

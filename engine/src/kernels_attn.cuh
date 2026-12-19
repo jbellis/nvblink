@@ -66,6 +66,7 @@ void launch_attention_gqa16(
     SlidingChunkBuffer chunk,
     int num_splits,
     float* scratch,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int group_bq = 1);
 
 } // namespace nvb

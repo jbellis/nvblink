@@ -53,11 +53,13 @@ __global__ void qk_norm_rope_kv_store_kernel(
     const int head = is_q ? h : (h - qh);
     const bf16* src = row + (is_q ? head * kHeadDim : (qd + head * kHeadDim));
 
+    const uint2 src_vec = *reinterpret_cast<const uint2*>(src + lane * 4);
+    const bf16* src4 = reinterpret_cast<const bf16*>(&src_vec);
     float x[4];
     float sum = 0.0f;
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        x[j] = __bfloat162float(src[lane * 4 + j]);
+        x[j] = __bfloat162float(src4[j]);
         sum += x[j] * x[j];
     }
     const float inv = rsqrtf(warp_sum(sum) * (1.0f / float(kHeadDim)) + eps) * (is_q ? q_scale : 1.0f);
@@ -83,10 +85,13 @@ __global__ void qk_norm_rope_kv_store_kernel(
 
     if (is_q) {
         __half* dst = q_out + (size_t(t) * qh + head) * kHeadDim + lane * 4;
+        uint2 packed;
+        __half* packed4 = reinterpret_cast<__half*>(&packed);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            dst[j] = __float2half_rn(fminf(65504.0f, fmaxf(-65504.0f, x[j])));
+            packed4[j] = __float2half_rn(fminf(65504.0f, fmaxf(-65504.0f, x[j])));
         }
+        *reinterpret_cast<uint2*>(dst) = packed;
     } else {
         __half* dst_k = nullptr;
         __half* dst_v = nullptr;
@@ -100,12 +105,19 @@ __global__ void qk_norm_rope_kv_store_kernel(
             dst_v = pool + cache_row_base(cache, slots[t], layer, 1, positions[t], head, sliding) + lane * 4;
         }
         const bf16* v_src = row + qd + kd + head * kHeadDim + lane * 4;
+        const uint2 v_vec = *reinterpret_cast<const uint2*>(v_src);
+        const bf16* v4 = reinterpret_cast<const bf16*>(&v_vec);
+        uint2 packed_k, packed_v;
+        __half* k4 = reinterpret_cast<__half*>(&packed_k);
+        __half* v_out4 = reinterpret_cast<__half*>(&packed_v);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            dst_k[j] = __float2half_rn(fminf(65504.0f, fmaxf(-65504.0f, x[j])));
-            float vf = __bfloat162float(v_src[j]);
-            dst_v[j] = __float2half_rn(fminf(65504.0f, fmaxf(-65504.0f, vf)));
+            k4[j] = __float2half_rn(fminf(65504.0f, fmaxf(-65504.0f, x[j])));
+            const float vf = __bfloat162float(v4[j]);
+            v_out4[j] = __float2half_rn(fminf(65504.0f, fmaxf(-65504.0f, vf)));
         }
+        *reinterpret_cast<uint2*>(dst_k) = packed_k;
+        *reinterpret_cast<uint2*>(dst_v) = packed_v;
     }
 }
 
@@ -139,124 +151,6 @@ __global__ void commit_sliding_chunk_kernel(
     *reinterpret_cast<uint2*>(local_ring + dst_v_off) = *reinterpret_cast<const uint2*>(chunk_v + src_off);
 }
 
-// GQA-16 shared-KV attention kernel:
-// 1 CTA = (token t, kv_head kh, split sp), 512 threads = 16 warps (one warp per Q head).
-// All 16 Q heads cooperatively load BK=16 K/V rows into shared memory (8 KiB total)
-// via coalesced 64-bit uint2 loads, reducing global K/V HBM reads by 16x.
-constexpr int kTileBK = 16;
-
-[[maybe_unused]] __global__ void attn_gqa16_split_kernel(
-    const __half* __restrict__ q,
-    bf16* __restrict__ direct_out, // non-null when splits == 1
-    const int32_t* __restrict__ slots,
-    const int32_t* __restrict__ positions,
-    int qh,
-    int layer,
-    bool sliding,
-    AttentionCache cache,
-    SlidingChunkBuffer chunk,
-    int splits,
-    float* __restrict__ scratch) {
-    const int t = blockIdx.x;
-    const int kh = blockIdx.y;
-    const int sp = blockIdx.z;
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;   // 0..15 -> Q head offset within KV group
-    const int lane = tid & 31;   // 0..31 -> 4 elements of head_dim=128
-    const int h = kh * 16 + warp;
-
-    const int slot = slots[t];
-    const int p = positions[t];
-    const int start = sliding ? max(0, p - kSlidingWindow + 1) : 0;
-    const int end = p + 1;
-    const int n = max(0, end - start);
-    const int lo = start + static_cast<int>((static_cast<long long>(n) * sp) / splits);
-    const int hi = start + static_cast<int>((static_cast<long long>(n) * (sp + 1)) / splits);
-
-    __shared__ __half k_smem[kTileBK][kHeadDim];
-    __shared__ __half v_smem[kTileBK][kHeadDim];
-
-    float qq[4];
-    {
-        const uint2 qv = *reinterpret_cast<const uint2*>(q + (size_t(t) * qh + h) * kHeadDim + lane * 4);
-        const __half2* q2 = reinterpret_cast<const __half2*>(&qv);
-        float2 f0 = __half22float2(q2[0]);
-        float2 f1 = __half22float2(q2[1]);
-        qq[0] = f0.x; qq[1] = f0.y; qq[2] = f1.x; qq[3] = f1.y;
-    }
-
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float m = -INFINITY;
-    float l = 0.0f;
-    const __half* pool = sliding ? cache.local_ring : cache.global_pool;
-    constexpr float kInvSqrtD = 0.08838834764831845f; // 1 / sqrt(128)
-
-    for (int k0 = lo; k0 < hi; k0 += kTileBK) {
-        const int tile_len = min(kTileBK, hi - k0);
-        // 16 warps cooperatively load up to 16 K and V rows (warp b loads row k0 + b).
-        if (warp < tile_len) {
-            const int k_pos = k0 + warp;
-            const __half* src_k = nullptr;
-            const __half* src_v = nullptr;
-            if (sliding && chunk.k != nullptr && k_pos >= chunk.start_pos) {
-                const size_t off = (size_t(k_pos - chunk.start_pos) * cache.local_kv_heads + kh) * kHeadDim + lane * 4;
-                src_k = chunk.k + off;
-                src_v = chunk.v + off;
-            } else {
-                src_k = pool + cache_row_base(cache, slot, layer, 0, k_pos, kh, sliding) + lane * 4;
-                src_v = pool + cache_row_base(cache, slot, layer, 1, k_pos, kh, sliding) + lane * 4;
-            }
-            *reinterpret_cast<uint2*>(&k_smem[warp][lane * 4]) = *reinterpret_cast<const uint2*>(src_k);
-            *reinterpret_cast<uint2*>(&v_smem[warp][lane * 4]) = *reinterpret_cast<const uint2*>(src_v);
-        }
-        __syncthreads();
-
-        for (int b = 0; b < tile_len; ++b) {
-            const uint2 kv = *reinterpret_cast<const uint2*>(&k_smem[b][lane * 4]);
-            const __half2* k2 = reinterpret_cast<const __half2*>(&kv);
-            float2 kf0 = __half22float2(k2[0]);
-            float2 kf1 = __half22float2(k2[1]);
-            float dot = qq[0] * kf0.x + qq[1] * kf0.y + qq[2] * kf1.x + qq[3] * kf1.y;
-            dot = warp_sum(dot) * kInvSqrtD;
-
-            const float nm = fmaxf(m, dot);
-            const float a = expf(m - nm);
-            const float bw = expf(dot - nm);
-            l = l * a + bw;
-            m = nm;
-
-            const uint2 vv = *reinterpret_cast<const uint2*>(&v_smem[b][lane * 4]);
-            const __half2* v2 = reinterpret_cast<const __half2*>(&vv);
-            float2 vf0 = __half22float2(v2[0]);
-            float2 vf1 = __half22float2(v2[1]);
-            acc[0] = acc[0] * a + bw * vf0.x;
-            acc[1] = acc[1] * a + bw * vf0.y;
-            acc[2] = acc[2] * a + bw * vf1.x;
-            acc[3] = acc[3] * a + bw * vf1.y;
-        }
-        __syncthreads();
-    }
-
-    if (splits == 1 && direct_out != nullptr) {
-        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-        bf16* dst = direct_out + (size_t(t) * qh + h) * kHeadDim + lane * 4;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            dst[j] = __float2bfloat16_rn(acc[j] * inv_l);
-        }
-    } else {
-        float* dst = scratch + ((size_t(t) * qh + h) * splits + sp) * 130;
-        if (lane == 0) {
-            dst[0] = m;
-            dst[1] = l;
-        }
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            dst[2 + lane * 4 + j] = acc[j];
-        }
-    }
-}
-
 // One warp owns all 16 query heads for a token. Shared tiles are reused by
 // all query warps; split ranges cover their union and each warp applies its mask.
 __device__ __forceinline__ void attn_ld4(uint32_t& a,uint32_t& b,uint32_t& c,uint32_t& d,const void* p) {
@@ -267,37 +161,264 @@ __device__ __forceinline__ void attn_ld4t(uint32_t& a,uint32_t& b,uint32_t& c,ui
  unsigned x=static_cast<unsigned>(__cvta_generic_to_shared(p));
  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];":"=r"(a),"=r"(b),"=r"(c),"=r"(d):"r"(x));
 }
+constexpr int kTileBK = 16;
+
+__device__ __forceinline__ void cp_async_cg_16(void* smem_dst, const void* gmem_src, int src_bytes) {
+    if (src_bytes == 0) {
+        *reinterpret_cast<uint4*>(smem_dst) = make_uint4(0, 0, 0, 0);
+        return;
+    }
+    unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(gmem_src), "r"(src_bytes));
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template<int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+
 template<int BQ>
-__global__ void attn_tensor(const __half* q,bf16* out,const int32_t* slots,const int32_t* positions,int T,int qh,int layer,bool sliding,AttentionCache cache,SlidingChunkBuffer chunk,int splits,float* scratch) {
- int tid=threadIdx.x, warp=tid/32,lane=tid%32,gid=lane/4,tg=lane%4;
- int t=blockIdx.x*BQ+warp, first_t=blockIdx.x*BQ, last_t=min(first_t+BQ,T)-1;
- int kh=blockIdx.y, sp=blockIdx.z, slot=slots[first_t];
- int p=t<T?positions[t]:positions[last_t];
- int begin=sliding?max(0,positions[first_t]-kSlidingWindow+1):0;
- int end=positions[last_t]+1, n=max(0,end-begin);
- int lo=begin+int((long long)n*sp/splits),hi=begin+int((long long)n*(sp+1)/splits);
- __shared__ __half sq[BQ][16][128],sk[32][128],sv[32][128];
- for(int i=tid;i<BQ*16*16;i+=BQ*32){int w=i/256,h=(i/16)%16,c=(i%16)*8;uint4 x=make_uint4(0,0,0,0);if(first_t+w<T)x=*reinterpret_cast<const uint4*>(q+(size_t(first_t+w)*qh+kh*16+h)*128+c);*reinterpret_cast<uint4*>(&sq[w][h][c])=x;}
- __syncthreads();
- float o[16][4]={},m[2]={-INFINITY,-INFINITY},l[2]={0,0};
- for(int base=lo;base<hi;base+=32){
-  for(int i=tid;i<32*16;i+=BQ*32){int row=i/16,c=(i%16)*8,k=base+row;uint4 a=make_uint4(0,0,0,0),b=a;if(k<hi){const __half *pk,*pv;if(sliding&&chunk.k&&k>=chunk.start_pos){size_t off=(size_t(k-chunk.start_pos)*cache.local_kv_heads+kh)*128+c;pk=chunk.k+off;pv=chunk.v+off;}else{const __half* pool=sliding?cache.local_ring:cache.global_pool;pk=pool+cache_row_base(cache,slot,layer,0,k,kh,sliding)+c;pv=pool+cache_row_base(cache,slot,layer,1,k,kh,sliding)+c;}a=*reinterpret_cast<const uint4*>(pk);b=*reinterpret_cast<const uint4*>(pv);}*reinterpret_cast<uint4*>(&sk[row][c])=a;*reinterpret_cast<uint4*>(&sv[row][c])=b;}
-  __syncthreads();
-  for(int tile=0;tile<32;tile+=16){float s[2][4]={};
-   #pragma unroll
-   for(int d=0;d<128;d+=16){uint32_t a0,a1,a2,a3,b0,b1,b2,b3;attn_ld4(a0,a1,a2,a3,&sq[warp][lane%16][d+(lane/16)*8]);attn_ld4(b0,b1,b2,b3,&sk[tile+(lane/16)*8+(lane%8)][d+((lane/8)%2)*8]);mma_f16_m16n8k16(s[0][0],s[0][1],s[0][2],s[0][3],a0,a1,a2,a3,b0,b1,s[0][0],s[0][1],s[0][2],s[0][3]);mma_f16_m16n8k16(s[1][0],s[1][1],s[1][2],s[1][3],a0,a1,a2,a3,b2,b3,s[1][0],s[1][1],s[1][2],s[1][3]);}
-   #pragma unroll
-   for(int row=0;row<2;row++)for(int h=0;h<2;h++)for(int j=0;j<2;j++){int key=base+tile+h*8+tg*2+j,ix=row*2+j;s[h][ix]=(t<T&&key<hi&&key<=p&&(!sliding||p-key<kSlidingWindow))?s[h][ix]*0.08838834764831845f:-INFINITY;}
-   float prob[2][4];
-   #pragma unroll
-   for(int row=0;row<2;row++){int ix=row*2;float rm=fmaxf(fmaxf(s[0][ix],s[0][ix+1]),fmaxf(s[1][ix],s[1][ix+1]));rm=fmaxf(rm,__shfl_xor_sync(0xffffffff,rm,1));rm=fmaxf(rm,__shfl_xor_sync(0xffffffff,rm,2));float ps=0;if(isfinite(rm)){float nm=fmaxf(m[row],rm),alpha=l[row]>0?expf(m[row]-nm):0;l[row]*=alpha;for(int dt=0;dt<16;dt++){o[dt][ix]*=alpha;o[dt][ix+1]*=alpha;}for(int j=0;j<4;j++){prob[row][j]=expf(s[j/2][ix+j%2]-nm);ps+=prob[row][j];}m[row]=nm;}else for(int j=0;j<4;j++)prob[row][j]=0;ps+=__shfl_xor_sync(0xffffffff,ps,1);ps+=__shfl_xor_sync(0xffffffff,ps,2);l[row]+=ps;}
-   uint32_t a0=pack_probs_f16(prob[0][0],prob[0][1]),a1=pack_probs_f16(prob[1][0],prob[1][1]),a2=pack_probs_f16(prob[0][2],prob[0][3]),a3=pack_probs_f16(prob[1][2],prob[1][3]);
-   #pragma unroll
-   for(int d=0;d<16;d+=2){uint32_t b0,b1,b2,b3;attn_ld4t(b0,b1,b2,b3,&sv[tile+lane%16][(d+lane/16)*8]);mma_f16_m16n8k16(o[d][0],o[d][1],o[d][2],o[d][3],a0,a1,a2,a3,b0,b1,o[d][0],o[d][1],o[d][2],o[d][3]);mma_f16_m16n8k16(o[d+1][0],o[d+1][1],o[d+1][2],o[d+1][3],a0,a1,a2,a3,b2,b3,o[d+1][0],o[d+1][1],o[d+1][2],o[d+1][3]);}
-  }
-  __syncthreads();
- }
- if(t<T)for(int row=0;row<2;row++){int h=kh*16+gid+row*8,ix=row*2;if(splits==1){for(int d=0;d<16;d++)for(int j=0;j<2;j++)out[(size_t(t)*qh+h)*128+d*8+tg*2+j]=__float2bfloat16_rn(l[row]>0?o[d][ix+j]/l[row]:0);}else{float* dst=scratch+((size_t(t)*qh+h)*splits+sp)*130;if(tg==0){dst[0]=m[row];dst[1]=l[row];}for(int d=0;d<16;d++)for(int j=0;j<2;j++)dst[2+d*8+tg*2+j]=o[d][ix+j];}}
+__device__ __forceinline__ void attn_barrier() {
+    if constexpr (BQ == 1) {
+        __syncwarp();
+    } else {
+        __syncthreads();
+    }
+}
+
+template<int BQ>
+__device__ __forceinline__ void attn_load_tile(
+    __half sk[2][kTileBK][kHeadDim],
+    __half sv[2][kTileBK][kHeadDim],
+    int stage,
+    int base,
+    int hi,
+    int slot,
+    int kh,
+    int layer,
+    bool sliding,
+    AttentionCache cache,
+    SlidingChunkBuffer chunk) {
+    const int tid = threadIdx.x;
+    if (!sliding) {
+        const int blk = cache.block_table[size_t(slot) * cache.max_blocks_per_slot + (base >> 5)];
+        const size_t block_base = (size_t(blk) * kNumGlobalLayers + layer) * 2 * kGlobalBlockTokens
+                                  * cache.local_kv_heads * kHeadDim;
+        const size_t in_block = size_t(base & (kGlobalBlockTokens - 1)) * cache.local_kv_heads * kHeadDim + kh * kHeadDim;
+        const __half* k_base_ptr = cache.global_pool + block_base + in_block;
+        const __half* v_base_ptr = k_base_ptr + kGlobalBlockTokens * cache.local_kv_heads * kHeadDim;
+        for (int i = tid; i < kTileBK * (kHeadDim / 8); i += BQ * 32) {
+            const int row = i / (kHeadDim / 8);
+            const int c = (i % (kHeadDim / 8)) * 8;
+            const int bytes = base + row < hi ? 16 : 0;
+            const size_t row_off = size_t(row) * cache.local_kv_heads * kHeadDim + c;
+            cp_async_cg_16(&sk[stage][row][c], k_base_ptr + row_off, bytes);
+            cp_async_cg_16(&sv[stage][row][c], v_base_ptr + row_off, bytes);
+        }
+        return;
+    }
+
+    for (int i = tid; i < kTileBK * (kHeadDim / 8); i += BQ * 32) {
+        const int row = i / (kHeadDim / 8);
+        const int c = (i % (kHeadDim / 8)) * 8;
+        const int k = base + row;
+        const __half* pk = cache.local_ring;
+        const __half* pv = cache.local_ring;
+        if (k < hi) {
+            if (chunk.k != nullptr && k >= chunk.start_pos) {
+                const size_t off = (size_t(k - chunk.start_pos) * cache.local_kv_heads + kh) * kHeadDim + c;
+                pk = chunk.k + off;
+                pv = chunk.v + off;
+            } else {
+                pk = cache.local_ring + cache_row_base(cache, slot, layer, 0, k, kh, true) + c;
+                pv = cache.local_ring + cache_row_base(cache, slot, layer, 1, k, kh, true) + c;
+            }
+        }
+        const int bytes = k < hi ? 16 : 0;
+        cp_async_cg_16(&sk[stage][row][c], pk, bytes);
+        cp_async_cg_16(&sv[stage][row][c], pv, bytes);
+    }
+}
+
+template<int BQ>
+__global__ void attn_tensor(
+    const __half* q,
+    bf16* out,
+    const int32_t* slots,
+    const int32_t* positions,
+    int T,
+    int qh,
+    int layer,
+    bool sliding,
+    AttentionCache cache,
+    SlidingChunkBuffer chunk,
+    int splits,
+    float* scratch) {
+    const int tid = threadIdx.x;
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    const int gid = lane / 4;
+    const int tg = lane % 4;
+    const int first_t = blockIdx.x * BQ;
+    const int last_t = min(first_t + BQ, T) - 1;
+    const int t = first_t + warp;
+    const int kh = blockIdx.y;
+    const int sp = blockIdx.z;
+    const int slot = slots[first_t];
+    const int p = t < T ? positions[t] : positions[last_t];
+    const int begin = sliding ? max(0, positions[first_t] - kSlidingWindow + 1) : 0;
+    const int end = positions[last_t] + 1;
+    int lo, hi;
+    if (sliding) {
+        const int n = max(0, end - begin);
+        lo = begin + int((long long)n * sp / splits);
+        hi = begin + int((long long)n * (sp + 1) / splits);
+    } else {
+        const int num_tiles = (end + kTileBK - 1) / kTileBK;
+        const int lo_tile = int((long long)num_tiles * sp / splits);
+        const int hi_tile = int((long long)num_tiles * (sp + 1) / splits);
+        lo = lo_tile * kTileBK;
+        hi = min(end, hi_tile * kTileBK);
+    }
+
+    __shared__ __half sq[BQ][16][128];
+    __shared__ __half sk[2][kTileBK][128];
+    __shared__ __half sv[2][kTileBK][128];
+    for (int i = tid; i < BQ * 16 * 16; i += BQ * 32) {
+        const int w = i / 256;
+        const int h = (i / 16) % 16;
+        const int c = (i % 16) * 8;
+        uint4 x = make_uint4(0, 0, 0, 0);
+        if (first_t + w < T) {
+            x = *reinterpret_cast<const uint4*>(q + (size_t(first_t + w) * qh + kh * 16 + h) * 128 + c);
+        }
+        *reinterpret_cast<uint4*>(&sq[w][h][c]) = x;
+    }
+
+    float o[16][4] = {};
+    float m[2] = {-INFINITY, -INFINITY};
+    float l[2] = {0.0f, 0.0f};
+    if (lo < hi) {
+        attn_load_tile<BQ>(sk, sv, 0, lo, hi, slot, kh, layer, sliding, cache, chunk);
+        cp_async_commit();
+    }
+    int stage = 0;
+    for (int base = lo; base < hi; base += kTileBK) {
+        const int next_base = base + kTileBK;
+        if (next_base < hi) {
+            attn_load_tile<BQ>(sk, sv, stage ^ 1, next_base, hi, slot, kh, layer, sliding, cache, chunk);
+            cp_async_commit();
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        attn_barrier<BQ>();
+
+        float s[2][4] = {};
+        #pragma unroll
+        for (int d = 0; d < 128; d += 16) {
+            uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
+            attn_ld4(a0, a1, a2, a3, &sq[warp][lane % 16][d + (lane / 16) * 8]);
+            attn_ld4(b0, b1, b2, b3, &sk[stage][(lane / 16) * 8 + (lane % 8)][d + ((lane / 8) % 2) * 8]);
+            mma_f16_m16n8k16(s[0][0], s[0][1], s[0][2], s[0][3], a0, a1, a2, a3, b0, b1,
+                             s[0][0], s[0][1], s[0][2], s[0][3]);
+            mma_f16_m16n8k16(s[1][0], s[1][1], s[1][2], s[1][3], a0, a1, a2, a3, b2, b3,
+                             s[1][0], s[1][1], s[1][2], s[1][3]);
+        }
+        #pragma unroll
+        for (int row = 0; row < 2; ++row) {
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int key = base + h * 8 + tg * 2 + j;
+                    const int ix = row * 2 + j;
+                    s[h][ix] = (t < T && key < hi && key <= p && (!sliding || p - key < kSlidingWindow))
+                               ? s[h][ix] * 0.08838834764831845f : -INFINITY;
+                }
+            }
+        }
+
+        float prob[2][4];
+        #pragma unroll
+        for (int row = 0; row < 2; ++row) {
+            const int ix = row * 2;
+            float rm = fmaxf(fmaxf(s[0][ix], s[0][ix + 1]), fmaxf(s[1][ix], s[1][ix + 1]));
+            rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 1));
+            rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 2));
+            float ps = 0.0f;
+            if (isfinite(rm)) {
+                const float nm = fmaxf(m[row], rm);
+                const float alpha = l[row] > 0.0f ? expf(m[row] - nm) : 0.0f;
+                l[row] *= alpha;
+                #pragma unroll
+                for (int dt = 0; dt < 16; ++dt) {
+                    o[dt][ix] *= alpha;
+                    o[dt][ix + 1] *= alpha;
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    prob[row][j] = expf(s[j / 2][ix + j % 2] - nm);
+                    ps += prob[row][j];
+                }
+                m[row] = nm;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) prob[row][j] = 0.0f;
+            }
+            ps += __shfl_xor_sync(0xffffffff, ps, 1);
+            ps += __shfl_xor_sync(0xffffffff, ps, 2);
+            l[row] += ps;
+        }
+        const uint32_t a0 = pack_probs_f16(prob[0][0], prob[0][1]);
+        const uint32_t a1 = pack_probs_f16(prob[1][0], prob[1][1]);
+        const uint32_t a2 = pack_probs_f16(prob[0][2], prob[0][3]);
+        const uint32_t a3 = pack_probs_f16(prob[1][2], prob[1][3]);
+        #pragma unroll
+        for (int d = 0; d < 16; d += 2) {
+            uint32_t b0, b1, b2, b3;
+            attn_ld4t(b0, b1, b2, b3, &sv[stage][lane % 16][(d + lane / 16) * 8]);
+            mma_f16_m16n8k16(o[d][0], o[d][1], o[d][2], o[d][3], a0, a1, a2, a3, b0, b1,
+                             o[d][0], o[d][1], o[d][2], o[d][3]);
+            mma_f16_m16n8k16(o[d + 1][0], o[d + 1][1], o[d + 1][2], o[d + 1][3], a0, a1, a2, a3, b2, b3,
+                             o[d + 1][0], o[d + 1][1], o[d + 1][2], o[d + 1][3]);
+        }
+        attn_barrier<BQ>();
+        stage ^= 1;
+    }
+
+    if (t < T) {
+        #pragma unroll
+        for (int row = 0; row < 2; ++row) {
+            const int h = kh * 16 + gid + row * 8;
+            const int ix = row * 2;
+            if (splits == 1) {
+                #pragma unroll
+                for (int d = 0; d < 16; ++d) {
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        out[(size_t(t) * qh + h) * 128 + d * 8 + tg * 2 + j] =
+                            __float2bfloat16_rn(l[row] > 0.0f ? o[d][ix + j] / l[row] : 0.0f);
+                    }
+                }
+            } else {
+                float* dst = scratch + ((size_t(t) * qh + h) * splits + sp) * 130;
+                if (tg == 0) {
+                    dst[0] = m[row];
+                    dst[1] = l[row];
+                }
+                #pragma unroll
+                for (int d = 0; d < 16; ++d) {
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) dst[2 + d * 8 + tg * 2 + j] = o[d][ix + j];
+                }
+            }
+        }
+    }
 }
 
 __global__ void attn_merge_kernel(
@@ -392,13 +513,19 @@ void launch_attention_gqa16(
     SlidingChunkBuffer chunk,
     int num_splits,
     float* scratch,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    int group_bq) {
     if (T <= 0 || q_heads <= 0 || num_splits <= 0) return;
     const int kv_heads = q_heads / 16;
-    if (chunk.k && T >= 16) {
-        attn_tensor<4><<<dim3((T+3)/4,kv_heads,num_splits),128,0,stream>>>(q,out,slots,positions,T,q_heads,layer,sliding,cache,chunk,num_splits,scratch);
+    if (group_bq == 8) {
+        attn_tensor<8><<<dim3((T + 7) / 8, kv_heads, num_splits), 256, 0, stream>>>(
+            q, out, slots, positions, T, q_heads, layer, sliding, cache, chunk, num_splits, scratch);
+    } else if (group_bq == 4) {
+        attn_tensor<4><<<dim3((T + 3) / 4, kv_heads, num_splits), 128, 0, stream>>>(
+            q, out, slots, positions, T, q_heads, layer, sliding, cache, chunk, num_splits, scratch);
     } else {
-        attn_tensor<1><<<dim3(T,kv_heads,num_splits),32,0,stream>>>(q,out,slots,positions,T,q_heads,layer,sliding,cache,chunk,num_splits,scratch);
+        attn_tensor<1><<<dim3(T, kv_heads, num_splits), 32, 0, stream>>>(
+            q, out, slots, positions, T, q_heads, layer, sliding, cache, chunk, num_splits, scratch);
     }
     if (num_splits > 1) {
         attn_merge_kernel<<<dim3(T, q_heads), 32, 0, stream>>>(scratch, out, q_heads, num_splits);

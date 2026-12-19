@@ -274,18 +274,21 @@ void GlimmerWorker::sync_block_table_slot(int slot, const std::vector<int32_t>& 
         blocks.data(), blocks.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 }
 
-int GlimmerWorker::choose_attn_splits(int T, int max_kv_len, bool sliding) const {
+int GlimmerWorker::choose_attn_splits(int T, int max_kv_len, bool sliding, int group_bq) const {
     const int eff_kv = sliding ? std::min(max_kv_len, kSlidingWindow) : max_kv_len;
-    const int base_ctas = T * shard.local_kv_heads;
+    const int base_ctas = ((T + group_bq - 1) / group_bq) * shard.local_kv_heads;
     if (base_ctas >= sm_count * 2 || eff_kv < 128) {
         return 1;
     }
-    int target_ctas = std::max(sm_count * 2, 64);
-    int splits = std::max(1, (target_ctas + base_ctas - 1) / base_ctas);
-    int max_by_len = std::max(1, eff_kv / 64);
-    int max_by_scratch = static_cast<int>(attn_scratch_elems / (size_t(T) * shard.local_q_heads * 130));
-    splits = std::min({splits, max_by_len, max_by_scratch, 64});
-    return std::max(1, splits);
+    const int target_ctas = std::max(sm_count * 2, 64);
+    int splits = (target_ctas + base_ctas - 1) / base_ctas;
+    const int max_by_len = std::max(1, eff_kv / 64);
+    const int max_by_scratch = static_cast<int>(attn_scratch_elems / (size_t(T) * shard.local_q_heads * 130));
+    splits = std::max(1, std::min({splits, max_by_len, max_by_scratch, 64}));
+    for (int bucket = 64; bucket > 1; bucket >>= 1) {
+        if (splits >= bucket) return bucket;
+    }
+    return 1;
 }
 
 void GlimmerWorker::record_trace_tensor(const bf16* d_buf, int tok_idx, int H, const std::string& key, LayerTrace* trace) {
@@ -348,8 +351,21 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     const int kd = shard.local_kv_dim();
     const int inter = shard.local_inter;
 
-    const int splits_sliding = choose_attn_splits(T, max_pos + 1, true);
-    const int splits_global = choose_attn_splits(T, max_pos + 1, false);
+    auto can_group_bq = [&](int bq) {
+        if (T < bq) return false;
+        for (int f = 0; f < T; f += bq) {
+            const int e = std::min(f + bq, T);
+            for (int t = f + 1; t < e; ++t) {
+                if (req.slots[t] != req.slots[f] || req.positions[t] != req.positions[f] + (t - f)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    const int attn_bq = can_group_bq(8) ? 8 : (can_group_bq(4) ? 4 : 1);
+    const int splits_sliding = choose_attn_splits(T, max_pos + 1, true, attn_bq);
+    const int splits_global = choose_attn_splits(T, max_pos + 1, false, attn_bq);
 
     AttentionCache cache{};
     cache.global_pool = d_global_pool;
@@ -434,7 +450,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             launch_attention_gqa16(
                 d_q, d_attn_out, d_slots, d_positions, T, q_heads, kv_layer,
                 sliding, cache, layer_chunk, sliding ? splits_sliding : splits_global,
-                d_attn_scratch, stream);
+                d_attn_scratch, stream, attn_bq);
 
             if (sliding && layer_chunk.k != nullptr) {
                 launch_commit_sliding_chunk_to_ring(
@@ -530,12 +546,12 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                                 (req.trace == nullptr) && !req.return_top10 &&
                                 (T <= 96) && (sample_mode != 2);
     if (graph_eligible) {
-        DecodeGraphKey key{T, num_logits, splits_sliding, splits_global, sample_mode, custom_logit_idx, req.capture_dflash_feats};
+        DecodeGraphKey key{T, num_logits, splits_sliding, splits_global, attn_bq, sample_mode, custom_logit_idx, req.capture_dflash_feats};
         auto& entry = decode_graphs[key];
         ++entry.hits;
         if (entry.exec != nullptr) {
             CUDA_CHECK(cudaGraphLaunch(entry.exec, stream));
-        } else if (entry.hits >= 2 && decode_graphs.size() <= 64) {
+        } else if (entry.hits >= 2 && decode_graphs.size() <= 128) {
             // Capture on 2nd hit (1st hit warmed cuBLASLt plan cache)
             bool prev_tune = cublas.enable_autotune;
             cublas.enable_autotune = false;
