@@ -69,12 +69,12 @@ cmake --build engine/build -j
 # Default: auto-plans all 4 GPUs (2x Blackwell TP1 NVFP4+FP8 KV + Ada/A4000 TP2 INT4 W4A8)
 # and auto-enables DFlash-2 + lossless Zero Entropy Speculative Decoding:
 CUDA_DEVICE_ORDER=PCI_BUS_ID uv run nvblink-serve \
-  --model-dir /nfs/morannon/ssd/models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --model-dir /path/to/models/Muse-Glimmer-1.5-30B-NVFP4 \
   --host 127.0.0.1 --port 8000
 
 # Low-latency 4-GPU mode (Blackwell P2P TP2 + Ada/A4000 TP2):
 CUDA_DEVICE_ORDER=PCI_BUS_ID uv run nvblink-serve \
-  --model-dir /nfs/morannon/ssd/models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --model-dir /path/to/models/Muse-Glimmer-1.5-30B-NVFP4 \
   --replicas "1,3|0,2" \
   --host 127.0.0.1 --port 8000
 ```
@@ -97,8 +97,8 @@ uv run pytest tests/ -q
 
 # Golden reference verification (Blackwell TP1 or hetero Ada+A4000 TP2)
 CUDA_DEVICE_ORDER=PCI_BUS_ID ./engine/build/nvblink_engine \
-  --model-dir /nfs/morannon/ssd/models/Muse-Glimmer-1.5-30B-NVFP4 \
-  --draft-model-dir /nfs/morannon/ssd/models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --model-dir /path/to/models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --draft-model-dir /path/to/models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
   --devices 1 --verify-ref bench/reference_outputs.json
 
 # 29K needle-in-a-haystack parity & throughput check
@@ -107,3 +107,9 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID uv run python bench/check_needle_32k.py 1
 # Multi-turn long-context concurrent coding-agent benchmark (45 agents x 3 turns)
 uv run python bench/bench_agents_89.py --agents 45 --mode mixed --turns-per-agent 3 --check-gates
 ```
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

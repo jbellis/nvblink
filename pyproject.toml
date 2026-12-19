@@ -2,6 +2,8 @@
 name = "nvblink"
 version = "0.1.0"
 description = "Fast heterogeneous multi-GPU C++20/CUDA inference engine and OpenAI serving backend for Muse 1.5 Glimmer"
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12,<3.14"
 dependencies = ["aiohttp", "jinja2", "tokenizers"]
 
