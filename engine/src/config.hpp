@@ -179,15 +179,13 @@ inline RankShard make_rank_shard(const GlimmerConfig& cfg, int tp_size, int rank
     s.kv_head_start = rank * s.local_kv_heads;
 
     const float frac = std::min(0.75f, std::max(0.25f, rank0_fraction));
-    // Rank 0 share is rounded to a multiple of 128 so K/16 scale groups and MMA tiles stay aligned
-    // (intermediate_size is itself a multiple of 128, so rank 1 stays aligned too).
-    auto split = [&](int total) {
-        int r0 = static_cast<int>(std::lround(static_cast<double>(total) * frac / 128.0)) * 128;
-        r0 = std::max(128, std::min(r0, total - 128));
+    auto split = [&](int total, int alignment) {
+        int r0 = static_cast<int>(std::lround(static_cast<double>(total) * frac / alignment)) * alignment;
+        r0 = std::max(alignment, std::min(r0, total - alignment));
         return r0;
     };
-    const int inter0 = split(cfg.intermediate_size);
-    const int vocab0 = split(cfg.vocab_size);
+    const int inter0 = split(cfg.intermediate_size, 256);
+    const int vocab0 = split(cfg.vocab_size, 128);
     if (rank == 0) {
         s.inter_start = 0;
         s.local_inter = inter0;

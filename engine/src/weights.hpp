@@ -10,11 +10,15 @@
 
 namespace nvb {
 
-// ModelOpt NVFP4 matrix: W[n, k] = E2M1(nibble) * fp8_e4m3(scale[n, k/16]) * seg_scale2[seg(n)]
-// Row-major [N, K]; low nibble = even k, high nibble = odd k.
+enum class WeightQuant : uint8_t { NVFP4 = 0, INT4_G256 = 1 };
+
+// Row-major [N, K]; low nibble = even k, high nibble = odd k. NVFP4 uses FP8 scales per 16
+// elements; INT4_G256 uses FP16 scales and fractional offsets per 256 elements.
 struct Nvfp4Matrix {
-    uint8_t* weight = nullptr;  // [N, K/2] packed E2M1 (lo nibble = even k, hi nibble = odd k)
-    uint8_t* scale = nullptr;   // [N, K/16] FP8 E4M3FN
+    uint8_t* weight = nullptr;  // [N, K/2] packed nibbles
+    uint8_t* scale = nullptr;   // [N, K/16] FP8 or [N, K/256] raw FP16
+    __half* offset = nullptr;   // [N, K/256] FP16 for INT4_G256
+    WeightQuant quant = WeightQuant::NVFP4;
     int N = 0;
     int K = 0;
     int num_segments = 1;

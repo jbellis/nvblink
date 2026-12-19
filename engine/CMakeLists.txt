@@ -32,6 +32,7 @@ add_executable(nvblink_engine
     src/kernels_core.cu
     src/kernels_attn.cu
     src/kernels_nvfp4.cu
+    src/kernels_int4.cu
     src/comm.cu
     src/weights.cu
 )

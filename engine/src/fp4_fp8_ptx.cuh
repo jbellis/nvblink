@@ -207,6 +207,17 @@ __device__ __forceinline__ void mma_f16_m16n8k16(
           "f"(c0), "f"(c1), "f"(c2), "f"(c3));
 }
 
+__device__ __forceinline__ void mma_s8_m16n8k32(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1, int32_t c0, int32_t c1, int32_t c2, int32_t c3) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "r"(c0), "r"(c1), "r"(c2), "r"(c3));
+}
+
 // Decode UE8M0 exponent byte (MXFP8 scale) to float32.
 __device__ __forceinline__ float ue8m0_to_f32(uint8_t e) {
     uint32_t bits = (e == 0) ? 0x00400000u : (static_cast<uint32_t>(e) << 23);

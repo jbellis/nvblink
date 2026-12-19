@@ -142,6 +142,89 @@ size_t matrix_bytes(int N, int K) {
     return align_up(static_cast<size_t>(N) * K / 2) + align_up(static_cast<size_t>(N) * K / 16);
 }
 
+size_t matrix_bytes_int4(int N, int K) {
+    return align_up(static_cast<size_t>(N) * K / 2) +
+           2 * align_up(static_cast<size_t>(N) * (K / 256) * sizeof(__half));
+}
+
+Nvfp4Matrix load_int4(Uploader& up, DeviceArena& arena, const ShardedSafetensors& st,
+                      const std::vector<RowPart>& parts, int k0, int k1) {
+    if (parts.empty() || parts.size() > 4) throw std::runtime_error("load_int4: 1..4 segments supported");
+    struct Resolved {
+        const TensorInfo* w;
+        const TensorInfo* s;
+        const TensorInfo* o;
+        int r0, r1;
+    };
+    std::vector<Resolved> res;
+    int Kfull = -1;
+    int N = 0;
+    for (const auto& p : parts) {
+        const std::string wn = p.prefix + ".weight_packed";
+        const std::string sn = p.prefix + ".weight_scale";
+        const std::string on = p.prefix + ".weight_offset";
+        const TensorInfo& w = st.info(wn);
+        const TensorInfo& s = st.info(sn);
+        const TensorInfo& o = st.info(on);
+        if (w.dtype != "U8" || w.shape.size() != 2) throw std::runtime_error(wn + ": expected 2-D U8 packed INT4");
+        if (s.dtype != "F16" || s.shape.size() != 2 || o.dtype != "F16" || o.shape.size() != 2) {
+            throw std::runtime_error(p.prefix + ": expected 2-D F16 scale and offset");
+        }
+        const int n_full = static_cast<int>(w.shape[0]);
+        const int k_full = static_cast<int>(w.shape[1]) * 2;
+        if (s.shape[0] != n_full || s.shape[1] != k_full / 256 ||
+            o.shape[0] != n_full || o.shape[1] != k_full / 256) {
+            throw std::runtime_error(p.prefix + ": scale/offset shape does not match weight shape");
+        }
+        if (Kfull >= 0 && Kfull != k_full) throw std::runtime_error(p.prefix + ": segments disagree on K");
+        Kfull = k_full;
+        const int r1 = p.r1 < 0 ? n_full : p.r1;
+        if (p.r0 < 0 || r1 > n_full || p.r0 > r1) throw std::runtime_error(wn + ": row slice out of range");
+        res.push_back({&w, &s, &o, p.r0, r1});
+        N += r1 - p.r0;
+    }
+    if (k1 < 0) {
+        k0 = 0;
+        k1 = Kfull;
+    }
+    if (k0 < 0 || k1 > Kfull || k0 >= k1) throw std::runtime_error(parts[0].prefix + ": column slice out of range");
+    if (k0 % 256 != 0 || k1 % 256 != 0) {
+        throw std::runtime_error(parts[0].prefix + ": K slice must be a multiple of 256 (scale group size)");
+    }
+    const int K = k1 - k0;
+    Nvfp4Matrix m;
+    m.N = N;
+    m.K = K;
+    m.num_segments = static_cast<int>(parts.size());
+    m.quant = WeightQuant::INT4_G256;
+    m.weight = arena.alloc<uint8_t>(static_cast<size_t>(N) * K / 2);
+    m.scale = arena.alloc<uint8_t>(static_cast<size_t>(N) * (K / 256) * sizeof(__half));
+    m.offset = arena.alloc<__half>(static_cast<size_t>(N) * (K / 256));
+
+    const size_t w_row = static_cast<size_t>(K) / 2;
+    const size_t s_row = static_cast<size_t>(K) / 256;
+    const size_t w_stride = static_cast<size_t>(Kfull) / 2;
+    const size_t s_stride = static_cast<size_t>(Kfull) / 256;
+    int row_cursor = 0;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const Resolved& r = res[i];
+        const size_t nrows = static_cast<size_t>(r.r1 - r.r0);
+        up.rows(m.weight + static_cast<size_t>(row_cursor) * w_row,
+                r.w->ptr + static_cast<size_t>(r.r0) * w_stride + static_cast<size_t>(k0) / 2,
+                nrows, w_row, w_stride);
+        up.rows(m.scale + static_cast<size_t>(row_cursor) * s_row * sizeof(__half),
+                r.s->ptr + (static_cast<size_t>(r.r0) * s_stride + static_cast<size_t>(k0) / 256) * sizeof(__half),
+                nrows, s_row * sizeof(__half), s_stride * sizeof(__half));
+        up.rows(reinterpret_cast<uint8_t*>(m.offset) + static_cast<size_t>(row_cursor) * s_row * sizeof(__half),
+                r.o->ptr + (static_cast<size_t>(r.r0) * s_stride + static_cast<size_t>(k0) / 256) * sizeof(__half),
+                nrows, s_row * sizeof(__half), s_stride * sizeof(__half));
+        row_cursor += static_cast<int>(nrows);
+        m.seg_ends[i] = row_cursor;
+        m.seg_scale2[i] = 1.0f;
+    }
+    return m;
+}
+
 // Loads `parts` (row slices, concatenated in order) and columns [k0, k1) of each into one Nvfp4Matrix.
 // k1 < 0 means "all columns". The packed weight is sliced along K/2 bytes and the FP8 block scales
 // along K/16 bytes; both k0 and k1 must be multiples of 16 so that whole scale groups are kept.
@@ -257,27 +340,32 @@ void GlimmerWeights::load(const std::string& model_dir, const GlimmerConfig& cfg
     const int lkv = shard.local_kv_dim();
     const int li = shard.local_inter;
 
+    ShardedSafetensors st(model_dir);
+    const bool is_int4 = st.has("lm_head.weight_packed");
+    const auto bytes_for = is_int4 ? matrix_bytes_int4 : matrix_bytes;
+
     // Exact arena size: every allocation is 256-byte aligned, so add per-allocation slack.
     size_t need = 0;
-    need += matrix_bytes(cfg.vocab_size, H) + matrix_bytes(shard.local_vocab, H);
+    need += bytes_for(cfg.vocab_size, H) + bytes_for(shard.local_vocab, H);
     need += align_up(static_cast<size_t>(H) * 2);
-    const size_t per_layer = 4 * align_up(static_cast<size_t>(H) * 2) + matrix_bytes(2 * lq + 2 * lkv, H) +
-                             matrix_bytes(H, lq) + matrix_bytes(2 * li, H) + matrix_bytes(H, li);
+    const size_t per_layer = 4 * align_up(static_cast<size_t>(H) * 2) + bytes_for(2 * lq + 2 * lkv, H) +
+                             bytes_for(H, lq) + bytes_for(2 * li, H) + bytes_for(H, li);
     need += per_layer * L + (1u << 20);
 
     arena.init(dev, need);
     Uploader up;
-    const std::string dir = model_dir;
-    ShardedSafetensors st(dir);
     const std::string lm = "model.language_model.";
+    auto load_matrix = [&](const std::vector<RowPart>& parts, int k0, int k1, bool want_input_scale) {
+        return is_int4 ? load_int4(up, arena, st, parts, k0, k1)
+                       : load_nvfp4(up, arena, st, parts, k0, k1, want_input_scale);
+    };
 
-    embed_tokens = load_nvfp4(up, arena, st, {{lm + "embed_tokens", 0, -1}}, 0, -1, false);
+    embed_tokens = load_matrix({{lm + "embed_tokens", 0, -1}}, 0, -1, false);
     if (embed_tokens.K != H || embed_tokens.N != cfg.vocab_size) {
         throw std::runtime_error("embed_tokens shape does not match config");
     }
     final_norm = load_bf16_vector(up, arena, st, lm + "norm.weight", H);
-    lm_head = load_nvfp4(up, arena, st, {{"lm_head", shard.vocab_start, shard.vocab_start + shard.local_vocab}}, 0, -1,
-                         false);
+    lm_head = load_matrix({{"lm_head", shard.vocab_start, shard.vocab_start + shard.local_vocab}}, 0, -1, false);
     if (lm_head.K != H || lm_head.N != shard.local_vocab) throw std::runtime_error("lm_head shape does not match config");
 
     layers.assign(L, LayerWeights{});
@@ -292,21 +380,18 @@ void GlimmerWeights::load(const std::string& model_dir, const GlimmerConfig& cfg
         const int q0 = shard.q_head_start * cfg.head_dim;
         const int kv0 = shard.kv_head_start * cfg.head_dim;
         const std::string a = p + "self_attn.";
-        lw.qkvg_proj = load_nvfp4(up, arena, st,
-                                  {{a + "q_proj", q0, q0 + lq},
-                                   {a + "k_proj", kv0, kv0 + lkv},
-                                   {a + "v_proj", kv0, kv0 + lkv},
-                                   {a + "gate_proj", q0, q0 + lq}},
-                                  0, -1, false);
-        lw.o_proj = load_nvfp4(up, arena, st, {{a + "o_proj", 0, -1}}, q0, q0 + lq, false);
+        lw.qkvg_proj = load_matrix({{a + "q_proj", q0, q0 + lq},
+                                    {a + "k_proj", kv0, kv0 + lkv},
+                                    {a + "v_proj", kv0, kv0 + lkv},
+                                    {a + "gate_proj", q0, q0 + lq}},
+                                   0, -1, false);
+        lw.o_proj = load_matrix({{a + "o_proj", 0, -1}}, q0, q0 + lq, false);
 
         const std::string m = p + "mlp.";
-        lw.mlp_gate_up = load_nvfp4(up, arena, st,
-                                    {{m + "gate_proj", shard.inter_start, shard.inter_start + li},
-                                     {m + "up_proj", shard.inter_start, shard.inter_start + li}},
-                                    0, -1, true);
-        lw.mlp_down = load_nvfp4(up, arena, st, {{m + "down_proj", 0, -1}}, shard.inter_start, shard.inter_start + li,
-                                 true);
+        lw.mlp_gate_up = load_matrix({{m + "gate_proj", shard.inter_start, shard.inter_start + li},
+                                      {m + "up_proj", shard.inter_start, shard.inter_start + li}},
+                                     0, -1, true);
+        lw.mlp_down = load_matrix({{m + "down_proj", 0, -1}}, shard.inter_start, shard.inter_start + li, true);
 
         if (lw.qkvg_proj.K != H || lw.mlp_gate_up.K != H || lw.o_proj.N != H || lw.mlp_down.N != H) {
             throw std::runtime_error("layer " + std::to_string(i) + ": tensor shapes do not match config");
@@ -315,8 +400,9 @@ void GlimmerWeights::load(const std::string& model_dir, const GlimmerConfig& cfg
     up.sync();
     total_bytes = arena.used_bytes();
     const double sec = std::chrono::duration<double>(clock::now() - t_start).count();
-    std::fprintf(stderr, "[weights] dev %d rank %d/%d: %.2f GB loaded in %.1f s (%.2f GB/s)\n", dev, shard.rank,
-                 shard.tp_size, total_bytes / 1e9, sec, total_bytes / 1e9 / std::max(sec, 1e-9));
+    std::fprintf(stderr, "[weights] dev %d rank %d/%d: %.2f GB loaded in %.1f s (%.2f GB/s) (%s)\n", dev, shard.rank,
+                 shard.tp_size, total_bytes / 1e9, sec, total_bytes / 1e9 / std::max(sec, 1e-9),
+                 is_int4 ? "INT4-g256" : "NVFP4");
 }
 
 void GlimmerWeights::destroy() {

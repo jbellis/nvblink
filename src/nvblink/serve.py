@@ -28,6 +28,22 @@ def resolve_draft_model_dir(draft_model_dir, model_dir):
     return str(candidate) if candidate.is_dir() else None
 
 
+def resolve_int4_model_dirs(model_dir, int4_model_dir='auto', int4_draft_model_dir=None, speculative=None):
+    if int4_model_dir == 'none':
+        return None, None
+    if int4_model_dir != 'auto':
+        draft = resolve_draft_model_dir(int4_draft_model_dir, int4_model_dir) if speculative != 'none' else None
+        return str(int4_model_dir), draft
+    path = Path(model_dir)
+    if not path.name.endswith('-NVFP4'):
+        return None, None
+    candidate = path.with_name(path.name[:-6] + '-INT4')
+    if not candidate.is_dir() or not (candidate / 'packed_quant_config.json').is_file():
+        return None, None
+    draft = resolve_draft_model_dir(int4_draft_model_dir, candidate) if speculative != 'none' else None
+    return str(candidate), draft
+
+
 class EngineClient:
     def __init__(self, socket):
         self.socket = str(socket)
@@ -431,7 +447,7 @@ class ReplicaRouter:
             hysteresis_s = (min(8.0, 2.0 + max_match / 8192.0) * min(1.0, max_match / max(1, length))) if (has_warm_home and not is_warm_here) else 0.0
             kv_s = 0.0
             cap = r.soft_prompt_cap if r.soft_prompt_cap is not None else int(capacity * .55)
-            if length > cap:
+            if not is_warm_here and length > cap:
                 kv_s += 8.0 * (length / max(1, cap)) ** 2
             kv_waves = (r.in_flight_tokens + length) / max(1, capacity)
             if kv_waves > .85:
@@ -832,7 +848,7 @@ def _available_host_ram_gib():
     return min(avail, cgroup_avail) if cgroup_avail is not None else avail
 
 
-def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=None):
+def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=None, has_int4=False):
     gpus = list(gpus)
     by_index = {g.index: g for g in gpus}
     def usable_mib(g):
@@ -850,11 +866,14 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
             small = sorted((g for g in gpus if usable_mib(g) < 24000), key=lambda g: (-round(g.compute_cap, 1), -usable_mib(g), g.index))
             groups = [large + small] if len(large) == len(small) == 1 and usable_mib(large[0]) < 40000 else [[g] for g in large] + [small[i:i+2] for i in range(0, len(small)-1, 2)]
     specs, estimates, priors = [], [], []
-    def factors(g):
+    def factors(g, use_int4):
         c = g.compute_cap
         # SM120 uses native W4A4 NVFP4 Tensor Core prefill (~5K+ tok/s vs ~700 tok/s on Ada+A4000 TP2)
         pw = 1.0 if c >= 12 else 1.35 if c >= 10 else 0.45 if c >= 9 else .10 if c >= 8.9 else .08 if c >= 8.6 else .20 if c >= 8 else .08
         dw = 1.0 if c >= 12 else 1.40 if c >= 10 else 1.15 if c >= 9 else .28 if c >= 8.9 else .25 if c >= 8.6 else .55 if c >= 8 else .25
+        if use_int4 and 8.6 <= c < 12:
+            pw = .15 if c >= 8.9 else .125
+            dw = .30 if c >= 8.9 else .27
         if g.mem_clock_mhz > 0 and c not in (8.0, 9.0, 10.0) and g.mem_mib < 70000:
             ref_clk = 14000.0 if c >= 12 else 9500.0 if c >= 8.9 else 7500.0
             scale = .7 + .3 * max(.5, min(1.6, g.mem_clock_mhz / ref_clk))
@@ -863,19 +882,27 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
         return pw, dw
     for group in groups:
         tp = len(group)
+        use_int4 = has_int4 and min(g.compute_cap for g in group) < 12.0
         vram = min(usable_mib(g) for g in group) / 1024
         util, reserve = (.95, .35) if vram < 20 else (.94, .60)
-        head = max(.8, vram * util - reserve - (17.6 if tp == 1 else 9.2))
+        weight_gib = (16.3 if tp == 1 else 8.5) if use_int4 else (17.6 if tp == 1 else 9.2)
+        head = max(.8, vram * util - reserve - weight_gib)
         slot = .0812 if tp == 1 else .0406
         batch = max(4, min(32 if head >= 20 else 24, math.ceil(head * .30 / slot / 2) * 2))
         estimates.append(int(max(.5, head - batch * slot) * 1024 / (0.40625 if tp == 1 else 0.203125) * 32))
-        scores = [factors(g) for g in group]
+        scores = [factors(g, use_int4) for g in group]
         pw, dw = min(x[0] for x in scores), min(x[1] for x in scores)
         if tp == 2:
             pw *= 2
             dw *= 2
         priors.append((pw, dw))
         specs.append(dict(tp=tp, devices=','.join(str(g.index) for g in group), max_batch=batch, prefill_chunk=4096 if head >= 12 else 2048, gpu_mem_util=util, gpu_reserve_gb=reserve, min_vram_gib=vram))
+        if use_int4:
+            specs[-1]['use_int4'] = True
+            if tp == 2 and (group[0].compute_cap != group[1].compute_cap or group[0].mem_mib != group[1].mem_mib):
+                balance = [math.sqrt(scores[i][0]) * (usable_mib(group[i]) / 1024) for i in range(2)]
+                fraction = balance[0] / sum(balance)
+                specs[-1]['tp_split'] = round(max(.35, min(.65, fraction)), 2)
     if not specs:
         return []
     max_pw = max(p[0] for p in priors)
@@ -886,6 +913,8 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
         norm_dw = round(max(.05, dw / max_dw), 3)
         # Keep giant long-context prompts on fast high-VRAM replicas; let slower low-VRAM pairs shine on short/mid turns
         cap = 20480 if (vram_gib < 24 or norm_pw < 0.35) else None
+        if spec.get('use_int4') and vram_gib >= 15.5:
+            cap = 24576
         spec['soft_prompt_cap'] = cap
         spec['prefill_weight'] = norm_pw
         spec['decode_weight'] = norm_dw
@@ -952,7 +981,7 @@ def _pci_bus_key(bus_id):
     return tuple(int(part, 16) for part in bus_id.strip().replace('.', ':').split(':'))
 
 
-def auto_replica_specs(a, explicit_groups=None):
+def auto_replica_specs(a, explicit_groups=None, has_int4=False):
     env = {**os.environ, 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}
     visible_env = os.environ.get('CUDA_VISIBLE_DEVICES')
     for fields in (
@@ -976,7 +1005,7 @@ def auto_replica_specs(a, explicit_groups=None):
                 for ordinal, (_, p) in enumerate(rows)
             ]
             gpus = _map_visible_gpus(gpus, visible_env)
-            return plan_replicas(gpus, _available_host_ram_gib(), explicit_groups, getattr(a, 'host_ram_gb', None))
+            return plan_replicas(gpus, _available_host_ram_gib(), explicit_groups, getattr(a, 'host_ram_gb', None), has_int4)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError):
             continue
     return []
@@ -987,6 +1016,8 @@ def main():
     p.add_argument('--engine-bin', default=str(DEFAULT_EXECUTABLE))
     p.add_argument('--model-dir', default=str(MODEL_DIR))
     p.add_argument('--draft-model-dir')
+    p.add_argument('--int4-model-dir', default='auto')
+    p.add_argument('--int4-draft-model-dir')
     p.add_argument('--speculative', choices=('dflash2', 'none'))
     p.add_argument('--dflash-n-draft', type=int, default=15)
     p.add_argument('--served-model-name', default='muse-glimmer-1.5-30b')
@@ -1016,6 +1047,7 @@ def main():
     draft = None if a.speculative == 'none' else resolve_draft_model_dir(a.draft_model_dir, a.model_dir)
     spec = a.speculative or ('dflash2' if draft else 'none')
     if spec == 'dflash2' and not draft: p.error('dflash2 requires a draft model directory')
+    int4_model, int4_draft = resolve_int4_model_dirs(a.model_dir, a.int4_model_dir, a.int4_draft_model_dir, spec)
     manager = None
     if not a.engine_socket:
         groups = None
@@ -1027,17 +1059,21 @@ def main():
             flat = [x for group in groups for x in group]
             if any(len(g) not in (1, 2) for g in groups) or any(not x.isdecimal() for x in flat) or len(set(flat)) != len(flat): p.error('invalid replica devices')
             if a.tp and (len(groups) != 1 or len(groups[0]) != a.tp): p.error('--tp must match --devices')
-        specs = auto_replica_specs(a, groups)
+        specs = auto_replica_specs(a, groups, has_int4=int4_model is not None)
         if not specs: p.error('no eligible GPUs discovered')
         if a.disk_kv_dir: plan_disk_cache(specs, a.disk_kv_dir, a.disk_kv_gb, a.disk_tail_slots)
         managers = []
         for item in specs:
+            use_int4 = item.pop('use_int4', False)
+            tp_split = a.tp_split if a.tp_split != 'auto' else item.pop('tp_split', 'auto')
+            if a.tp_split != 'auto':
+                item.pop('tp_split', None)
             item['max_context'] = a.max_context
             if a.prefill_chunk is not None: item['prefill_chunk'] = a.prefill_chunk
             if a.max_batch is not None: item['max_batch'] = a.max_batch
             if a.gpu_mem_util is not None: item['gpu_mem_util'] = a.gpu_mem_util
             if a.gpu_reserve_gb is not None: item['gpu_reserve_gb'] = a.gpu_reserve_gb
-            managers.append(EngineSubprocessManager(model_dir=a.model_dir, executable=a.engine_bin, speculative=spec, draft_model_dir=draft, gamma=a.dflash_n_draft, tp_split=a.tp_split, name='gpu-'+item['devices'], **item))
+            managers.append(EngineSubprocessManager(model_dir=int4_model if use_int4 else a.model_dir, executable=a.engine_bin, speculative=spec, draft_model_dir=int4_draft if use_int4 else draft, gamma=a.dflash_n_draft, tp_split=tp_split, name='gpu-'+item['devices'], **item))
         manager = MultiReplicaManager(managers, best_effort=a.replicas == 'auto' and groups is None)
     web.run_app(create_app(engine_socket=a.engine_socket, model_dir=a.model_dir, served_model_name=a.served_model_name, api_key=a.api_key, manager=manager), host=a.host, port=a.port, handler_cancellation=True)
 
