@@ -4,6 +4,17 @@
 #include <cmath>
 #include <cstddef>
 namespace nvb {
+__global__ void copy_capture_layer_indexed_kernel(const bf16* src, const int32_t* indices,
+                                                bf16* dst, int H, int layer_slot, int num_layers) {
+ int r = blockIdx.x;
+ const uint4* in = reinterpret_cast<const uint4*>(src + size_t(indices[r]) * H);
+ uint4* out = reinterpret_cast<uint4*>(dst + (size_t(r) * num_layers + layer_slot) * H);
+ for (int j = threadIdx.x; j < H / 8; j += blockDim.x) out[j] = in[j];
+}
+void launch_copy_capture_layer_indexed(const bf16* src, const int32_t* indices, bf16* dst,
+                                       int cap_T, int H, int layer_slot, int num_layers, cudaStream_t stream) {
+ if (cap_T > 0) copy_capture_layer_indexed_kernel<<<cap_T, 256, 0, stream>>>(src, indices, dst, H, layer_slot, num_layers);
+}
 __device__ float block_sum(float v) {
  __shared__ float partial[8];
  int lane=threadIdx.x%32, warp=threadIdx.x/32;

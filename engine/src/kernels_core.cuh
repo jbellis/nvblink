@@ -5,6 +5,7 @@
 #include <cstdint>
 namespace nvb {
 using bf16=__nv_bfloat16;
+void launch_copy_capture_layer_indexed(const bf16* src_x,const int32_t* capture_indices,bf16* dst_capture,int cap_T,int H,int layer_slot,int num_capture_layers,cudaStream_t stream);
 void launch_copy_ring_tail_f16(__half* ring,__half* tail,int slot,int seq_len,int num_layers,int ring_stride,int sliding_window,int kv_heads,bool restore,cudaStream_t stream);
 void launch_rmsnorm(const bf16* x,const bf16* w,bf16* y,int T,int H,float eps,bool centered,cudaStream_t s,uint32_t* d_amax_u32=nullptr);
 void launch_post_norm_res_pre_norm(bf16* x,const bf16* y,const bf16* post,const bf16* pre,bf16* h,int T,int H,float post_eps,float pre_eps,cudaStream_t s,uint32_t* d_amax_u32=nullptr);

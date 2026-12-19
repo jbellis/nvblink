@@ -212,6 +212,8 @@ int run_serve_daemon(const ServeConfig& sc) {
     ckpt_interval=(ckpt_interval/32)*32;
     const char* disable_sys=std::getenv("NVBLINK_DISABLE_SYS_CHECKPOINT");
     const bool sys_disabled=disable_sys && std::strcmp(disable_sys,"1")==0;
+    const char* disable_packed=std::getenv("NVBLINK_DISABLE_PACKED_PREFILL");
+    const bool packed_disabled=disable_packed && std::strcmp(disable_packed,"1")==0;
     const bool use_dflash = (sc.speculative == "dflash2");
     const char* ze_disable_env = std::getenv("NVBLINK_DISABLE_ZERO_ENTROPY");
     const bool ze_disabled = ze_disable_env && std::strcmp(ze_disable_env, "1") == 0;
@@ -325,7 +327,116 @@ int run_serve_daemon(const ServeConfig& sc) {
             active.push_back(r);projected+=(int(r->target.size())+31)/32;
         }
         Req prefill; for(auto& r:active)if(!r->decoding){prefill=r;break;}
-        if(prefill) {
+        if(prefill && !packed_disabled) {
+            std::vector<Req> pre_cands;
+            for (const auto& r : active) if (!r->decoding) pre_cands.push_back(r);
+            for (size_t i = 0; i < pre_cands.size() && i < kMaxChunkSegs; ++i) {
+                const auto& r = pre_cands[i];
+                if (r->pos != 0 || r->prefill_reported) continue;
+                auto up=kv.upgrade_empty_slot_prefix(r->slot,r->target,std::min(int(r->target.size()),sc.prefill_chunk));
+                if (up.ok && up.matched_tokens > 0) {
+                    r->slot=up.slot; r->pos=up.matched_tokens;
+                    if(engine.has_dflash2()) { engine.dflash2_set_ctx_len(r->slot,r->pos); r->draft_ctx_len=r->pos; r->draft_valid_from=std::max(0,r->pos-kSlidingWindow); }
+                    r->cached=r->pos; r->committed.assign(r->target.begin(),r->target.begin()+r->pos);
+                    if(r->sys_ckpt_pos<=r->pos) r->sys_ckpt_pos=0;
+                    if(ckpt_interval>=64) r->next_interval_ckpt=r->pos/ckpt_interval < (2147483647/ckpt_interval)-1 ? (r->pos/ckpt_interval+1)*ckpt_interval : 0;
+                } else if(up.ok) r->slot=up.slot;
+            }
+            Req head=pre_cands.front();
+            if(head->sys_ckpt_pos>0 && (head->sys_ckpt_pos<=head->pos || head->sys_ckpt_pos>=int(head->target.size()) || kv.has_checkpoint_prefix(head->target,head->sys_ckpt_pos))) head->sys_ckpt_pos=0;
+            const int head_rem = int(head->target.size()) - head->pos;
+            const bool head_needs_cap = engine.has_dflash2() && (head->pos + std::min(sc.prefill_chunk, head_rem) > std::max(0, int(head->target.size()) - kSlidingWindow));
+            std::vector<Req> ordered;
+            if (!head->sys_ckpt_pos && !head_needs_cap) {
+                int warm_tokens=0;
+                for (const auto& r:pre_cands) {
+                    int tail=int(r->target.size())-r->pos;
+                    if (r!=head && r->pos>0 && tail>0 && tail<=sc.prefill_chunk/2 && warm_tokens+tail<=sc.prefill_chunk/2) {
+                        ordered.push_back(r); warm_tokens+=tail;
+                    }
+                }
+            }
+            ordered.push_back(head);
+            for (const auto& r:pre_cands) if (std::find(ordered.begin(),ordered.end(),r)==ordered.end()) ordered.push_back(r);
+            struct Pick { Req r; int take; bool save; bool sys; int ckpt; bool cap; int cap_T; };
+            std::vector<Pick> picked;
+            int budget=sc.prefill_chunk, cap_used=0;
+            const int cap_budget=engine.has_dflash2()?engine.worker(0).max_capture_T:0;
+            for (const auto& r:ordered) {
+                if (budget<=0 || picked.size()==kMaxChunkSegs) break;
+                if (r->slot<0 || r->decoding) continue;
+                if(r->sys_ckpt_pos>0 && (r->sys_ckpt_pos<=r->pos || r->sys_ckpt_pos>=int(r->target.size()) || kv.has_checkpoint_prefix(r->target,r->sys_ckpt_pos))) r->sys_ckpt_pos=0;
+                while(ckpt_interval>=64 && r->next_interval_ckpt>0 && r->next_interval_ckpt<int(r->target.size()) && (r->next_interval_ckpt<=r->pos || kv.has_checkpoint_prefix(r->target,r->next_interval_ckpt))) {
+                    if(r->next_interval_ckpt>2147483647-ckpt_interval) r->next_interval_ckpt=0; else r->next_interval_ckpt+=ckpt_interval;
+                }
+                int ckpt=0; bool sys=false;
+                if(r->sys_ckpt_pos>0 && (!r->next_interval_ckpt || r->sys_ckpt_pos<=r->next_interval_ckpt)) {ckpt=r->sys_ckpt_pos;sys=true;}
+                else if(r->next_interval_ckpt>0 && r->next_interval_ckpt<int(r->target.size())) ckpt=r->next_interval_ckpt;
+                int take=std::min(budget,int(r->target.size())-r->pos);
+                if(ckpt>r->pos && r->pos+take>ckpt) take=ckpt-r->pos;
+                bool save=ckpt>r->pos && r->pos+take==ckpt && ckpt<int(r->target.size());
+                if(save && engine.has_dflash2() && (r->draft_ctx_len!=r->pos || engine.worker(0).max_capture_T<take || r->draft_valid_from>std::max(0,ckpt-kSlidingWindow)) && std::min(take,engine.worker(0).max_capture_T)<std::min(ckpt,kSlidingWindow)) {
+                    save=false;
+                    if(sys) r->sys_ckpt_pos=0;
+                    if(r->next_interval_ckpt==ckpt) r->next_interval_ckpt=ckpt>2147483647-ckpt_interval?0:ckpt+ckpt_interval;
+                    take=std::min(budget,int(r->target.size())-r->pos);
+                }
+                if(take<=0) throw std::logic_error("invalid prefill position");
+                bool cap=engine.has_dflash2() && (r->pos+take>std::max(0,int(r->target.size())-kSlidingWindow) || save);
+                int cap_T=cap?std::min(take,cap_budget):0;
+                if(cap_used+cap_T>cap_budget) continue;
+                bool ok=capacity(r,r->pos+take);
+                for (auto it=picked.begin();it!=picked.end();) {
+                    if(it->r->slot<0 || it->r->decoding) {budget+=it->take;cap_used-=it->cap_T;it=picked.erase(it);} else ++it;
+                }
+                if(!ok) {ipc.send_error(r->cmd.id,"insufficient KV capacity");release(r,false);remove(r);continue;}
+                if(r->slot<0 || r->decoding) continue;
+                picked.push_back({r,take,save,sys,ckpt,cap,cap_T}); budget-=take; cap_used+=cap_T;
+            }
+            if (!picked.empty()) {
+                std::vector<int32_t> tokens,slots,positions,logit_indices,capture_indices;
+                std::vector<ForwardRequest::PrefillChunkSpec> chunks;
+                std::vector<ServeSampleParams> params;
+                std::vector<DFlash2IngestItem> ingest_items;
+                for (const auto& p:picked) {
+                    const auto& r=p.r; int row0=int(tokens.size());
+                    chunks.push_back({row0,p.take,r->slot,r->pos});
+                    for(int i=0;i<p.take;++i) {tokens.push_back(r->target[r->pos+i]);slots.push_back(r->slot);positions.push_back(r->pos+i);}
+                    if(r->pos+p.take==int(r->target.size())) {logit_indices.push_back(row0+p.take-1);params.push_back(sample(r,uint64_t(r->pos+p.take)));}
+                    if(p.cap) {
+                        int offset=int(capture_indices.size());
+                        for(int i=p.take-p.cap_T;i<p.take;++i)capture_indices.push_back(row0+i);
+                        ingest_items.push_back({r->slot,r->pos+p.take-p.cap_T,p.cap_T,offset});
+                    }
+                }
+                ForwardRequest req; req.token_ids=tokens.data();req.slots=slots.data();req.positions=positions.data();req.T=int(tokens.size());
+                req.chunks=chunks.data();req.num_chunks=int(chunks.size());req.logit_indices=logit_indices.data();req.num_logits=int(logit_indices.size());
+                req.capture_dflash_feats=!capture_indices.empty();req.capture_indices=capture_indices.data();req.num_capture_rows=int(capture_indices.size());
+                auto start=Clock::now();ForwardResult result;
+                if(!params.empty()) result=engine.forward_sample(req,params); else engine.forward(req);
+                if(!ingest_items.empty()) engine.dflash2_ingest_batch(ingest_items);
+                double elapsed=seconds(start,Clock::now());int logit_slot=0;
+                if(result.argmax_ids.size()!=params.size()) throw std::runtime_error("invalid packed prefill result");
+                for (const auto& p:picked) {
+                    const auto& r=p.r;
+                    if(p.cap) {int cap_start=r->pos+p.take-p.cap_T;if(r->draft_ctx_len!=cap_start)r->draft_valid_from=cap_start;r->draft_ctx_len=r->pos+p.take;}
+                    r->prefill_s+=elapsed*double(p.take)/double(req.T);
+                    r->committed.insert(r->committed.end(),r->target.begin()+r->pos,r->target.begin()+r->pos+p.take);r->pos+=p.take;
+                    kv.commit_full_blocks(r->slot,r->committed,r->pos);
+                    if(p.save) {
+                        kv.save_intermediate_checkpoint(r->slot,r->committed,p.sys);
+                        if(p.sys) r->sys_ckpt_pos=0;
+                        if(ckpt_interval>=64 && r->next_interval_ckpt>0 && r->pos>=r->next_interval_ckpt) r->next_interval_ckpt=r->pos/ckpt_interval < (2147483647/ckpt_interval)-1 ? (r->pos/ckpt_interval+1)*ckpt_interval : 0;
+                    }
+                    if(r->pos==int(r->target.size())) {
+                        r->draft_ready=engine.has_dflash2();
+                        if(!r->prefill_reported){kv.save_prefill_checkpoint(r->slot,r->committed);ipc.send_prefill_done(r->cmd.id,int(r->cmd.tokens.size()),r->cached,r->prefill_s>0?double(r->cmd.tokens.size()-r->cached)/r->prefill_s:0);r->prefill_reported=true;}
+                        emit(r,result.argmax_ids[logit_slot++]);
+                    }
+                }
+            }
+        }
+        if(prefill && packed_disabled) {
             if(prefill->pos==0 && !prefill->prefill_reported) {
                 auto up=kv.upgrade_empty_slot_prefix(prefill->slot,prefill->target,std::min(int(prefill->target.size()),sc.prefill_chunk));
                 if(up.ok && up.matched_tokens>0) {

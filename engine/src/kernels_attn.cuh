@@ -19,10 +19,16 @@ struct AttentionCache {
 
 // Optional contiguous scratch for sliding-window prefill chunks so arbitrarily
 // large prefill chunks never overwrite needed prior entries in the 2080-slot ring.
+static constexpr int kMaxChunkSegs = 8;
+struct SlidingChunkSeg { int32_t row0 = 0, len = 0, start_pos = 0, v_blk0 = 0; };
+struct AttnGroup { int32_t row0 = 0, count = 0; };
+
 struct SlidingChunkBuffer {
     __half* k = nullptr;       // [T, local_kv_heads, 128]
     __half* v = nullptr;       // [T, local_kv_heads, 128]
     int start_pos = 0;         // absolute position of token 0 in chunk
+    int num_segs = 0;
+    SlidingChunkSeg segs[kMaxChunkSegs] = {};
 };
 
 struct TreeVerifySpec {
@@ -90,7 +96,8 @@ void launch_attention_gqa16(
     float* scratch,
     cudaStream_t stream,
     int group_bq = 1,
-    TreeVerifySpec tree = {});
+    TreeVerifySpec tree = {},
+    const AttnGroup* groups = nullptr, int num_groups = 0);
 
 void launch_commit_tree_kv(
     const void* tree_k,

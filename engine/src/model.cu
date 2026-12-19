@@ -128,13 +128,16 @@ void GlimmerWorker::init(
     const int kd = shard.local_kv_dim();
     const int inter = shard.local_inter;
 
+    const size_t chunk_v_blks = (size_t(max_T) + 15) / 16 + 1 + kMaxChunkSegs * 2;
+    const size_t chunk_v_bytes = use_fp8_kv ? chunk_v_blks * shard.local_kv_heads * 2048 : size_t(max_T) * kd * sizeof(__half);
     size_t scratch_bytes = 0;
     scratch_bytes += align_up(size_t(max_T) * 4 * sizeof(int32_t));
     scratch_bytes += align_up(size_t(max_logits) * sizeof(int32_t));
     scratch_bytes += align_up(size_t(max_T) * H * sizeof(bf16)) * 4;              // x, h, o_out, mlp_out
     scratch_bytes += align_up(size_t(max_T) * (2 * qd + 2 * kd) * sizeof(bf16)); // qkvg
     scratch_bytes += align_up(size_t(max_T) * qd * sizeof(__half));              // q
-    scratch_bytes += align_up(size_t(max_T) * kd * sizeof(__half)) * 2;          // chunk_k, chunk_v
+    scratch_bytes += align_up(size_t(max_T) * kd * sizeof(__half)) + align_up(chunk_v_bytes);
+    scratch_bytes += align_up(size_t(max_T) * sizeof(AttnGroup));
     scratch_bytes += align_up(size_t(max_T) * qd * sizeof(bf16)) * 2;            // attn_out, gated
     scratch_bytes += align_up(size_t(max_T) * 2 * inter * sizeof(bf16));         // gate_up
     scratch_bytes += align_up(size_t(max_T) * inter * sizeof(bf16));             // mlp_mid
@@ -150,6 +153,7 @@ void GlimmerWorker::init(
     scratch_bytes += align_up(dequant_scratch_elems * sizeof(bf16));
     scratch_bytes += align_up(attn_scratch_elems * sizeof(float));
     scratch_bytes += align_up(size_t(max_capture_T) * kDFlashNumCaptureLayers * H * sizeof(bf16));
+    scratch_bytes += align_up(size_t(max_capture_T) * sizeof(int32_t));
     const size_t tree_plane_bytes = size_t(kNumLayers) * max_tree_T * shard.local_kv_heads * kHeadDim * (use_fp8_kv ? 1 : 2);
     scratch_bytes += align_up(tree_plane_bytes) * 2;
     scratch_bytes += align_up(size_t(max_tree_T) * sizeof(int32_t)) * 3;
@@ -167,8 +171,9 @@ void GlimmerWorker::init(
     d_qkvg = scratch_arena.alloc<bf16>(size_t(max_T) * (2 * qd + 2 * kd));
     d_q = scratch_arena.alloc<__half>(size_t(max_T) * qd);
     d_chunk_k = scratch_arena.alloc<__half>(size_t(max_T) * kd);
-    d_chunk_v = scratch_arena.alloc<__half>(size_t(max_T) * kd);
-    if (use_fp8_kv) CUDA_CHECK(cudaMemset(d_chunk_v, 0, size_t(max_T) * kd * sizeof(__half)));
+    d_chunk_v = scratch_arena.alloc<__half>((chunk_v_bytes + sizeof(__half) - 1) / sizeof(__half));
+    if (use_fp8_kv) CUDA_CHECK(cudaMemset(d_chunk_v, 0, chunk_v_bytes));
+    d_attn_groups = scratch_arena.alloc<AttnGroup>(max_T);
     d_attn_out = scratch_arena.alloc<bf16>(size_t(max_T) * qd);
     d_gated = scratch_arena.alloc<bf16>(size_t(max_T) * qd);
     d_o_out = scratch_arena.alloc<bf16>(size_t(max_T) * H);
@@ -192,6 +197,7 @@ void GlimmerWorker::init(
     d_dequant_scratch = scratch_arena.alloc<bf16>(dequant_scratch_elems);
     d_attn_scratch = scratch_arena.alloc<float>(attn_scratch_elems);
     d_capture_feats = scratch_arena.alloc<bf16>(size_t(max_capture_T) * kDFlashNumCaptureLayers * H);
+    d_capture_indices = scratch_arena.alloc<int32_t>(max_capture_T);
     d_tree_k = scratch_arena.alloc<uint8_t>(tree_plane_bytes);
     d_tree_v = scratch_arena.alloc<uint8_t>(tree_plane_bytes);
     d_tree_prefix_len = scratch_arena.alloc<int32_t>(max_tree_T);
@@ -211,7 +217,9 @@ void GlimmerWorker::init(
     CUDA_CHECK(cudaMemset(d_block_table, 0, bt_bytes));
 
     // Pinned host staging (3 * max_T + 2 * max_logits ints + sample params)
+    CUDA_CHECK(cudaHostAlloc(&h_pinned_attn_groups, size_t(max_T) * sizeof(AttnGroup), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_i32, (size_t(max_T) * 3 + max_logits * 2) * sizeof(int32_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_pinned_capture_i32, size_t(max_capture_T) * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_sample_f32, size_t(max_logits) * 2 * sizeof(float), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_sample_i32, size_t(max_logits) * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_sample_u64, size_t(max_logits) * 2 * sizeof(uint64_t), cudaHostAllocDefault));
@@ -272,7 +280,9 @@ void GlimmerWorker::destroy() {
     if (d_global_pool) { cudaFree(d_global_pool); d_global_pool = nullptr; }
     if (d_local_ring) { cudaFree(d_local_ring); d_local_ring = nullptr; }
     if (d_block_table) { cudaFree(d_block_table); d_block_table = nullptr; }
+    if (h_pinned_attn_groups) { cudaFreeHost(h_pinned_attn_groups); h_pinned_attn_groups = nullptr; }
     if (h_pinned_i32) { cudaFreeHost(h_pinned_i32); h_pinned_i32 = nullptr; }
+    if (h_pinned_capture_i32) { cudaFreeHost(h_pinned_capture_i32); h_pinned_capture_i32 = nullptr; }
     if (h_pinned_sample_f32) { cudaFreeHost(h_pinned_sample_f32); h_pinned_sample_f32 = nullptr; }
     if (h_pinned_sample_i32) { cudaFreeHost(h_pinned_sample_i32); h_pinned_sample_i32 = nullptr; }
     if (h_pinned_sample_u64) { cudaFreeHost(h_pinned_sample_u64); h_pinned_sample_u64 = nullptr; }
@@ -339,6 +349,16 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     if (T <= 0 || T > max_T) {
         throw std::invalid_argument("ForwardRequest T out of range: " + std::to_string(T));
     }
+    if (req.num_capture_rows < 0 || req.num_capture_rows > max_capture_T)
+        throw std::invalid_argument("ForwardRequest num_capture_rows out of range");
+    const bool indexed_capture = req.capture_dflash_feats && req.capture_indices && req.num_capture_rows > 0;
+    if (indexed_capture) {
+        for (int i = 0; i < req.num_capture_rows; ++i)
+            if (req.capture_indices[i] < 0 || req.capture_indices[i] >= T)
+                throw std::invalid_argument("ForwardRequest capture index out of range");
+    }
+    if (req.num_chunks < 0 || req.num_chunks > kMaxChunkSegs || (req.num_chunks && !req.chunks) || (req.is_tree && req.num_chunks))
+        throw std::invalid_argument("invalid prefill chunks");
     if (req.is_tree && (T > max_tree_T || !req.tree_prefix_len || !req.tree_group_base ||
                         !req.tree_group_len || !req.tree_mask || req.use_sliding_chunk)) {
         throw std::invalid_argument("invalid tree forward request");
@@ -349,6 +369,10 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     }
 
     CUDA_CHECK(cudaSetDevice(device_id));
+    if (indexed_capture) {
+        std::memcpy(h_pinned_capture_i32, req.capture_indices, size_t(req.num_capture_rows) * sizeof(int32_t));
+        CUDA_CHECK(cudaMemcpyAsync(d_capture_indices, h_pinned_capture_i32, size_t(req.num_capture_rows) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    }
 
     // Stage token_ids, slots, positions, logit_indices via pinned memory
     int32_t* p_tok = h_pinned_i32;
@@ -417,7 +441,45 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         }
         return true;
     };
-    const int attn_bq = can_group_bq(8) ? 8 : (can_group_bq(4) ? 4 : 1);
+    int attn_bq = can_group_bq(8) ? 8 : (can_group_bq(4) ? 4 : 1);
+    const AttnGroup* groups_ptr = nullptr;
+    int num_attn_groups = 0;
+    if (req.num_chunks) {
+        // Group boundaries must never cross a segment, even if slots happen to match.
+        int seg_for_row = -1;
+        for (int t = 0; t < T;) {
+            seg_for_row = -1;
+            for (int s = 0; s < req.num_chunks; ++s) {
+                const auto& c = req.chunks[s];
+                if (c.row0 < 0 || c.len <= 0 || c.row0 > T - c.len || c.start_pos < 0)
+                    throw std::invalid_argument("invalid prefill chunk range");
+                if (t >= c.row0 && t < c.row0 + c.len) {
+                    if (seg_for_row >= 0) throw std::invalid_argument("overlapping prefill chunks");
+                    seg_for_row = s;
+                }
+            }
+            int e = t + 1;
+            while (e < T && e < t + 8 && req.slots[e] == req.slots[t] && req.positions[e] == req.positions[t] + e - t) {
+                int next_seg = -1;
+                for (int s = 0; s < req.num_chunks; ++s) if (e >= req.chunks[s].row0 && e < req.chunks[s].row0 + req.chunks[s].len) {
+                    if (next_seg >= 0) throw std::invalid_argument("overlapping prefill chunks");
+                    next_seg = s;
+                }
+                if (next_seg != seg_for_row) break;
+                ++e;
+            }
+            if (seg_for_row >= 0) {
+                const auto& c = req.chunks[seg_for_row];
+                if (req.slots[t] != c.slot || req.positions[t] != c.start_pos + t - c.row0)
+                    throw std::invalid_argument("prefill chunk slot or position mismatch");
+            }
+            h_pinned_attn_groups[num_attn_groups++] = {t, e - t};
+            t = e;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_attn_groups, h_pinned_attn_groups, size_t(num_attn_groups) * sizeof(AttnGroup), cudaMemcpyHostToDevice, stream));
+        groups_ptr = d_attn_groups;
+        attn_bq = 8;
+    }
     const int max_kv_len = req.is_tree ? max_tree_prefix + 16 : max_pos + 1;
     const int splits_sliding = choose_attn_splits(T, max_kv_len, true, attn_bq);
     const int splits_global = choose_attn_splits(T, max_kv_len, false, attn_bq);
@@ -431,7 +493,16 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     cache.fp8_kv = use_fp8_kv;
 
     SlidingChunkBuffer chunk{};
-    if (req.use_sliding_chunk) {
+    if (req.num_chunks) {
+        chunk.k = d_chunk_k; chunk.v = d_chunk_v; chunk.num_segs = req.num_chunks;
+        int v_blk = 0;
+        for (int s = 0; s < req.num_chunks; ++s) {
+            const auto& c = req.chunks[s];
+            chunk.segs[s] = {c.row0, c.len, c.start_pos, v_blk};
+            v_blk += ((c.start_pos & 15) + c.len + 15) / 16;
+        }
+        if (use_fp8_kv && size_t(v_blk) > (size_t(max_T) + 15) / 16 + 1 + kMaxChunkSegs * 2) throw std::invalid_argument("prefill chunks exceed V scratch");
+    } else if (req.use_sliding_chunk) {
         chunk.k = d_chunk_k;
         chunk.v = d_chunk_v;
         chunk.start_pos = req.chunk_start_pos;
@@ -532,12 +603,21 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             launch_attention_gqa16(
                 d_q, d_attn_out, d_slots, d_positions, T, q_heads, kv_layer,
                 sliding, cache, layer_chunk, sliding ? splits_sliding : splits_global,
-                d_attn_scratch, stream, attn_bq, layer_tree);
+                d_attn_scratch, stream, attn_bq, layer_tree, groups_ptr, num_attn_groups);
 
             if (sliding && layer_chunk.k != nullptr) {
-                launch_commit_sliding_chunk_to_ring(
-                    layer_chunk.k, layer_chunk.v, d_local_ring, req.chunk_slot, kv_layer,
-                    kv_heads, req.chunk_start_pos, T, stream, use_fp8_kv);
+                if (layer_chunk.num_segs) {
+                    for (int s = 0; s < layer_chunk.num_segs; ++s) {
+                        const auto& c = layer_chunk.segs[s];
+                        size_t off = size_t(c.row0) * kv_heads * kHeadDim;
+                        const __half* kp = use_fp8_kv ? reinterpret_cast<const __half*>(reinterpret_cast<const uint8_t*>(layer_chunk.k) + off) : layer_chunk.k + off;
+                        const __half* vp = use_fp8_kv ? reinterpret_cast<const __half*>(reinterpret_cast<const uint8_t*>(layer_chunk.v) + size_t(c.v_blk0) * kv_heads * 2048) : layer_chunk.v + off;
+                        launch_commit_sliding_chunk_to_ring(kp, vp, d_local_ring, req.chunks[s].slot, kv_layer, kv_heads, c.start_pos, c.len, stream, use_fp8_kv);
+                    }
+                } else {
+                    launch_commit_sliding_chunk_to_ring(layer_chunk.k, layer_chunk.v, d_local_ring, req.chunk_slot, kv_layer,
+                        kv_heads, req.chunk_start_pos, T, stream, use_fp8_kv);
+                }
             }
 
             if (!trace_on && nvfp4_can_cublaslt_preamax(L.o_proj, T, dequant_scratch_elems)) {
@@ -603,7 +683,10 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             if (cap_T > 0) {
                 for (int cs = 0; cs < kDFlashNumCaptureLayers; ++cs) {
                     if (i == kDFlashCaptureLayers[cs]) {
-                        launch_copy_capture_layer(d_x, d_capture_feats, cap_src_start, cap_T, H, cs, kDFlashNumCaptureLayers, stream);
+                        if (indexed_capture)
+                            launch_copy_capture_layer_indexed(d_x, d_capture_indices, d_capture_feats, req.num_capture_rows, H, cs, kDFlashNumCaptureLayers, stream);
+                        else
+                            launch_copy_capture_layer(d_x, d_capture_feats, cap_src_start, cap_T, H, cs, kDFlashNumCaptureLayers, stream);
                         break;
                     }
                 }
@@ -670,7 +753,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         }
     };
 
-    const bool graph_eligible = use_cuda_graphs && num_logits > 0 && !req.use_sliding_chunk &&
+    const bool graph_eligible = use_cuda_graphs && num_logits > 0 && !req.use_sliding_chunk && !req.num_chunks && !indexed_capture &&
                                 (req.trace == nullptr) && !req.return_top10 &&
                                 (T <= 192) && (sample_mode != 2);
     if (graph_eligible) {

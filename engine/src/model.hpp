@@ -73,6 +73,9 @@ struct ForwardRequest {
     int num_logits = 1;
     // If true, all T tokens belong to `chunk_slot` starting at `chunk_start_pos`
     // and sliding layers use the contiguous chunk scratch buffer before committing to ring.
+    struct PrefillChunkSpec { int32_t row0 = 0, len = 0, slot = 0, start_pos = 0; };
+    const PrefillChunkSpec* chunks = nullptr;
+    int num_chunks = 0;
     bool use_sliding_chunk = false;
     int chunk_slot = 0;
     int chunk_start_pos = 0;
@@ -80,6 +83,8 @@ struct ForwardRequest {
     const ServeSampleParams* sample_params = nullptr;
     // Capture post-residual target hidden states for DFlash-2 layers [1,13,25,37,49]
     bool capture_dflash_feats = false;
+    const int32_t* capture_indices = nullptr; // optional host row indices
+    int num_capture_rows = 0;
     // Return [num_logits * 64] global softcapped top-64 (vals, ids) for lossless stochastic DFlash-2 verify
     bool return_topk64 = false;
     bool is_tree = false;
@@ -160,6 +165,7 @@ struct GlimmerWorker {
     int32_t* d_slots = nullptr;
     int32_t* d_positions = nullptr;
     int32_t* d_logit_indices = nullptr;
+    AttnGroup* d_attn_groups = nullptr;
 
     bf16* d_x = nullptr;
     bf16* d_h = nullptr;
@@ -207,8 +213,11 @@ struct GlimmerWorker {
     static constexpr int kDFlashCaptureLayers[5] = {1, 13, 25, 37, 49};
     bf16* d_capture_feats = nullptr;
     int max_capture_T = 0;
+    int32_t* d_capture_indices = nullptr;
+    int32_t* h_pinned_capture_i32 = nullptr;
 
     // Pinned host staging for fast H2D/D2H
+    AttnGroup* h_pinned_attn_groups = nullptr;
     int32_t* h_pinned_i32 = nullptr;
     float* h_pinned_sample_f32 = nullptr;    // [2 * max_logits]: temps, top_ps
     int32_t* h_pinned_sample_i32 = nullptr;  // [max_logits]: top_ks
