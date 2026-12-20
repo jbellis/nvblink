@@ -251,13 +251,27 @@ int run_serve_daemon(const ServeConfig& sc) {
     else if(sc.disk_kv_gb>0 || sc.disk_tail_slots>0) throw std::invalid_argument("disk KV directory is required");
     std::unique_ptr<DiskKvStore> disk;
     if(cfg.max_disk_blocks || cfg.max_disk_tail_slots) disk=std::make_unique<DiskKvStore>(sc.disk_kv_dir,total_block,cfg.max_disk_blocks,total_tail,cfg.max_disk_tail_slots);
+    struct PhaseStats {
+        double prefill_fwd_s = 0, prefill_ingest_s = 0;
+        uint64_t prefill_fwd_tokens = 0, prefill_fwd_calls = 0;
+        double draft_s = 0, verify_fwd_s = 0, verify_post_s = 0;
+        uint64_t verify_steps = 0, verify_rows = 0;
+        double plain_dec_s = 0; uint64_t plain_dec_steps = 0;
+        double tail_alloc_s = 0, tail_free_s = 0, tail_d2h_s = 0, tail_h2d_s = 0;
+        uint64_t tail_d2h_calls = 0, tail_h2d_calls = 0;
+        double idle_s = 0;
+        bool has_work = false;
+        Clock::time_point first_work{}, last_work{};
+    } ph;
     KvTransferOps op;
-    op.alloc_host=[](size_t n)->void* { void* p=nullptr; CUDA_CHECK(cudaHostAlloc(&p,n,cudaHostAllocPortable)); return p; };
-    op.free_host=[](void* p){ if(p) CUDA_CHECK(cudaFreeHost(p)); };
+    op.alloc_host=[&](size_t n)->void* { auto t0=Clock::now(); void* p=nullptr; CUDA_CHECK(cudaHostAlloc(&p,n,cudaHostAllocPortable)); ph.tail_alloc_s+=seconds(t0,Clock::now()); return p; };
+    op.free_host=[&](void* p){ if(p){ auto t0=Clock::now(); CUDA_CHECK(cudaFreeHost(p)); ph.tail_free_s+=seconds(t0,Clock::now()); } };
     op.block_d2h=[&](int b,void* p){x.block_d2h(b,p);}; op.block_h2d=[&](int b,const void* p){x.block_h2d(b,p);}; op.block_d2d=[&](int d,int s){x.block_d2d(d,s);};
     op.blocks_d2h_batch=[&](const auto& jobs){x.batch_d2h(jobs);}; op.blocks_h2d_batch=[&](const auto& jobs){x.batch_h2d(jobs);};
     op.block_partial_d2d=[&](int d,int s,int n){x.partial(d,s,nullptr,n);}; op.block_partial_h2d=[&](int d,const void* p,int n){x.partial(d,0,p,n);};
-    op.tail_d2h=[&](int s,void* p,int n){x.tail_d2h(s,p,n);}; op.tail_h2d=[&](int s,const void* p,int n){x.tail_h2d(s,p,n);}; op.tail_d2d=[&](int d,int s){x.tail_d2d(d,s);};
+    op.tail_d2h=[&](int s,void* p,int n){ auto t0=Clock::now(); x.tail_d2h(s,p,n); ph.tail_d2h_s+=seconds(t0,Clock::now()); ++ph.tail_d2h_calls; };
+    op.tail_h2d=[&](int s,const void* p,int n){ auto t0=Clock::now(); x.tail_h2d(s,p,n); ph.tail_h2d_s+=seconds(t0,Clock::now()); ++ph.tail_h2d_calls; };
+    op.tail_d2d=[&](int d,int s){x.tail_d2d(d,s);};
     op.reset_slot=[](int){};
     op.set_block_table=[&](int slot,const int32_t* blocks,int n){std::vector<int32_t> v; if(n) v.assign(blocks,blocks+n); for(int r=0;r<x.tp;++r) engine.worker(r).sync_block_table_slot(slot,v); x.sync();};
     if(disk) {
@@ -273,20 +287,20 @@ int run_serve_daemon(const ServeConfig& sc) {
     Signals signals;
     std::deque<Req> waiting,preempted; std::vector<Req> active;
     uint64_t generated=0, verify_steps_total=0, verify_tokens_total=0;
-    auto done=[&](const Req& r,const char* reason){ipc.send_done(r->cmd.id,reason,int(r->cmd.tokens.size()),r->cached,r->emitted,r->decode_s>0?r->decode_steps/r->decode_s:0);};
+    auto done=[&](const Req& r,const char* reason){ph.last_work=Clock::now();ipc.send_done(r->cmd.id,reason,int(r->cmd.tokens.size()),r->cached,r->emitted,r->decode_s>0?r->decode_steps/r->decode_s:0);};
     auto release=[&](const Req& r,bool save){if(r->slot>=0){kv.release_slot(r->slot,r->committed,int(r->committed.size()),save);r->slot=-1;}};
     auto remove=[&](const Req& r){active.erase(std::remove(active.begin(),active.end(),r),active.end());};
     bool shutdown=false;
-    auto handle=[&](bool idle){ std::vector<IpcCommand> cmds; if(idle)ipc.wait_for_commands(cmds,50);else ipc.drain_commands(cmds);
+    auto handle=[&](bool idle){ std::vector<IpcCommand> cmds; if(idle){auto ti=Clock::now();ipc.wait_for_commands(cmds,50);ph.idle_s+=seconds(ti,Clock::now());}else ipc.drain_commands(cmds);
         for(auto& c:cmds){
             if(c.type==IpcCommandType::Shutdown){shutdown=true;break;}
             if(c.type==IpcCommandType::ClientDisconnected){for(auto& r:active)release(r,false);active.clear();waiting.clear();preempted.clear();continue;}
             if(c.type==IpcCommandType::Cancel){for(auto* q:{&waiting,&preempted})for(auto it=q->begin();it!=q->end();)if((*it)->cmd.id==c.id){done(*it,"cancelled");it=q->erase(it);}else ++it; for(size_t i=0;i<active.size();)if(active[i]->cmd.id==c.id){auto r=active[i];release(r,false);done(r,"cancelled");active.erase(active.begin()+i);}else ++i;continue;}
-            if(c.type==IpcCommandType::Stats){auto s=kv.stats();IpcStatsPayload p;for(auto& r:active)(r->decoding?p.active_decode:p.active_prefill)++;p.waiting=int(waiting.size()+preempted.size());p.gpu_blocks_active=s.gpu_blocks_active;p.gpu_blocks_cached=s.gpu_blocks_cached;p.gpu_blocks_free=s.gpu_blocks_free;p.gpu_blocks_total=s.gpu_blocks_total;p.cpu_blocks_cached=s.cpu_blocks_cached;p.cpu_blocks_max=s.cpu_blocks_max;p.cpu_tails_cached=s.cpu_tails_cached;p.cpu_tails_max=s.cpu_tails_max;p.disk_blocks_cached=s.disk_blocks_cached;p.disk_blocks_max=s.disk_blocks_max;p.disk_tails_cached=s.disk_tails_cached;p.disk_tails_max=s.disk_tails_max;p.disk_block_restores=s.disk_block_restores;p.disk_tail_restores=s.disk_tail_restores;p.disk_evictions=s.disk_evictions;p.prefix_hits=s.prefix_hits;p.prefix_misses=s.prefix_misses;p.cpu_block_restores=s.cpu_block_restores;p.cpu_tail_restores=s.cpu_tail_restores;p.cached_tokens_total=s.total_matched_tokens;p.prompt_tokens_total=s.total_prompt_tokens;p.gen_tokens_total=generated;p.mean_accept_len=verify_steps_total?double(verify_tokens_total)/double(verify_steps_total):1.0;ipc.send_stats(p);continue;}
+            if(c.type==IpcCommandType::Stats){auto s=kv.stats();IpcStatsPayload p;for(auto& r:active)(r->decoding?p.active_decode:p.active_prefill)++;p.waiting=int(waiting.size()+preempted.size());p.gpu_blocks_active=s.gpu_blocks_active;p.gpu_blocks_cached=s.gpu_blocks_cached;p.gpu_blocks_free=s.gpu_blocks_free;p.gpu_blocks_total=s.gpu_blocks_total;p.cpu_blocks_cached=s.cpu_blocks_cached;p.cpu_blocks_max=s.cpu_blocks_max;p.cpu_tails_cached=s.cpu_tails_cached;p.cpu_tails_max=s.cpu_tails_max;p.disk_blocks_cached=s.disk_blocks_cached;p.disk_blocks_max=s.disk_blocks_max;p.disk_tails_cached=s.disk_tails_cached;p.disk_tails_max=s.disk_tails_max;p.disk_block_restores=s.disk_block_restores;p.disk_tail_restores=s.disk_tail_restores;p.disk_evictions=s.disk_evictions;p.prefix_hits=s.prefix_hits;p.prefix_misses=s.prefix_misses;p.cpu_block_restores=s.cpu_block_restores;p.cpu_tail_restores=s.cpu_tail_restores;p.cached_tokens_total=s.total_matched_tokens;p.prompt_tokens_total=s.total_prompt_tokens;p.gen_tokens_total=generated;p.mean_accept_len=verify_steps_total?double(verify_tokens_total)/double(verify_steps_total):1.0;p.prefill_fwd_s=ph.prefill_fwd_s;p.prefill_ingest_s=ph.prefill_ingest_s;p.prefill_fwd_tokens=ph.prefill_fwd_tokens;p.prefill_fwd_calls=ph.prefill_fwd_calls;p.draft_s=ph.draft_s;p.verify_fwd_s=ph.verify_fwd_s;p.verify_post_s=ph.verify_post_s;p.verify_steps=ph.verify_steps;p.verify_rows=ph.verify_rows;p.plain_dec_s=ph.plain_dec_s;p.plain_dec_steps=ph.plain_dec_steps;p.tail_alloc_s=ph.tail_alloc_s;p.tail_free_s=ph.tail_free_s;p.tail_d2h_s=ph.tail_d2h_s;p.tail_h2d_s=ph.tail_h2d_s;p.tail_d2h_calls=ph.tail_d2h_calls;p.tail_h2d_calls=ph.tail_h2d_calls;for(int r=0;r<engine.tp_size();++r){p.cublas_tune_s+=engine.worker(r).cublas.nvfp4_tune_s;p.cublas_tune_calls+=engine.worker(r).cublas.nvfp4_tune_calls;}p.idle_s=ph.idle_s;p.active_span_s=ph.has_work?seconds(ph.first_work,ph.last_work):0.0;ipc.send_stats(p);continue;}
             if(c.type!=IpcCommandType::Submit)continue;
             bool duplicate=std::any_of(active.begin(),active.end(),[&](auto& r){return r->cmd.id==c.id;})||std::any_of(waiting.begin(),waiting.end(),[&](auto& r){return r->cmd.id==c.id;})||std::any_of(preempted.begin(),preempted.end(),[&](auto& r){return r->cmd.id==c.id;});
             if(!c.parse_error.empty() || duplicate || c.tokens.empty() || c.tokens.size()>=size_t(cfg.max_context) || c.max_tokens<1 || !std::isfinite(c.temperature) || c.temperature<0 || !std::isfinite(c.top_p) || c.top_p<=0 || c.top_p>1 || std::any_of(c.tokens.begin(),c.tokens.end(),[&](int t){return t<0||t>=engine.config().vocab_size;})){ipc.send_error(c.id,c.parse_error.empty()?"invalid request parameters":c.parse_error);continue;}
-            auto r=std::make_shared<Request>();r->cmd=std::move(c);r->target=r->cmd.tokens;waiting.push_back(r);
+            auto r=std::make_shared<Request>();r->cmd=std::move(c);r->target=r->cmd.tokens;if(!ph.has_work){ph.has_work=true;ph.first_work=ph.last_work=Clock::now();}waiting.push_back(r);
         }
     };
     auto capacity=[&](const Req& r,int need){while(!kv.ensure_slot_capacity(r->slot,need)){Req victim;for(auto& v:active)if(v!=r&&(!victim || (victim->decoding&&!v->decoding) || (v->decoding==victim->decoding && v->cmd.id>victim->cmd.id)))victim=v;if(!victim)return false;kv.preempt_slot_to_cpu(victim->slot,victim->committed,int(victim->committed.size()));victim->slot=-1;remove(victim);if(victim->decoding){victim->target=victim->committed;victim->target.push_back(victim->pending);victim->decoding=false;}victim->pos=0;victim->draft_ctx_len=0;victim->draft_valid_from=0;victim->draft_ready=false;victim->committed.clear();preempted.push_back(victim);}return true;};
@@ -414,8 +428,12 @@ int run_serve_daemon(const ServeConfig& sc) {
                 req.capture_dflash_feats=!capture_indices.empty();req.capture_indices=capture_indices.data();req.num_capture_rows=int(capture_indices.size());
                 auto start=Clock::now();ForwardResult result;
                 if(!params.empty()) result=engine.forward_sample(req,params); else engine.forward(req);
+                auto t_mid=Clock::now();
                 if(!ingest_items.empty()) engine.dflash2_ingest_batch(ingest_items);
-                double elapsed=seconds(start,Clock::now());int logit_slot=0;
+                auto t_end=Clock::now();
+                ph.prefill_fwd_s+=seconds(start,t_mid); ph.prefill_ingest_s+=seconds(t_mid,t_end);
+                ph.prefill_fwd_tokens+=uint64_t(req.T); ++ph.prefill_fwd_calls;
+                double elapsed=seconds(start,t_end);int logit_slot=0;
                 if(result.argmax_ids.size()!=params.size()) throw std::runtime_error("invalid packed prefill result");
                 for (const auto& p:picked) {
                     const auto& r=p.r;
@@ -565,6 +583,8 @@ int run_serve_daemon(const ServeConfig& sc) {
             }
             auto t0 = Clock::now();
             auto drafts = engine.dflash2_draft(dreqs);
+            auto t_dr = Clock::now();
+            ph.draft_s += seconds(t0, t_dr);
             std::vector<int32_t> blk_tokens, blk_slots, blk_positions;
             std::vector<int32_t> tree_prefix_len, tree_group_base, tree_group_len;
             std::vector<uint16_t> tree_mask;
@@ -614,8 +634,13 @@ int run_serve_daemon(const ServeConfig& sc) {
                 vreq.tree_group_len = tree_group_len.data();
                 vreq.tree_mask = tree_mask.data();
             }
+            auto t_vf0 = Clock::now();
             ForwardResult vres = engine.forward(vreq);
-            double elapsed = seconds(t0, Clock::now());
+            auto t_vf1 = Clock::now();
+            ph.verify_fwd_s += seconds(t_vf0, t_vf1);
+            ++ph.verify_steps;
+            ph.verify_rows += uint64_t(vreq.T);
+            double elapsed = seconds(t0, t_vf1);
 
             if (!use_ze_tree) {
             std::vector<DFlash2IngestItem> ingest_items;
@@ -790,6 +815,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                         r->decoding = true;
                     }
                 }
+                auto t_vp0 = Clock::now();
                 engine.commit_tree_kv(tree_commits);
                 for (size_t b = 0; b < df_group.size(); ++b) {
                     auto& r = df_group[b];
@@ -797,6 +823,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                     if (!tree_emissions[b].empty()) ipc.send_tokens(r->cmd.id, tree_emissions[b]);
                 }
                 if (!ingest_items.empty()) engine.dflash2_ingest_batch(ingest_items);
+                ph.verify_post_s += seconds(t_vp0, Clock::now());
                 for (auto& f : finished_reqs) {
                     release(f.first, true);
                     done(f.first, f.second);
@@ -810,6 +837,7 @@ int run_serve_daemon(const ServeConfig& sc) {
         if(!decoding.empty()){
             ForwardRequest req;req.token_ids=tokens.data();req.slots=slots.data();req.positions=positions.data();req.T=int(tokens.size());req.num_logits=req.T;req.capture_dflash_feats=engine.has_dflash2();
             auto start=Clock::now();auto result=engine.forward_sample(req,params);double elapsed=seconds(start,Clock::now());
+            ph.plain_dec_s+=elapsed; ++ph.plain_dec_steps;
             if(result.argmax_ids.size()!=decoding.size())throw std::runtime_error("invalid decode result");
             if(engine.has_dflash2()){std::vector<DFlash2IngestItem> items;for(size_t i=0;i<decoding.size();++i){items.push_back({decoding[i]->slot,positions[i],1,int(i)});decoding[i]->draft_ctx_len=positions[i]+1;}engine.dflash2_ingest_batch(items);}
             for(size_t i=0;i<decoding.size();++i){auto& r=decoding[i];r->decode_s+=elapsed;++r->decode_steps;r->committed.push_back(r->pending);kv.commit_full_blocks(r->slot,r->committed,int(r->committed.size()));emit(r,result.argmax_ids[i]);}

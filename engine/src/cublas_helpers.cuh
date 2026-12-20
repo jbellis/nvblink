@@ -105,6 +105,8 @@ struct CublasLtRunner {
     cudaEvent_t ev1 = nullptr;
     mutable std::unordered_map<GemmCacheKey, CachedLtPlan, GemmCacheHash> plan_cache;
     mutable std::unordered_map<Nvfp4LtKey, CachedNvfp4LtPlan, Nvfp4LtHash> nvfp4_plan_cache;
+    mutable double nvfp4_tune_s = 0.0;
+    mutable uint64_t nvfp4_tune_calls = 0;
 
     void init(int dev, cudaStream_t s) {
         CUDA_CHECK(cudaSetDevice(dev));
@@ -341,6 +343,8 @@ struct CublasLtRunner {
             cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
             CUDA_CHECK(cudaStreamIsCapturing(s, &cap_status));
             if (M >= 1024 && cap_status == cudaStreamCaptureStatusNone && returned > 1) {
+                const double t_tune0 = now_ms();
+                ++nvfp4_tune_calls;
                 float best_ms = 1e30f;
                 const int candidates = std::min(returned, 4);
                 for (int i = 0; i < candidates; ++i) {
@@ -368,6 +372,7 @@ struct CublasLtRunner {
                         plan.algo = results[i].algo;
                     }
                 }
+                nvfp4_tune_s += (now_ms() - t_tune0) * 1e-3;
             }
             auto [inserted, unused] = nvfp4_plan_cache.emplace(key, plan);
             (void)unused;

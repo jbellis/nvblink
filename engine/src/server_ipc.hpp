@@ -43,6 +43,28 @@ struct IpcStatsPayload {
     uint64_t prompt_tokens_total = 0;
     uint64_t gen_tokens_total = 0;
     double mean_accept_len = 1.0;
+    // Per-phase wall-clock accounting (seconds & counts)
+    double prefill_fwd_s = 0.0;
+    double prefill_ingest_s = 0.0;
+    uint64_t prefill_fwd_tokens = 0;
+    uint64_t prefill_fwd_calls = 0;
+    double draft_s = 0.0;
+    double verify_fwd_s = 0.0;
+    double verify_post_s = 0.0;
+    uint64_t verify_steps = 0;
+    uint64_t verify_rows = 0;
+    double plain_dec_s = 0.0;
+    uint64_t plain_dec_steps = 0;
+    double tail_alloc_s = 0.0;
+    double tail_free_s = 0.0;
+    double tail_d2h_s = 0.0;
+    double tail_h2d_s = 0.0;
+    uint64_t tail_d2h_calls = 0;
+    uint64_t tail_h2d_calls = 0;
+    double cublas_tune_s = 0.0;
+    uint64_t cublas_tune_calls = 0;
+    double idle_s = 0.0;
+    double active_span_s = 0.0;
 };
 
 enum class IpcCommandType {

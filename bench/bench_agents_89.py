@@ -529,18 +529,39 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
           f"cache hit {cache_hit_pct:.1f}%, turn 2+ {turn2_cache_hit_pct:.1f}%, accept={mean_accept_len:.2f}")
     print(f"TTFT p50/p90/p99/max: {summary['ttft_ms']['p50']:.1f} / {summary['ttft_ms']['p90']:.1f} / "
           f"{summary['ttft_ms']['p99']:.1f} / {summary['ttft_ms']['max']:.1f} ms")
+    cold_ttfts = [r["ttft_ms"] for r in results if r["success"] and r.get("turn_position", 0) == 0 and r["ttft_ms"] is not None]
+    warm_ttfts = [r["ttft_ms"] for r in results if r["success"] and r.get("turn_position", 0) > 0 and r["ttft_ms"] is not None]
+    if cold_ttfts and warm_ttfts:
+        print(f"  TTFT cold(T0) p50/p90/max: {percentile(cold_ttfts, 0.5):.1f} / {percentile(cold_ttfts, 0.9):.1f} / {max(cold_ttfts):.1f} ms | "
+              f"warm(T1+) p50/p90/max: {percentile(warm_ttfts, 0.5):.1f} / {percentile(warm_ttfts, 0.9):.1f} / {max(warm_ttfts):.1f} ms")
     print(f"Prompt tokens min/p50/p90/max: {prompt_vals and min(prompt_vals)} / "
           f"{summary['prompt_tokens_distribution']['p50']:.0f} / "
           f"{summary['prompt_tokens_distribution']['p90']:.0f} / {prompt_vals and max(prompt_vals)}")
     print(f"Tool calls: {tool_calls} ({valid_tool_calls} valid, {valid_tool_pct:.1f}%); reasoning responses: {summary['reasoning_responses']}")
     if isinstance(m_after.get("replicas"), list):
+        before_by_name = {r.get("name"): r for r in (m_before.get("replicas") or []) if isinstance(r, dict)}
         for rep in m_after["replicas"]:
-            print(f"  replica {rep.get('name')}: prompt={rep.get('prompt_tokens_total')} cached={rep.get('cached_tokens_total')} "
+            name = rep.get("name")
+            rb = before_by_name.get(name, {})
+            d = lambda k: float(rep.get(k, 0.0) or 0.0) - float(rb.get(k, 0.0) or 0.0)
+            print(f"  replica {name}: prompt={rep.get('prompt_tokens_total')} cached={rep.get('cached_tokens_total')} "
                   f"gen={rep.get('gen_tokens_total')} accept={rep.get('mean_accept_len', 0):.2f} "
                   f"obs_pre={rep.get('obs_prefill_tok_s')} obs_dec={rep.get('obs_decode_tok_s')} "
                   f"pw={rep.get('prefill_weight')} dw={rep.get('decode_weight')} "
                   f"cpu_rest={rep.get('cpu_block_restores')}/{rep.get('cpu_tail_restores')} "
                   f"disk_rest={rep.get('disk_block_restores')}/{rep.get('disk_tail_restores')}")
+            if "prefill_fwd_s" in rep:
+                pf_s = d("prefill_fwd_s")
+                pf_t = d("prefill_fwd_tokens")
+                pf_rate = (pf_t / pf_s) if pf_s > 0 else 0.0
+                print(f"    phase {name}: pre_fwd={pf_s:.2f}s ({pf_rate:.0f} tok/s, {int(d('prefill_fwd_calls'))}x) "
+                      f"pre_ing={d('prefill_ingest_s'):.2f}s draft={d('draft_s'):.2f}s "
+                      f"ver_fwd={d('verify_fwd_s'):.2f}s ver_post={d('verify_post_s'):.2f}s "
+                      f"({int(d('verify_steps'))}st/{int(d('verify_rows'))}r) plain={d('plain_dec_s'):.2f}s "
+                      f"tail[alloc={d('tail_alloc_s'):.2f} free={d('tail_free_s'):.2f} "
+                      f"d2h={d('tail_d2h_s'):.2f}({int(d('tail_d2h_calls'))}) "
+                      f"h2d={d('tail_h2d_s'):.2f}({int(d('tail_h2d_calls'))})] "
+                      f"tune={d('cublas_tune_s'):.2f}s({int(d('cublas_tune_calls'))}) idle={d('idle_s'):.2f}s")
 
     if args.emit_metrics:
         print(f"METRIC turns_per_min={turns_per_min:.4f}")
@@ -551,6 +572,12 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         print(f"METRIC ttft_p50_ms={summary['ttft_ms']['p50'] or 0.0:.2f}")
         print(f"METRIC ttft_p90_ms={summary['ttft_ms']['p90'] or 0.0:.2f}")
         print(f"METRIC ttft_p99_ms={summary['ttft_ms']['p99'] or 0.0:.2f}")
+        if cold_ttfts:
+            print(f"METRIC ttft_cold_p50_ms={percentile(cold_ttfts, 0.5) or 0.0:.2f}")
+            print(f"METRIC ttft_cold_p90_ms={percentile(cold_ttfts, 0.9) or 0.0:.2f}")
+        if warm_ttfts:
+            print(f"METRIC ttft_warm_p50_ms={percentile(warm_ttfts, 0.5) or 0.0:.2f}")
+            print(f"METRIC ttft_warm_p90_ms={percentile(warm_ttfts, 0.9) or 0.0:.2f}")
         print(f"METRIC cache_hit_pct={cache_hit_pct:.2f}")
         print(f"METRIC turn2_cache_hit_pct={turn2_cache_hit_pct:.2f}")
         print(f"METRIC completion_tokens={completion_total}")
