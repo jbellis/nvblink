@@ -596,7 +596,7 @@ class ReplicaRouter:
             #    beats the fast replicas' drain time (eliminates stragglers).
             slow_ready = [
                 (i, r) for i, r in slow
-                if r.in_flight_reqs < min(11, max(1, int((r.client.ready or {}).get('max_batch') or 24)))
+                if r.in_flight_reqs < min(12, max(1, int((r.client.ready or {}).get('max_batch') or 24)))
                 and r.in_flight_prefill_reqs == 0
             ]
             slow_ready.sort(key=lambda ir: (ir[1].in_flight_reqs, ir[0]))
@@ -611,7 +611,7 @@ class ReplicaRouter:
                         continue
                     if fast and fast_rate > 0.0:
                         est_work = length * (1.0 + length / 524288.0)
-                        est_slow_s = 1.30 * (est_work / prefill_rates[i]) + 12.0
+                        est_slow_s = 1.25 * (est_work / prefill_rates[i]) + 9.5
                         est_fast_s = 1.20 * (fast_backlog + queued_cold - length) / fast_rate
                         cold_start_ok = (r.in_flight_reqs == 0 and length <= min(cap or 12288, 12288) and all(fr.in_flight_prefill_reqs > 0 for _, fr in fast))
                         if est_slow_s > est_fast_s and not cold_start_ok:
