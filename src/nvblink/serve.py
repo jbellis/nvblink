@@ -246,6 +246,28 @@ def block_hashes(tokens):
     return result
 
 
+def _find_system_checkpoint_hash(tokens, hashes):
+    limit = min(len(tokens), 8192)
+    for i in range(limit):
+        if tokens[i] == 200008:
+            pos = ((i + 1) // 32) * 32
+            if 64 <= pos <= len(tokens) - 64 and pos // 32 <= len(hashes):
+                return hashes[pos // 32 - 1]
+            return None
+    return None
+
+
+@dataclass
+class _PendingCold:
+    tokens: list[int]
+    hashes: list[int]
+    max_tokens: int
+    require_max_tokens: bool
+    sys_hash: int | None
+    arrived_ts: float
+    fut: asyncio.Future
+
+
 class ReplicaRouter:
     def __init__(self, endpoints, max_hashes=200000):
         self.endpoints = list(endpoints)
@@ -253,6 +275,8 @@ class ReplicaRouter:
             raise ValueError('Router needs replicas with positive weights')
         self.max_hashes = max_hashes
         self.hash_to_replicas = OrderedDict()
+        self.sys_hash_to_replicas = OrderedDict()
+        self._cold_queue: list[_PendingCold] = []
 
     @property
     def connected(self):
@@ -264,6 +288,15 @@ class ReplicaRouter:
         self.hash_to_replicas.move_to_end(h)
         if len(self.hash_to_replicas) > self.max_hashes:
             self.hash_to_replicas.popitem(last=False)
+
+    def _record_sys_hash(self, h, replica_idx):
+        if h is None:
+            return
+        replicas = self.sys_hash_to_replicas.setdefault(h, set())
+        replicas.add(replica_idx)
+        self.sys_hash_to_replicas.move_to_end(h)
+        if len(self.sys_hash_to_replicas) > 4096:
+            self.sys_hash_to_replicas.popitem(last=False)
 
     def record_completion(self, endpoint, prompt_tokens, prompt_hashes, emitted_tokens):
         if not emitted_tokens:
@@ -312,6 +345,7 @@ class ReplicaRouter:
         self._advance(endpoint, 'decode', now)
         endpoint.in_flight_decode_reqs += 1
         self._recompute_weights(now)
+        self.pump_cold_queue()
 
     def on_decode_done(self, endpoint, completion_tokens, rate=0.0):
         now = time.monotonic()
@@ -324,6 +358,7 @@ class ReplicaRouter:
         if completion_tokens >= 16:
             endpoint.decode_samples += 1
         self._recompute_weights(now)
+        self.pump_cold_queue()
 
     def _obs_rate(self, endpoint, phase, work):
         direct = getattr(endpoint, 'obs_' + phase + '_rate')
@@ -464,21 +499,202 @@ class ReplicaRouter:
             return ttft_s + decode_s + sticky_s + hysteresis_s + kv_s, -m, r.in_flight_reqs, i
 
         best_i, best = min(connected, key=score)
-        uncached = max(32, length - matches[best_i])
+        return self._commit_selection(best_i, tokens, hashes, matches[best_i], max_match, prefill_rates, now)
+
+    def _commit_selection(self, best_i, tokens, hashes, match_len, max_match, prefill_rates, now):
+        best = self.endpoints[best_i]
+        length = len(tokens)
+        uncached = max(32, length - match_len)
         prefill_work = uncached * (1.0 + length / 524288.0)
         if hashes:
             self._record_hash(hashes[-1], best_i)
+            self._record_sys_hash(_find_system_checkpoint_hash(tokens, hashes), best_i)
         if best.sticky_ts > 0.0:
             best.sticky_work *= math.exp(-max(0.0, now - best.sticky_ts) / 180.0)
         best.sticky_ts = now
         best_batch = max(1, int((best.client.ready or {}).get('max_batch') or 24))
-        is_new_resident = not (matches[best_i] >= 256 and matches[best_i] >= max_match * .5)
+        is_new_resident = not (match_len >= 256 and match_len >= max_match * .5)
         best.sticky_work += prefill_work / prefill_rates[best_i] + (1.20 * (24.0 / best_batch) / best.decode_weight if is_new_resident else 0.0)
         best.in_flight_reqs += 1
         best.in_flight_tokens += length
         best.in_flight_prefill_tokens += prefill_work
         self.on_prefill_start(best)
         return best, prefill_work
+
+    def _eligible_for_item(self, item, connected):
+        length = len(item.tokens)
+        elig = [(i, r) for i, r in connected if length < r.client.ready['max_context']]
+        if not elig:
+            return []
+        if item.require_max_tokens:
+            ctx_fit = [(i, r) for i, r in elig if length + item.max_tokens <= r.client.ready['max_context']]
+            if ctx_fit:
+                elig = ctx_fit
+            else:
+                max_ctx = max(r.client.ready['max_context'] for _, r in elig)
+                elig = [(i, r) for i, r in elig if r.client.ready['max_context'] >= max_ctx]
+        need_kv = length + (item.max_tokens if item.require_max_tokens else min(item.max_tokens, 512)) + 64
+        fitting = [(i, r) for i, r in elig if int((r.client.ready or {}).get('gpu_kv_tokens') or 1000000) * .88 >= need_kv]
+        if fitting:
+            return fitting
+        max_kv = max(int((r.client.ready or {}).get('gpu_kv_tokens') or 0) for _, r in elig)
+        return [(i, r) for i, r in elig if int((r.client.ready or {}).get('gpu_kv_tokens') or 0) >= max_kv]
+
+    def pump_cold_queue(self):
+        if not self._cold_queue:
+            return
+        self._cold_queue = [x for x in self._cold_queue if not x.fut.done()]
+        if not self._cold_queue:
+            return
+        connected = [(i, r) for i, r in enumerate(self.endpoints) if r.client.connected]
+        if not connected:
+            for item in self._cold_queue:
+                if not item.fut.done():
+                    item.fut.set_exception(ConnectionError('Engine disconnected'))
+            self._cold_queue.clear()
+            return
+        now = time.monotonic()
+        while self._cold_queue:
+            prefill_rates = self._prefill_rates(connected)
+            fast = [(i, r) for i, r in connected if r.soft_prompt_cap is None]
+            slow = [(i, r) for i, r in connected if r.soft_prompt_cap is not None]
+            fast_rate = sum(prefill_rates[i] for i, _ in fast)
+            fast_backlog = sum(max(0.0, r.in_flight_prefill_tokens) for _, r in fast)
+            queued_cold = sum(len(x.tokens) for x in self._cold_queue)
+            dispatched = False
+
+            # 1. Fast replicas pull LARGEST cold prompts (LPT) whenever backlog < 8K or idle.
+            fast_ready = [
+                (i, r) for i, r in fast
+                if r.in_flight_reqs < max(1, int((r.client.ready or {}).get('max_batch') or 24))
+                and (r.in_flight_prefill_reqs == 0 or r.in_flight_prefill_tokens < 8192.0)
+            ]
+            fast_ready.sort(key=lambda ir: (max(0.0, ir[1].in_flight_prefill_tokens) / prefill_rates[ir[0]], ir[1].in_flight_reqs, ir[0]))
+            for i, r in fast_ready:
+                cands = [idx for idx, it in enumerate(self._cold_queue) if any(ei == i for ei, _ in self._eligible_for_item(it, connected))]
+                if not cands:
+                    continue
+                max_len = max(len(self._cold_queue[idx].tokens) for idx in cands)
+                # LPT with free system-prefix tie-break among prompts near the longest.
+                pick_idx = max(
+                    cands,
+                    key=lambda idx: (
+                        len(self._cold_queue[idx].tokens) + (1792 if (self._cold_queue[idx].sys_hash is not None and i in self.sys_hash_to_replicas.get(self._cold_queue[idx].sys_hash, set()) and len(self._cold_queue[idx].tokens) >= max_len - 2048) else 0),
+                        -self._cold_queue[idx].arrived_ts,
+                    ),
+                )
+                item = self._cold_queue.pop(pick_idx)
+                res = self._commit_selection(i, item.tokens, item.hashes, 0, 0, prefill_rates, now)
+                item.fut.set_result(res)
+                dispatched = True
+                break
+            if dispatched:
+                continue
+
+            # 2. Slow replicas pull one prompt at a time (in_flight_prefill_reqs==0) only when
+            #    estimated finish time (incl. decode-interleave + downstream Turn 1/2 reserve)
+            #    beats the fast replicas' drain time (eliminates stragglers).
+            slow_ready = [
+                (i, r) for i, r in slow
+                if r.in_flight_reqs < min(11, max(1, int((r.client.ready or {}).get('max_batch') or 24)))
+                and r.in_flight_prefill_reqs == 0
+            ]
+            slow_ready.sort(key=lambda ir: (ir[1].in_flight_reqs, ir[0]))
+            for i, r in slow_ready:
+                cap = r.soft_prompt_cap
+                cands = []
+                for idx, it in enumerate(self._cold_queue):
+                    length = len(it.tokens)
+                    if not any(ei == i for ei, _ in self._eligible_for_item(it, connected)):
+                        continue
+                    if fast and cap is not None and length > cap:
+                        continue
+                    if fast and fast_rate > 0.0:
+                        est_work = length * (1.0 + length / 524288.0)
+                        est_slow_s = 1.30 * (est_work / prefill_rates[i]) + 12.0
+                        est_fast_s = 1.20 * (fast_backlog + queued_cold - length) / fast_rate
+                        cold_start_ok = (r.in_flight_reqs == 0 and length <= min(cap or 12288, 12288) and all(fr.in_flight_prefill_reqs > 0 for _, fr in fast))
+                        if est_slow_s > est_fast_s and not cold_start_ok:
+                            continue
+                    cands.append(idx)
+                if not cands:
+                    continue
+                # Pick shortest eligible prompt (with sys-prefix affinity tie-break) so gpu-0,2
+                # builds a healthy 6-8 request decode batch quickly and never traps giant prompts.
+                pick_idx = min(
+                    cands,
+                    key=lambda idx: (
+                        len(self._cold_queue[idx].tokens) - (1792 if (self._cold_queue[idx].sys_hash is not None and i in self.sys_hash_to_replicas.get(self._cold_queue[idx].sys_hash, set())) else 0),
+                        self._cold_queue[idx].arrived_ts,
+                    ),
+                )
+                item = self._cold_queue.pop(pick_idx)
+                res = self._commit_selection(i, item.tokens, item.hashes, 0, 0, prefill_rates, now)
+                item.fut.set_result(res)
+                dispatched = True
+                break
+            if dispatched:
+                continue
+
+            # Progress guarantee: if all connected replicas have zero in-flight prefill, dispatch oldest via select().
+            if all(r.in_flight_prefill_reqs == 0 for _, r in connected):
+                item = self._cold_queue.pop(0)
+                try:
+                    res = self.select(item.tokens, item.hashes, item.max_tokens, require_max_tokens=item.require_max_tokens)
+                    item.fut.set_result(res)
+                except Exception as exc:
+                    item.fut.set_exception(exc)
+                continue
+            break
+
+    async def acquire(self, tokens, hashes, max_tokens=512, require_max_tokens=False, is_closing=None):
+        connected = [(i, r) for i, r in enumerate(self.endpoints)
+                     if r.client.connected and len(tokens) < r.client.ready['max_context']]
+        if not connected:
+            raise ValueError('Prompt exceeds model context length')
+        if len(connected) < 2 or os.environ.get('NVBLINK_DISABLE_PULL_QUEUE') == '1':
+            return self.select(tokens, hashes, max_tokens, require_max_tokens=require_max_tokens)
+        # Warm continuations route immediately to their warm home replica.
+        for k in range(len(hashes) - 1, -1, -1):
+            if (k + 1) * 32 < 256:
+                break
+            if self.hash_to_replicas.get(hashes[k]):
+                return self.select(tokens, hashes, max_tokens, require_max_tokens=require_max_tokens)
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        item = _PendingCold(
+            tokens=tokens,
+            hashes=hashes,
+            max_tokens=max_tokens,
+            require_max_tokens=require_max_tokens,
+            sys_hash=_find_system_checkpoint_hash(tokens, hashes),
+            arrived_ts=time.monotonic(),
+            fut=fut,
+        )
+        self._cold_queue.append(item)
+        self.pump_cold_queue()
+        try:
+            while not fut.done():
+                try:
+                    return await asyncio.wait_for(asyncio.shield(fut), timeout=0.25)
+                except asyncio.TimeoutError:
+                    if is_closing and is_closing():
+                        raise ConnectionResetError('Client disconnected')
+            return fut.result()
+        except BaseException:
+            if item in self._cold_queue:
+                self._cold_queue.remove(item)
+            if fut.done() and not fut.cancelled() and fut.exception() is None:
+                ep, work = fut.result()
+                ep.in_flight_prefill_tokens -= work
+                self._advance(ep, 'prefill', time.monotonic())
+                ep.in_flight_prefill_reqs = max(0, ep.in_flight_prefill_reqs - 1)
+                ep.in_flight_reqs = max(0, ep.in_flight_reqs - 1)
+                ep.in_flight_tokens = max(0, ep.in_flight_tokens - len(tokens))
+            elif not fut.done():
+                fut.cancel()
+            self.pump_cold_queue()
+            raise
 
 
 class MultiReplicaManager:
@@ -650,7 +866,10 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
             if state.router:
                 if not state.router.connected:
                     raise ConnectionError('Engine disconnected')
-                endpoint, uncached = state.router.select(prompt, hashes, maximum, require_max_tokens=(raw_max is not None))
+                endpoint, uncached = await state.router.acquire(
+                    prompt, hashes, maximum, require_max_tokens=(raw_max is not None),
+                    is_closing=lambda: request.transport is None or request.transport.is_closing(),
+                )
                 prefill_pending = True
                 client = endpoint.client
                 params['max_tokens'] = min(maximum, client.ready['max_context'] - len(prompt))
@@ -756,6 +975,7 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
                     state.router.on_decode_done(endpoint, len(emitted_ids))
                 endpoint.in_flight_reqs -= 1
                 endpoint.in_flight_tokens -= len(prompt) + len(emitted_ids)
+                state.router.pump_cold_queue()
             state.active -= 1
 
     app.on_startup.append(startup)

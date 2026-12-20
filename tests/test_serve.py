@@ -67,3 +67,39 @@ def test_router_prefix_and_pressure():
     a.in_flight_reqs = 8
     selected, _ = router.select(tokens, hashes)
     assert selected is b
+
+
+async def test_router_pull_queue_and_cancel():
+    from nvblink.serve import ReplicaEndpoint, ReplicaRouter, block_hashes
+    class Client:
+        connected = True
+        ready = {'max_context': 131072, 'gpu_kv_tokens': 200000, 'max_batch': 24}
+    fast1 = ReplicaEndpoint('gpu-1', Client(), prefill_weight=1.0, decode_weight=1.0, soft_prompt_cap=None)
+    fast2 = ReplicaEndpoint('gpu-3', Client(), prefill_weight=1.0, decode_weight=1.0, soft_prompt_cap=None)
+    slow = ReplicaEndpoint('gpu-0,2', Client(), prefill_weight=0.23, decode_weight=0.50, soft_prompt_cap=22528)
+    router = ReplicaRouter([fast1, fast2, slow])
+    # Fill both fast replicas with large prefills so next cold prompt queues
+    t1 = list(range(10000))
+    t2 = list(range(10000, 20000))
+    ep1, w1 = await router.acquire(t1, block_hashes(t1))
+    ep2, w2 = await router.acquire(t2, block_hashes(t2))
+    assert {ep1.name, ep2.name} == {'gpu-1', 'gpu-3'}
+    # A 30K prompt exceeds slow's cap -> must queue until a fast replica finishes prefill
+    t3 = list(range(30000, 60000))
+    task3 = asyncio.create_task(router.acquire(t3, block_hashes(t3)))
+    await asyncio.sleep(0.01)
+    assert not task3.done()
+    # Finish prefill on ep1 -> ep1 immediately pulls t3
+    ep1.in_flight_prefill_tokens -= w1
+    router.on_prefill_done(ep1, w1, len(t1), 10000.0)
+    ep3, _ = await asyncio.wait_for(task3, timeout=1.0)
+    assert ep3 is ep1
+    # Verify cancellation cleans queued item cleanly
+    t4 = list(range(60000, 90000))
+    task4 = asyncio.create_task(router.acquire(t4, block_hashes(t4)))
+    await asyncio.sleep(0.01)
+    assert not task4.done()
+    task4.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task4
+    assert len(router._cold_queue) == 0
