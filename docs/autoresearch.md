@@ -1,9 +1,10 @@
 # Autoresearch Experiment Record
 
-This document records all **38 experiments** across two optimization campaigns on `nvblink` serving **Muse 1.5 Glimmer 30B + DFlash-2** across a heterogeneous 4-GPU workstation, including detailed postmortems of every unkept experiment and why it didn't work out:
+This document records all **51 experiments** across three optimization campaigns on `nvblink` serving **Muse 1.5 Glimmer 30B + DFlash-2** across a heterogeneous 4-GPU workstation, including detailed postmortems of every unkept experiment and why it didn't work out:
 
 - **Campaign 1 (25 experiments: 12 kept, 12 discarded, 1 crashed)** — kernel, quantization, KV, router, and lossless Zero Entropy Speculative Decoding optimization (`19.34 → 117.21 turns/min`).
-- **Campaign 2 (13 experiments: 5 kept incl. baseline, 8 discarded)** — systematic evaluation of serving, caching, and scheduling ideas audited from Meta's `muse-inference` (`100.35` baseline → **`134.24` peak / `127.70` 4-run median `turns/min`**, median TTFT **`6.64s → 2.12s`**).
+- **Campaign 2 (13 experiments: 5 kept incl. baseline, 8 discarded)** — systematic evaluation of serving, caching, and scheduling ideas audited from Meta's `muse-inference` (`100.35` baseline → `134.24` peak / `127.70` 4-run median `turns/min`, median TTFT `6.64s → 2.12s`).
+- **Campaign 3 (13 experiments: 7 kept incl. baseline, 5 discarded, 1 crashed)** — phase-accounted, oracle-guided systems & kernel optimization (`125.98` 3-run median baseline → **`137.46` 3-run confirmation median / `135.00` 6-run median / `143.81` peak `turns/min` (`56.3s` wall)**, warm Turn-1+ p90 TTFT **`10.59s → 2.61–4.38s`**, single-Blackwell **`65.10 → 71.09 turns/min`**).
 
 ---
 
@@ -163,22 +164,65 @@ After benchmarking Meta's `muse-inference 0.1.0rc5` (`26.05 turns/min` on 2× B5
 
 ---
 
-## Permanent Multi-GPU Topology Comparison (`1c1ee1e`)
+## Campaign 3 — Oracle-Guided Systems & Kernel Autoresearch (`493092f → 6896c92`)
+
+After Campaign 2 concluded at `127.70` 4-run median (`134.24` peak), we consulted two independent code-reading oracles, who challenged the "92–95% of silicon ceiling" estimate and pointed to ~10–15% headroom hidden outside the Blackwell GEMM kernels. We branched an isolated worktree (`autoresearch-c3` from `master 5b006e3`), configured automatic multi-run confirmation (`noisePercent=4.5%`), and started by adding zero-overhead per-replica wall-clock phase accounting (`pre_fwd`, `pre_ing`, `draft`, `ver_fwd`, `ver_post`, `plain_dec`, `tail_alloc`/`free`/`d2h`/`h2d`, `cublas_tune`, `idle`) and cold(T0)/warm(T1+) TTFT breakdown.
+
+### Phase X-Ray Findings on Campaign 3 Baseline (`493092f`, `125.98` 3-run median)
+1. **Hidden `cudaHostAlloc` tail-snapshot stall (`1.7–3.5s` per replica!)**: On cold runs, `kv_cache` allocated pinned host tail buffers lazily via synchronous `cudaHostAlloc`, burning **`1.7–2.4s`** on each Blackwell and **`2.1–3.5s`** on `gpu-0,2` — while the actual `d2h + h2d` DMA transfers cost only **`0.18–0.30s`**!
+2. **One-off cuBLASLt remainder autotuning (`0.35–0.54s`, `32–64×`)**: Packed prefill chunks with non-1024-aligned remainder `M` triggered dozens of live cuBLASLt NVFP4 microbenchmarks that were never reused.
+3. **Turn-0 push-routing makespan variance (`±4.3%`) & warm TTFT inflation (`warm p90 = 10.59s`)**: Immediate push assignment committed all 45 cold prompts at `t=0..0.9s`, routinely leaving `gpu-0,2` as a solo straggler (`idle=0.06–0.22s`) while Blackwells sat idle `1.0–5.4s` at the end.
+4. **Verification, attention, and final-layer compute**: `ver_fwd` (`7–10s`) ran a 2-pass scalar `tanhf` + contended SMEM histogram `top64_kernel` (~`1.5–2.5 ms/launch`); FlashAttention-2 executed redundant 64-FMUL `o *= alpha` rescales on >95% of K/V tiles; and Layer 51 computed `qkvg_proj` (`8704` rows) + global attention + `o_proj` + MLP for all `T` tokens on finishing/packed chunks only to discard `T - num_logits` rows.
+
+### Campaign 3 Complete 13-Run Ledger
+
+| # | Status | Commit | `turns/min` | Wall | Uncached Prefill | Out Tok/s | TTFT p50 | Warm p50 / p90 | Accept | Summary |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 | **KEEP** | `493092f` | **125.98** *(3-run med)* | 64.3s | 17,149/s | 343.8/s | 2.33s | 1.18s / 10.59s | 4.82 | **Phase X-Ray Baseline** (`[124.65, 125.98, 127.34]`): exposed `1.7–3.5s` `tail_alloc`, `0.35–0.54s` `cublas_tune`, and `gpu-0,2` push-routing straggler |
+| 2 | **KEEP** | `7dd41ca` | **131.23** (+4.2%) | 61.8s | 17,920/s | 362.2/s | 2.12s | 1.13s / 9.52s | 4.74 | Startup-preallocated `PinnedSlabPool` (`tail_alloc → 0.00s`) + exact Layer-51 skip on `num_logits==0` + `M % 1024 == 0` cuBLASLt autotune gate (`tune → 0.07s`); `[127.88, 134.59]` |
+| 3 | discard | `30ceeca` | 122.18 (−6.9%) | 66.3s | 16,382/s | 336.6/s | 1.38s | 0.74s / 2.22s | 5.31 | Late-binding pull-based cold-prompt dispatch v1 (`+4s` `gpu-0,2` guard): Blackwells finished at `56.1–57.4s`, `gpu-0,2` straggled to `66.3s` |
+| 4 | **KEEP** | `686cfe9` | **133.99** (+6.4%) | 60.5s | 18,138/s | 373.4/s | 1.69s | 1.13s / 4.29s | 5.37 | **Revisit #3**: Calibrated `gpu-0,2` pull guard (`1.30× + 12s` downstream reserve vs `1.20×` fast drain) + shortest-eligible pull on `gpu-0,2`; `[133.19, 134.78]` (`±0.6%` spread!) |
+| 5 | discard | `314c175` | 123.54 (−7.8%) | 65.6s | 16,764/s | 341.1/s | 1.53s | 0.81s / 3.25s | 5.18 | Loosen `gpu-0,2` pull reserve (`+7.5s`) + warm-continuation bounded slicing (`>2048` deltas) + exact DFlash capture overlap |
+| 6 | crash | `0a902b0` | — | — | — | — | — | — | — | Mixed Forward v2 (fused linear GEMMs + dual attention launches per layer): `DualGpuComm::max_ar_bytes` overflow on `gpu-0,2` (`2112 > 2048`) |
+| 7 | discard | `5717392` | 131.07 med *(−2.2%)* | 61.8s | 17,875/s | 357.9/s | 2.80s | 1.83s / 5.70s | 5.56 | **Revisit #6**: Mixed Forward v2 with `max_ar_bytes` `+mix_pad` fix; 3-run `[134.31, 131.07, 127.73]` |
+| 8 | **KEEP** | `5c79f75` | **136.60** (+8.4%) | 59.3s | 18,506/s | 371.4/s | 1.70s | 1.07s / 3.78s | 5.30 | FlashAttn-2 rescale skip (`rm <= m[row]`) + 16B `float4`/`bf162` split-merge + longest-group-first CTA ordering + `sm_count*4` global splits + zero-copy contiguous DFlash-2 ingest; `[135.94, 137.26]` |
+| 9 | **KEEP** | `8de04ad` | **137.36** (+9.0%) | 59.0s | 18,624/s | 376.4/s | 1.53s | 1.02s / 3.88s | 5.40 | **Revisit #5 (`serve.py` only)**: Midpoint `gpu-0,2` pull reserve (`1.25× + 9.5s`, `<=12` reqs), reclaiming `5–7s` of idle `gpu-0,2` capacity; `[137.71, 137.01]` |
+| 10 | discard | `dd3b1b0` | 135.01 (−1.7%) | 60.0s | 18,316/s | 367.9/s | 1.51s | 1.06s / 3.74s | 5.27 | `BQ=16` native FP8 global prefill FlashAttention-2 (`512` threads, `64 KiB` dynamic SMEM, 0 spills); `[134.08, 135.94]` |
+| 11 | **KEEP** | `f5de8fd` | **137.45** *(peak **141.71**)* | 58.9s *(57.2s)* | 18,658/s *(19,230)* | 370.6/s *(380.9)* | 1.58s | 1.10s / 4.09s | 5.33 | Bit-exact vectorized zero-`tanhf` pigeonhole `logit_softcap_topk64_kernel` (`108 µs` Blackwell) + SMEM-staged `top64_reduce` + one-way rank-0-only DFlash-2 TP=2 `top16`; `[141.71, 136.50, 137.45]`, 29K decode `324.0 tok/s` |
+| 12 | **KEEP** | `6896c92` | **137.46** *(peak **143.81**)* | **58.9s** *(peak **56.3s**)* | **18,591/s** *(peak **19,470**)* | **372.5/s** *(peak **387.0**)* | **1.56s** | **1.04s / 4.19s** | **5.38** | **Extended Layer-51 skip**: zero-copy `[K, V]` slice (`512/8704` of `qkvg_proj`, `q_heads=0` KV store) + logit-row-only `L=51` attention/`o_proj`/MLP/AllReduce for `0 < num_logits <= T/2`; `[137.46, 134.70, 143.81]`, 29K prefill `11,177–11,214 tok/s`, Ada+A4000 `long_swa_boundary` prefill `+4.4%` |
+| 13 | discard | `7deb52d` | 135.33 (−1.6%) | 59.9s | 18,302/s | 369.0/s | 1.63s | 1.07s / 4.15s | 5.32 | Gate NVFP4 cuBLASLt autotune on `N >= 1024` to drop `0.32s` skinny `N=512` tune; `[135.62, 135.04]` |
+
+*(Final 6-run cold-server distribution of `6896c92` across 3 confirmation runs + 3 independent `master` verification runs: `[143.81, 137.46, 135.30, 134.70, 133.94, 133.01]` — **6-run median `135.00 turns/min`**, mean `136.37`, peak **`143.81 turns/min` / `56.32s` wall**, `warm(T1+) TTFT p50/p90 = 0.88–1.11s / 2.61–4.38s`.)*
+
+### Why Unkept Campaign 3 Experiments Didn't Work Out
+
+1. **Runs #3 & #5 — Over-Aggressive `gpu-0,2` Pull Guard (`122.18` / `123.54`)**
+   - Pulling cold prompts lazily as replicas free up immediately balanced both Blackwells to within `1.3s` (`56.1s` / `57.4s`), but `gpu-0,2`'s `+4s` (`#3`) and `+7.5s` (`#5`) downstream reserves underestimated Turn-1/2 work from already-assigned agents, letting `gpu-0,2` pull `103K` uncached tokens and straggle to `65.6–66.3s`. Calibrating the reserve to `1.25× + 9.5s` (`#9`) with shortest-eligible pull (`#4`) doubled `gpu-0,2`'s decode throughput (`58 → 120–146 tok/s`) and aligned all three replicas within `0.1–2.4s` of each other.
+2. **Runs #6 & #7 — Mixed Forward v2 with Dual Attention Launches (`131.07` 3-run median vs `133.99`)**
+   - Splitting attention into two pointer-offset launches per layer successfully fixed Campaign 2 #6's `splits_global=1` serialization on tree rows and cut `gpu-0,2`'s `pre_fwd + ver_fwd` by `~2.5s`. On Blackwell, however, piggybacking verify rows onto a `T=4096` prefill forced `num_logits > 0` (disabling `#2`'s Layer-51 skip, `+1.4s`) and pushed cuBLASLt NVFP4 GEMMs from `M=4096 → 4288` (off the 1024-aligned autotuned tile boundary), adding `+3.5–4.5s` to `pre_fwd` while saving only `2.0–3.5s` in `ver_fwd`.
+3. **Run #10 — `BQ=16` Native FP8 Global Prefill FlashAttention-2 (`135.01` vs `137.36`)**
+   - `BQ=16` (`512` threads, `64 KiB` dynamic SMEM, `0` spills) halved global K/V tile loads while keeping the same 16-warp/SM occupancy as `2× BQ=8`, yet tied `BQ=8` on 29K single-stream prefill (`11,054` vs `11,064 tok/s`) and trailed slightly on 45-agent concurrent serving (`135.01` vs `137.36`). Because Glimmer has only 2 KV heads, global K/V tiles already hit Blackwell's 96 MB L2 at `BQ=8`, so `BQ=16`'s 16-warp `__syncthreads()` and coarser wave quantization outweighed the reduced L2 traffic.
+4. **Run #13 — Skipping NVFP4 Autotune for Skinny `N=512` (`135.33` vs `137.46`)**
+   - Phase X-Ray showed `#12`'s `kv_last_slice` (`M=4096, N=512, K=6656`) added `0.32s` of one-time cuBLASLt autotuning (`tune: 0.07s(4) → 0.39s(5)`). Disabling autotune for `N < 1024` restored `tune=0.07s(4)` but fell back to cuBLASLt's default `results[0]` heuristic, which was `+0.33–0.45s` slower across 140 prefill calls on identical routing (`gpu-1 pre_fwd 44.87s → 45.20s`, `gpu-3 45.96s → 46.41s`) — proving the `0.32s` autotune paid for itself within one trace.
+
+---
+
+## Permanent Multi-GPU Topology Comparison (`6896c92`)
 
 Apples-to-apples comparison on the exact same 45-agent × 3-turn = 135-turn mixed TB2.1 workload (all runs: `0` failed requests, `100.0%` valid tool calls, `0` CPU/disk block restores):
 
 | Topology | GPUs Used | `turns/min` | Wall | Uncached Prefill | Out Tok/s | TTFT p50 / p99 | Cache Hit | Accept | Scaling vs 1× B5000 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`muse-inference 0.1.0rc5` 1× B5000** *(DFlash)* | 1× B5000 | 13.23 | 612.4s | 4,935/s | 37.3/s | — | 6.1% | — | 0.20× |
-| **`muse-inference 0.1.0rc5` 2× B5000** *(sticky proxy)* | 2× B5000 | 26.05 | 310.9s | 9,704/s | 74.7/s | 85.4s / 108.4s | 6.1% | — | 0.40× |
-| **`nvblink` 1× Blackwell TP1** (`--replicas 1`) | 1× B5000 | **65.10** | 124.4s | 8,685/s | 173.6/s | **2.96s** / 109.8s | 66.1% | 5.08 | 1.00× |
-| **`nvblink` Blackwell TP2 + Ada/A4000 TP2** (`1,3\|0,2`, `71ce634`) | 4 GPUs (2 replicas) | **73.26** | 110.6s | 10,389/s | 204.4/s | 15.0s / 88.4s | 63.9% | 6.04 | 1.13× |
-| **`nvblink` 2× Blackwell DP** (`--replicas "1\|3"`) | 2× B5000 | **117.40** | 69.0s | 15,715/s | 328.8/s | **2.10s** / 52.6s | 66.0% | 5.21 | 1.80× |
-| **`nvblink` 4-GPU Hetero Auto** (`1\|3\|0,2`) | **All 4 GPUs (3 replicas)** | **127.70 med** *(peak **134.24**)* | **63.4s** *(peak **60.3s**)* | **17,528/s** *(peak **18,278**)* | **346.4/s** *(peak **370.8**)* | **2.12s** / 48.4s | **65.4%** | **4.83** | **1.96×** *(peak **2.06×**)* |
+| **`muse-inference 0.1.0rc5` 1× B5000** *(DFlash)* | 1× B5000 | 13.23 | 612.4s | 4,935/s | 37.3/s | — | 6.1% | — | 0.19× |
+| **`muse-inference 0.1.0rc5` 2× B5000** *(sticky proxy)* | 2× B5000 | 26.05 | 310.9s | 9,704/s | 74.7/s | 85.4s / 108.4s | 6.1% | — | 0.37× |
+| **`nvblink` 1× Blackwell TP1** (`--replicas 1`) | 1× B5000 | **71.09** | 113.9s | 9,469/s | 195.3/s | **2.76s** / 102.1s | 66.2% | 5.00 | 1.00× |
+| **`nvblink` Blackwell TP2 + Ada/A4000 TP2** (`1,3\|0,2`, `71ce634`) | 4 GPUs (2 replicas) | **73.26** | 110.6s | 10,389/s | 204.4/s | 15.0s / 88.4s | 63.9% | 6.04 | 1.03× |
+| **`nvblink` 2× Blackwell DP** (`--replicas "1\|3"`) | 2× B5000 | **121.94** | 66.4s | 16,350/s | 345.1/s | **1.52s** / 48.7s | 66.0% | 4.54 | 1.72× |
+| **`nvblink` 4-GPU Hetero Auto** (`1\|3\|0,2`) | **All 4 GPUs (3 replicas)** | **135.00 med** *(peak **143.81**)* | **60.0s** *(peak **56.3s**)* | **18,300/s** *(peak **19,470**)* | **371.6/s** *(peak **387.0**)* | **1.55s** / 46.8s | **65.6%** | **5.42** | **1.90×** *(peak **2.02×**)* |
 
 ### Key Takeaways
-1. **Independent DP beats PCIe TP2 for concurrent coding agents (+60%)**: `1|3` (`117.40 turns/min`) vastly outperforms `1,3|0,2` (`73.26 turns/min`) because speculative verification behaves like a narrow prefill whose 104 AllReduces per step add communication tax without doubling aggregate throughput.
-2. **Older heterogeneous cards earn their keep when given the right quantization, verify-row budget, and prompt cap**: Running Meta's QAT INT4-g256 W4A8 natively on Ada + A4000 (`0,2`) with a `64`-row shared verify budget (eliminating `plain_group` overflow starvation), `22.5K` cold-prompt cap, and warm-home stickiness adds **+8.8% median (+14.3% peak)** throughput on top of 2× Blackwell DP (`1.96×` median / `2.06×` peak single Blackwell).
-3. **Never evaluate a single-replica kernel change without checking makespan balance**: On a balanced heterogeneous pool, speeding up only one GPU family can look like a `0%` tie (`#12–#14`) until paired with matching gains or router rebalancing across the remaining replicas (`#4`, `#15`, `#19`, `#21`), and asymmetric router bonuses (`Campaign 2 #12`) can easily turn the slowest replica into a solo straggler.
-4. **Lossless Zero Entropy Speculative Decoding (`arXiv:2612.25280`) is a pure free lunch for stochastic DFlash-2**: Reusing the exact fixed exponential-race randomness inside `selector_kernel` required zero extra drafter passes, remained 100% CUDA-Graph capturable on both FP8 and FP16 KV paths, and lifted stochastic `mean_accept_len` from `5.17 → 6.05` (`+17.1%`) with mathematically exact target sampling.
-5. **Packed prefill + shared system-prompt checkpoints + verify-row budgeting are the highest-ROI serving wins from `muse-inference`**: Together they lifted `nvblink` from `100.35 → 134.24` peak (`127.70` median) `turns/min`, boosted single-Blackwell throughput `+13.8%` (`57.20 → 65.10`), and cut median TTFT **3–5×** across all topologies — whereas mixed prefill+tree-verify (`#6`) lost because `nvblink`'s standalone `T=192` verify is already compute-saturated and split-KV parallelized.
+1. **Independent DP beats PCIe TP2 for concurrent coding agents (+66%)**: `1|3` (`121.94 turns/min`) vastly outperforms `1,3|0,2` (`73.26 turns/min`) because speculative verification behaves like a narrow prefill whose 104 AllReduces per step add communication tax without doubling aggregate throughput.
+2. **Older heterogeneous cards earn their keep when given INT4 W4A8, verify-row budgeting, and pull-based cold dispatch**: Running Meta's QAT INT4-g256 W4A8 natively on Ada + A4000 (`0,2`) with a `64`-row shared verify budget and calibrated shortest-eligible pull dispatch (`1.25× + 9.5s`) adds **+10.7% median (+17.9% peak)** throughput on top of 2× Blackwell DP (`1.90×` median / `2.02×` peak single Blackwell `71.09`).
+3. **Measure wall-clock phases before declaring a silicon ceiling**: Campaign 2 appeared to be at 92–95% of peak until Phase X-Ray exposed `1.7–3.5s` of synchronous `cudaHostAlloc` tail allocations, `0.35–0.54s` of one-off remainder autotuning, and `2–5s` of Turn-0 push-routing imbalance — unlocking another **+7.2% median (+14.2% peak)** on 4 GPUs and **+9.2%** on 1× Blackwell (`65.10 → 71.09 turns/min`).
+4. **Lossless Zero Entropy Speculative Decoding (`arXiv:2612.25280`) + vectorized `topk64` + sparse `L=51` are pure exact wins**: Zero Entropy lifted stochastic `mean_accept_len` `+17.1%` with zero extra drafter passes; vectorized zero-`tanhf` pigeonhole `topk64` hit `108 µs/launch` on Blackwell (`0` exact mismatches across `sm_86/89/120`, lifting 29K decode to `322–324 tok/s`); and zero-copy `[K, V]` slicing + logit-row-only `L=51` eliminated nearly all dead final-layer compute across both intermediate and packed/finishing prefill chunks.
+5. **Packed prefill + shared system-prompt checkpoints + late-binding pull dispatch dominate serving latency**: Together they lifted `nvblink` from `100.35 → 135.00` 6-run median (`143.81` peak) `turns/min`, cut median TTFT **4.3×** (`6.64s → 1.55s`), and slashed warm Turn-1+ p90 TTFT **2.5–4×** (`10.59s → 2.61–4.38s`) — whereas mixed prefill+tree-verify (`C2 #6`, `C3 #7`) consistently lost on Blackwell because standalone `T=192` verify is already compute-saturated, CUDA-graphed, and 1024-aligned with `L=51` skipping intact on pure prefill.
