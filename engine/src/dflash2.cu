@@ -1217,11 +1217,17 @@ void DFlash2Worker::ingest_context_batch(const std::vector<DFlash2IngestItem>& i
     }
     for (size_t off = 0; off < total; off += 256) {
         const int n = int(std::min(size_t(256), total - off));
-        CUDA_CHECK(cudaMemcpyAsync(w.ing_src, src.data() + off, n * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
+        bool contiguous = true;
+        for (int k = 1; k < n; ++k) contiguous &= src[off + k] == src[off] + k;
+        const bf16* fc_in = feats + size_t(src[off]) * 5 * H;
+        if (!contiguous) {
+            CUDA_CHECK(cudaMemcpyAsync(w.ing_src, src.data() + off, n * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
+            gather_capture_feats_kernel<<<n, 256, 0, w.stream>>>(feats, w.ing_feats, w.ing_src);
+            fc_in = w.ing_feats;
+        }
         CUDA_CHECK(cudaMemcpyAsync(w.ing_slot, slots.data() + off, n * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
         CUDA_CHECK(cudaMemcpyAsync(w.ing_pos, pos.data() + off, n * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
-        gather_capture_feats_kernel<<<n, 256, 0, w.stream>>>(feats, w.ing_feats, w.ing_src);
-        launch_nvfp4_linear(w.fc, w.ing_feats, w.ctx, n, scratch, scratch_n, *w.blas, w.stream);
+        launch_nvfp4_linear(w.fc, fc_in, w.ctx, n, scratch, scratch_n, *w.blas, w.stream);
         launch_rmsnorm(w.ctx, w.hn, w.ctx, n, H, config_.rms_norm_eps, false, w.stream);
         for (int l = 0; l < 5; ++l) {
             auto& a = w.layer[l];

@@ -166,6 +166,7 @@ struct GlimmerWorker {
     int32_t* d_positions = nullptr;
     int32_t* d_logit_indices = nullptr;
     AttnGroup* d_attn_groups = nullptr;
+    AttnGroup* d_global_attn_groups = nullptr;
 
     bf16* d_x = nullptr;
     bf16* d_h = nullptr;
@@ -218,6 +219,7 @@ struct GlimmerWorker {
 
     // Pinned host staging for fast H2D/D2H
     AttnGroup* h_pinned_attn_groups = nullptr;
+    AttnGroup* h_pinned_global_attn_groups = nullptr;
     int32_t* h_pinned_i32 = nullptr;
     float* h_pinned_sample_f32 = nullptr;    // [2 * max_logits]: temps, top_ps
     int32_t* h_pinned_sample_i32 = nullptr;  // [max_logits]: top_ks

@@ -137,7 +137,7 @@ void GlimmerWorker::init(
     scratch_bytes += align_up(size_t(max_T) * (2 * qd + 2 * kd) * sizeof(bf16)); // qkvg
     scratch_bytes += align_up(size_t(max_T) * qd * sizeof(__half));              // q
     scratch_bytes += align_up(size_t(max_T) * kd * sizeof(__half)) + align_up(chunk_v_bytes);
-    scratch_bytes += align_up(size_t(max_T) * sizeof(AttnGroup));
+    scratch_bytes += align_up(size_t(max_T) * sizeof(AttnGroup)) * 2;
     scratch_bytes += align_up(size_t(max_T) * qd * sizeof(bf16)) * 2;            // attn_out, gated
     scratch_bytes += align_up(size_t(max_T) * 2 * inter * sizeof(bf16));         // gate_up
     scratch_bytes += align_up(size_t(max_T) * inter * sizeof(bf16));             // mlp_mid
@@ -174,6 +174,7 @@ void GlimmerWorker::init(
     d_chunk_v = scratch_arena.alloc<__half>((chunk_v_bytes + sizeof(__half) - 1) / sizeof(__half));
     if (use_fp8_kv) CUDA_CHECK(cudaMemset(d_chunk_v, 0, chunk_v_bytes));
     d_attn_groups = scratch_arena.alloc<AttnGroup>(max_T);
+    d_global_attn_groups = scratch_arena.alloc<AttnGroup>(max_T);
     d_attn_out = scratch_arena.alloc<bf16>(size_t(max_T) * qd);
     d_gated = scratch_arena.alloc<bf16>(size_t(max_T) * qd);
     d_o_out = scratch_arena.alloc<bf16>(size_t(max_T) * H);
@@ -218,6 +219,7 @@ void GlimmerWorker::init(
 
     // Pinned host staging (3 * max_T + 2 * max_logits ints + sample params)
     CUDA_CHECK(cudaHostAlloc(&h_pinned_attn_groups, size_t(max_T) * sizeof(AttnGroup), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_pinned_global_attn_groups, size_t(max_T) * sizeof(AttnGroup), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_i32, (size_t(max_T) * 3 + max_logits * 2) * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_capture_i32, size_t(max_capture_T) * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_sample_f32, size_t(max_logits) * 2 * sizeof(float), cudaHostAllocDefault));
@@ -281,6 +283,7 @@ void GlimmerWorker::destroy() {
     if (d_local_ring) { cudaFree(d_local_ring); d_local_ring = nullptr; }
     if (d_block_table) { cudaFree(d_block_table); d_block_table = nullptr; }
     if (h_pinned_attn_groups) { cudaFreeHost(h_pinned_attn_groups); h_pinned_attn_groups = nullptr; }
+    if (h_pinned_global_attn_groups) { cudaFreeHost(h_pinned_global_attn_groups); h_pinned_global_attn_groups = nullptr; }
     if (h_pinned_i32) { cudaFreeHost(h_pinned_i32); h_pinned_i32 = nullptr; }
     if (h_pinned_capture_i32) { cudaFreeHost(h_pinned_capture_i32); h_pinned_capture_i32 = nullptr; }
     if (h_pinned_sample_f32) { cudaFreeHost(h_pinned_sample_f32); h_pinned_sample_f32 = nullptr; }
@@ -314,14 +317,24 @@ void GlimmerWorker::sync_block_table_slot(int slot, const std::vector<int32_t>& 
 int GlimmerWorker::choose_attn_splits(int T, int max_kv_len, bool sliding, int group_bq) const {
     const int eff_kv = sliding ? std::min(max_kv_len, kSlidingWindow) : max_kv_len;
     const int base_ctas = ((T + group_bq - 1) / group_bq) * shard.local_kv_heads;
-    if (base_ctas >= sm_count * 2 || eff_kv < 128) {
-        return 1;
-    }
-    const int target_ctas = std::max(sm_count * 2, 64);
-    int splits = (target_ctas + base_ctas - 1) / base_ctas;
+    const bool long_global = !sliding && eff_kv >= 4096;
+    const int target_ctas = std::max(sm_count * (long_global ? 4 : 2), 64);
+    if (base_ctas >= target_ctas || eff_kv < 128) return 1;
+    const int desired = (target_ctas + base_ctas - 1) / base_ctas;
     const int max_by_len = std::max(1, eff_kv / 64);
-    const int max_by_scratch = static_cast<int>(attn_scratch_elems / (size_t(T) * shard.local_q_heads * 130));
-    splits = std::max(1, std::min({splits, max_by_len, max_by_scratch, 64}));
+    const int max_by_scratch = static_cast<int>(attn_scratch_elems / (size_t(T) * shard.local_q_heads * 132));
+    const int limit = std::max(1, std::min({max_by_len, max_by_scratch, 64}));
+    if (long_global) {
+        constexpr int buckets[] = {1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64};
+        int result = 1;
+        for (int bucket : buckets) {
+            if (bucket > limit) break;
+            result = bucket;
+            if (bucket >= desired) break;
+        }
+        return result;
+    }
+    const int splits = std::min(desired, limit);
     for (int bucket = 64; bucket > 1; bucket >>= 1) {
         if (splits >= bucket) return bucket;
     }
@@ -480,6 +493,30 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         groups_ptr = d_attn_groups;
         attn_bq = 8;
     }
+    const AttnGroup* global_groups_ptr = groups_ptr;
+    int num_global_groups = num_attn_groups;
+    if (groups_ptr) {
+        std::copy_n(h_pinned_attn_groups, num_attn_groups, h_pinned_global_attn_groups);
+        std::stable_sort(h_pinned_global_attn_groups, h_pinned_global_attn_groups + num_attn_groups,
+            [&](const AttnGroup& a, const AttnGroup& b) {
+                return req.positions[a.row0 + a.count - 1] > req.positions[b.row0 + b.count - 1];
+            });
+        bool changed = false;
+        for (int i = 0; i < num_attn_groups; ++i)
+            changed |= h_pinned_global_attn_groups[i].row0 != h_pinned_attn_groups[i].row0;
+        if (changed) {
+            CUDA_CHECK(cudaMemcpyAsync(d_global_attn_groups, h_pinned_global_attn_groups, size_t(num_attn_groups) * sizeof(AttnGroup), cudaMemcpyHostToDevice, stream));
+            global_groups_ptr = d_global_attn_groups;
+        }
+    } else if (req.is_tree && T > attn_bq) {
+        num_global_groups = 0;
+        for (int f = 0; f < T; f += attn_bq)
+            h_pinned_global_attn_groups[num_global_groups++] = {f, std::min(attn_bq, T - f)};
+        std::stable_sort(h_pinned_global_attn_groups, h_pinned_global_attn_groups + num_global_groups,
+            [&](const AttnGroup& a, const AttnGroup& b) { return req.tree_prefix_len[a.row0] > req.tree_prefix_len[b.row0]; });
+        CUDA_CHECK(cudaMemcpyAsync(d_global_attn_groups, h_pinned_global_attn_groups, size_t(num_global_groups) * sizeof(AttnGroup), cudaMemcpyHostToDevice, stream));
+        global_groups_ptr = d_global_attn_groups;
+    }
     const int max_kv_len = req.is_tree ? max_tree_prefix + 16 : max_pos + 1;
     const int splits_sliding = choose_attn_splits(T, max_kv_len, true, attn_bq);
     const int splits_global = choose_attn_splits(T, max_kv_len, false, attn_bq);
@@ -609,7 +646,8 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             launch_attention_gqa16(
                 d_q, d_attn_out, d_slots, d_positions, T, q_heads, kv_layer,
                 sliding, cache, layer_chunk, sliding ? splits_sliding : splits_global,
-                d_attn_scratch, stream, attn_bq, layer_tree, groups_ptr, num_attn_groups);
+                d_attn_scratch, stream, attn_bq, layer_tree, sliding ? groups_ptr : global_groups_ptr,
+                sliding ? num_attn_groups : num_global_groups);
 
             if (sliding && layer_chunk.k != nullptr) {
                 if (layer_chunk.num_segs) {

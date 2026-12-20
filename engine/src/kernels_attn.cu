@@ -398,22 +398,23 @@ __global__ void __maxnreg__(128) attn_tensor(
             rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 2));
             float ps = 0.0f;
             if (isfinite(rm)) {
-                const float nm = fmaxf(m[row], rm);
-                const float alpha = l[row] > 0.0f ? exp2f(m[row] - nm) : 0.0f;
-                l[row] *= alpha;
-                #pragma unroll
-                for (int dt = 0; dt < 16; ++dt) {
-                    o[dt][ix] *= alpha;
-                    o[dt][ix + 1] *= alpha;
+                if (rm > m[row]) {
+                    const float alpha = l[row] > 0.0f ? exp2f(m[row] - rm) : 0.0f;
+                    l[row] *= alpha;
+                    #pragma unroll
+                    for (int dt = 0; dt < 16; ++dt) {
+                        o[dt][ix] *= alpha;
+                        o[dt][ix + 1] *= alpha;
+                    }
+                    m[row] = rm;
                 }
                 #pragma unroll
                 for (int h = 0; h < 4; ++h) {
-                    const float p0 = exp2f(s[h][ix] - nm);
-                    const float p1 = exp2f(s[h][ix + 1] - nm);
+                    const float p0 = exp2f(s[h][ix] - m[row]);
+                    const float p1 = exp2f(s[h][ix + 1] - m[row]);
                     p_f16[row][h] = pack_probs_f16(p0, p1);
                     ps += p0 + p1;
                 }
-                m[row] = nm;
             } else {
                 #pragma unroll
                 for (int h = 0; h < 4; ++h) p_f16[row][h] = 0;
@@ -507,22 +508,23 @@ __global__ void __maxnreg__(128) attn_tensor(
                 rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 2));
                 float ps = 0.0f;
                 if (isfinite(rm)) {
-                    const float nm = fmaxf(m[row], rm);
-                    const float alpha = l[row] > 0.0f ? exp2f(m[row] - nm) : 0.0f;
-                    l[row] *= alpha;
-                    #pragma unroll
-                    for (int dt = 0; dt < 16; ++dt) {
-                        o[dt][ix] *= alpha;
-                        o[dt][ix + 1] *= alpha;
+                    if (rm > m[row]) {
+                        const float alpha = l[row] > 0.0f ? exp2f(m[row] - rm) : 0.0f;
+                        l[row] *= alpha;
+                        #pragma unroll
+                        for (int dt = 0; dt < 16; ++dt) {
+                            o[dt][ix] *= alpha;
+                            o[dt][ix + 1] *= alpha;
+                        }
+                        m[row] = rm;
                     }
                     #pragma unroll
                     for (int h = 0; h < 2; ++h) {
-                        const float p0 = exp2f(s[h][ix] - nm);
-                        const float p1 = exp2f(s[h][ix + 1] - nm);
+                        const float p0 = exp2f(s[h][ix] - m[row]);
+                        const float p1 = exp2f(s[h][ix + 1] - m[row]);
                         p_f16[row][h] = pack_probs_f16(p0, p1);
                         ps += p0 + p1;
                     }
-                    m[row] = nm;
                 } else {
                     p_f16[row][0] = 0;
                     p_f16[row][1] = 0;
@@ -558,22 +560,19 @@ __global__ void __maxnreg__(128) attn_tensor(
             if (splits == 1) {
                 #pragma unroll
                 for (int d = 0; d < 16; ++d) {
-                    #pragma unroll
-                    for (int j = 0; j < 2; ++j) {
-                        out[(size_t(t) * qh + h) * 128 + d * 8 + tg * 2 + j] =
-                            __float2bfloat16_rn(l[row] > 0.0f ? o[d][ix + j] / l[row] : 0.0f);
-                    }
+                    *reinterpret_cast<__nv_bfloat162*>(&out[(size_t(t) * qh + h) * 128 + d * 8 + tg * 2]) =
+                        __floats2bfloat162_rn(l[row] > 0.0f ? o[d][ix] / l[row] : 0.0f,
+                                             l[row] > 0.0f ? o[d][ix + 1] / l[row] : 0.0f);
                 }
             } else {
-                float* dst = scratch + ((size_t(t) * qh + h) * splits + sp) * 130;
+                float* dst = scratch + ((size_t(t) * qh + h) * splits + sp) * 132;
                 if (tg == 0) {
                     dst[0] = m[row] * 0.6931471805599453f;
                     dst[1] = l[row];
                 }
                 #pragma unroll
                 for (int d = 0; d < 16; ++d) {
-                    #pragma unroll
-                    for (int j = 0; j < 2; ++j) dst[2 + d * 8 + tg * 2 + j] = o[d][ix + j];
+                    *reinterpret_cast<float2*>(&dst[4 + d * 8 + tg * 2]) = make_float2(o[d][ix], o[d][ix + 1]);
                 }
             }
         }
@@ -1047,15 +1046,17 @@ __global__ void __maxnreg__(128) attn_tensor_fp8_kv(
             rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, 2));
             float ps = 0.0f;
             if (isfinite(rm)) {
-                const float nm = fmaxf(m[row], rm);
-                const float alpha = l[row] > 0.0f ? exp2f(m[row] - nm) : 0.0f;
-                const float shift = nm - 8.0f;
-                l[row] *= alpha;
-                #pragma unroll
-                for (int dt = 0; dt < 16; ++dt) {
-                    o[dt][ix] *= alpha;
-                    o[dt][ix + 1] *= alpha;
+                if (rm > m[row]) {
+                    const float alpha = l[row] > 0.0f ? exp2f(m[row] - rm) : 0.0f;
+                    l[row] *= alpha;
+                    #pragma unroll
+                    for (int dt = 0; dt < 16; ++dt) {
+                        o[dt][ix] *= alpha;
+                        o[dt][ix + 1] *= alpha;
+                    }
+                    m[row] = rm;
                 }
+                const float shift = m[row] - 8.0f;
                 #pragma unroll
                 for (int kt = 0; kt < 2; ++kt) {
                     const int h = kt * 4;
@@ -1073,7 +1074,6 @@ __global__ void __maxnreg__(128) attn_tensor_fp8_kv(
                     p8[kt][row + 2] = uint32_t(f32x2_to_e4m3x2(p20, p21))
                                     | (uint32_t(f32x2_to_e4m3x2(p30, p31)) << 16);
                 }
-                m[row] = nm;
             }
             ps += __shfl_xor_sync(0xffffffffu, ps, 1);
             ps += __shfl_xor_sync(0xffffffffu, ps, 2);
@@ -1169,15 +1169,17 @@ __global__ void __maxnreg__(128) attn_tensor_fp8_kv(
                 rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, 2));
                 float ps = 0.0f;
                 if (isfinite(rm)) {
-                    const float nm = fmaxf(m[row], rm);
-                    const float alpha = l[row] > 0.0f ? exp2f(m[row] - nm) : 0.0f;
-                    const float shift = nm - 8.0f;
-                    l[row] *= alpha;
-                    #pragma unroll
-                    for (int dt = 0; dt < 16; ++dt) {
-                        o[dt][ix] *= alpha;
-                        o[dt][ix + 1] *= alpha;
+                    if (rm > m[row]) {
+                        const float alpha = l[row] > 0.0f ? exp2f(m[row] - rm) : 0.0f;
+                        l[row] *= alpha;
+                        #pragma unroll
+                        for (int dt = 0; dt < 16; ++dt) {
+                            o[dt][ix] *= alpha;
+                            o[dt][ix + 1] *= alpha;
+                        }
+                        m[row] = rm;
                     }
+                    const float shift = m[row] - 8.0f;
                     const float p00 = exp2f(s[0][ix] - shift);
                     const float p01 = exp2f(s[0][ix + 1] - shift);
                     const float p10 = exp2f(s[1][ix] - shift);
@@ -1186,7 +1188,6 @@ __global__ void __maxnreg__(128) attn_tensor_fp8_kv(
                     p8[row] = uint32_t(f32x2_to_e4m3x2(p00, p01))
                             | (uint32_t(f32x2_to_e4m3x2(p10, p11)) << 16);
                     p8[row + 2] = 0;
-                    m[row] = nm;
                 }
                 ps += __shfl_xor_sync(0xffffffffu, ps, 1);
                 ps += __shfl_xor_sync(0xffffffffu, ps, 2);
@@ -1218,22 +1219,19 @@ __global__ void __maxnreg__(128) attn_tensor_fp8_kv(
             if (splits == 1) {
                 #pragma unroll
                 for (int d = 0; d < 16; ++d) {
-                    #pragma unroll
-                    for (int j = 0; j < 2; ++j) {
-                        out[(size_t(t) * qh + h) * 128 + d * 8 + tg * 2 + j] =
-                            __float2bfloat16_rn(l[row] > 0.0f ? o[d][ix + j] / l[row] : 0.0f);
-                    }
+                    *reinterpret_cast<__nv_bfloat162*>(&out[(size_t(t) * qh + h) * 128 + d * 8 + tg * 2]) =
+                        __floats2bfloat162_rn(l[row] > 0.0f ? o[d][ix] / l[row] : 0.0f,
+                                             l[row] > 0.0f ? o[d][ix + 1] / l[row] : 0.0f);
                 }
             } else {
-                float* dst = scratch + ((size_t(t) * qh + h) * splits + sp) * 130;
+                float* dst = scratch + ((size_t(t) * qh + h) * splits + sp) * 132;
                 if (tg == 0) {
                     dst[0] = m[row] * 0.6931471805599453f;
                     dst[1] = l[row];
                 }
                 #pragma unroll
                 for (int d = 0; d < 16; ++d) {
-                    #pragma unroll
-                    for (int j = 0; j < 2; ++j) dst[2 + d * 8 + tg * 2 + j] = o[d][ix + j];
+                    *reinterpret_cast<float2*>(&dst[4 + d * 8 + tg * 2]) = make_float2(o[d][ix], o[d][ix + 1]);
                 }
             }
         }
@@ -1305,7 +1303,7 @@ __global__ void attn_merge_kernel(
     float l = 0.0f;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int sp = 0; sp < splits; ++sp) {
-        const float* src = scratch + ((size_t(t) * qh + h) * splits + sp) * 130;
+        const float* src = scratch + ((size_t(t) * qh + h) * splits + sp) * 132;
         const float sm = src[0];
         const float sl = src[1];
         if (sl == 0.0f) continue;
@@ -1313,18 +1311,17 @@ __global__ void attn_merge_kernel(
         const float a = expf(m - nm);
         const float b = expf(sm - nm);
         l = l * a + sl * b;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            acc[j] = acc[j] * a + src[2 + lane * 4 + j] * b;
-        }
+        const float4 v = *reinterpret_cast<const float4*>(src + 4 + lane * 4);
+        acc[0] = acc[0] * a + v.x * b;
+        acc[1] = acc[1] * a + v.y * b;
+        acc[2] = acc[2] * a + v.z * b;
+        acc[3] = acc[3] * a + v.w * b;
         m = nm;
     }
     const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
     bf16* dst = out + (size_t(t) * qh + h) * kHeadDim + lane * 4;
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        dst[j] = __float2bfloat16_rn(acc[j] * inv_l);
-    }
+    *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(acc[0] * inv_l, acc[1] * inv_l);
+    *reinterpret_cast<__nv_bfloat162*>(dst + 2) = __floats2bfloat162_rn(acc[2] * inv_l, acc[3] * inv_l);
 }
 
 } // namespace
@@ -1385,7 +1382,7 @@ void launch_commit_sliding_chunk_to_ring(
 }
 
 size_t attention_scratch_elements(int T, int q_heads, int num_splits) {
-    return size_t(T) * q_heads * num_splits * 130;
+    return size_t(T) * q_heads * num_splits * 132;
 }
 
 namespace {
