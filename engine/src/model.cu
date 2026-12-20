@@ -599,6 +599,12 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 d_qkvg, d_q, d_slots, d_positions, T, q_heads, kv_heads, kv_layer,
                 sliding, cfg.layer_rope_theta[i], cfg.rms_norm_eps, cfg.qk_scale_factor,
                 cache, layer_chunk, stream, layer_tree);
+            // Final global layer with no logits/trace/capture: K/V are now stored, remaining ops are dead.
+            if (num_logits == 0 && !trace_on && !sliding &&
+                i == cfg.num_hidden_layers - 1 &&
+                i > kDFlashCaptureLayers[kDFlashNumCaptureLayers - 1]) {
+                break;
+            }
 
             launch_attention_gqa16(
                 d_q, d_attn_out, d_slots, d_positions, T, q_heads, kv_layer,

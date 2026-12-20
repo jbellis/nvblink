@@ -16,6 +16,7 @@
 #include <deque>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -249,6 +250,85 @@ int run_serve_daemon(const ServeConfig& sc) {
     cfg.max_cpu_blocks=capacity_bytes(sc.cpu_kv_gb)/total_block; cfg.max_cpu_tail_slots=static_cast<size_t>(sc.cpu_tail_slots);
     if(!sc.disk_kv_dir.empty()) { cfg.max_disk_blocks=capacity_bytes(sc.disk_kv_gb)/total_block; cfg.max_disk_tail_slots=static_cast<size_t>(sc.disk_tail_slots); }
     else if(sc.disk_kv_gb>0 || sc.disk_tail_slots>0) throw std::invalid_argument("disk KV directory is required");
+    struct PinnedSlabPool {
+        struct Bucket {
+            size_t slab_bytes = 0;
+            std::vector<char*> arenas;
+            std::vector<std::pair<char*, char*>> ranges;
+            std::vector<void*> free_list;
+            void init(size_t bytes, size_t count) {
+                slab_bytes = bytes;
+                if (!bytes || !count) return;
+                free_list.reserve(count);
+                constexpr size_t kChunk = 16;
+                for (size_t done = 0; done < count; ) {
+                    const size_t n = std::min(kChunk, count - done);
+                    void* raw = nullptr;
+                    if (cudaHostAlloc(&raw, bytes * n, cudaHostAllocPortable) != cudaSuccess || !raw) break;
+                    char* base = static_cast<char*>(raw);
+                    arenas.push_back(base);
+                    ranges.emplace_back(base, base + bytes * n);
+                    for (size_t i = n; i > 0; --i) free_list.push_back(base + (i - 1) * bytes);
+                    done += n;
+                }
+            }
+            bool owns(void* p) const {
+                for (auto [lo, hi] : ranges) if (p >= lo && p < hi) return true;
+                return false;
+            }
+            void destroy() {
+                for (char* a : arenas) cudaFreeHost(a);
+                arenas.clear(); ranges.clear(); free_list.clear();
+            }
+        };
+        Bucket tails, blocks;
+        std::mutex mu;
+        double alloc_s = 0.0, free_s = 0.0;
+        void init(size_t tb, size_t n_tails, size_t bb, size_t n_blocks) {
+            tails.init(tb, n_tails);
+            blocks.init(bb, n_blocks);
+        }
+        ~PinnedSlabPool() { tails.destroy(); blocks.destroy(); }
+        void* alloc(size_t n) {
+            auto t0 = Clock::now();
+            void* p = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (n == tails.slab_bytes && !tails.free_list.empty()) {
+                    p = tails.free_list.back(); tails.free_list.pop_back();
+                    alloc_s += seconds(t0, Clock::now());
+                    return p;
+                }
+                if (n == blocks.slab_bytes && !blocks.free_list.empty()) {
+                    p = blocks.free_list.back(); blocks.free_list.pop_back();
+                    alloc_s += seconds(t0, Clock::now());
+                    return p;
+                }
+            }
+            CUDA_CHECK(cudaHostAlloc(&p, n, cudaHostAllocPortable));
+            std::lock_guard<std::mutex> lk(mu);
+            alloc_s += seconds(t0, Clock::now());
+            return p;
+        }
+        void free(void* p) {
+            if (!p) return;
+            auto t0 = Clock::now();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (tails.owns(p)) { tails.free_list.push_back(p); free_s += seconds(t0, Clock::now()); return; }
+                if (blocks.owns(p)) { blocks.free_list.push_back(p); free_s += seconds(t0, Clock::now()); return; }
+            }
+            CUDA_CHECK(cudaFreeHost(p));
+            std::lock_guard<std::mutex> lk(mu);
+            free_s += seconds(t0, Clock::now());
+        }
+        std::pair<double, double> timings() {
+            std::lock_guard<std::mutex> lk(mu);
+            return {alloc_s, free_s};
+        }
+    } host_pool;
+    host_pool.init(total_tail, cfg.max_cpu_tail_slots ? cfg.max_cpu_tail_slots + 4 : 0,
+                   total_block, cfg.max_cpu_tail_slots ? cfg.max_cpu_tail_slots + 32 : 0);
     std::unique_ptr<DiskKvStore> disk;
     if(cfg.max_disk_blocks || cfg.max_disk_tail_slots) disk=std::make_unique<DiskKvStore>(sc.disk_kv_dir,total_block,cfg.max_disk_blocks,total_tail,cfg.max_disk_tail_slots);
     struct PhaseStats {
@@ -257,15 +337,15 @@ int run_serve_daemon(const ServeConfig& sc) {
         double draft_s = 0, verify_fwd_s = 0, verify_post_s = 0;
         uint64_t verify_steps = 0, verify_rows = 0;
         double plain_dec_s = 0; uint64_t plain_dec_steps = 0;
-        double tail_alloc_s = 0, tail_free_s = 0, tail_d2h_s = 0, tail_h2d_s = 0;
+        double tail_d2h_s = 0, tail_h2d_s = 0;
         uint64_t tail_d2h_calls = 0, tail_h2d_calls = 0;
         double idle_s = 0;
         bool has_work = false;
         Clock::time_point first_work{}, last_work{};
     } ph;
     KvTransferOps op;
-    op.alloc_host=[&](size_t n)->void* { auto t0=Clock::now(); void* p=nullptr; CUDA_CHECK(cudaHostAlloc(&p,n,cudaHostAllocPortable)); ph.tail_alloc_s+=seconds(t0,Clock::now()); return p; };
-    op.free_host=[&](void* p){ if(p){ auto t0=Clock::now(); CUDA_CHECK(cudaFreeHost(p)); ph.tail_free_s+=seconds(t0,Clock::now()); } };
+    op.alloc_host=[&](size_t n)->void* { return host_pool.alloc(n); };
+    op.free_host=[&](void* p){ host_pool.free(p); };
     op.block_d2h=[&](int b,void* p){x.block_d2h(b,p);}; op.block_h2d=[&](int b,const void* p){x.block_h2d(b,p);}; op.block_d2d=[&](int d,int s){x.block_d2d(d,s);};
     op.blocks_d2h_batch=[&](const auto& jobs){x.batch_d2h(jobs);}; op.blocks_h2d_batch=[&](const auto& jobs){x.batch_h2d(jobs);};
     op.block_partial_d2d=[&](int d,int s,int n){x.partial(d,s,nullptr,n);}; op.block_partial_h2d=[&](int d,const void* p,int n){x.partial(d,0,p,n);};
@@ -296,7 +376,7 @@ int run_serve_daemon(const ServeConfig& sc) {
             if(c.type==IpcCommandType::Shutdown){shutdown=true;break;}
             if(c.type==IpcCommandType::ClientDisconnected){for(auto& r:active)release(r,false);active.clear();waiting.clear();preempted.clear();continue;}
             if(c.type==IpcCommandType::Cancel){for(auto* q:{&waiting,&preempted})for(auto it=q->begin();it!=q->end();)if((*it)->cmd.id==c.id){done(*it,"cancelled");it=q->erase(it);}else ++it; for(size_t i=0;i<active.size();)if(active[i]->cmd.id==c.id){auto r=active[i];release(r,false);done(r,"cancelled");active.erase(active.begin()+i);}else ++i;continue;}
-            if(c.type==IpcCommandType::Stats){auto s=kv.stats();IpcStatsPayload p;for(auto& r:active)(r->decoding?p.active_decode:p.active_prefill)++;p.waiting=int(waiting.size()+preempted.size());p.gpu_blocks_active=s.gpu_blocks_active;p.gpu_blocks_cached=s.gpu_blocks_cached;p.gpu_blocks_free=s.gpu_blocks_free;p.gpu_blocks_total=s.gpu_blocks_total;p.cpu_blocks_cached=s.cpu_blocks_cached;p.cpu_blocks_max=s.cpu_blocks_max;p.cpu_tails_cached=s.cpu_tails_cached;p.cpu_tails_max=s.cpu_tails_max;p.disk_blocks_cached=s.disk_blocks_cached;p.disk_blocks_max=s.disk_blocks_max;p.disk_tails_cached=s.disk_tails_cached;p.disk_tails_max=s.disk_tails_max;p.disk_block_restores=s.disk_block_restores;p.disk_tail_restores=s.disk_tail_restores;p.disk_evictions=s.disk_evictions;p.prefix_hits=s.prefix_hits;p.prefix_misses=s.prefix_misses;p.cpu_block_restores=s.cpu_block_restores;p.cpu_tail_restores=s.cpu_tail_restores;p.cached_tokens_total=s.total_matched_tokens;p.prompt_tokens_total=s.total_prompt_tokens;p.gen_tokens_total=generated;p.mean_accept_len=verify_steps_total?double(verify_tokens_total)/double(verify_steps_total):1.0;p.prefill_fwd_s=ph.prefill_fwd_s;p.prefill_ingest_s=ph.prefill_ingest_s;p.prefill_fwd_tokens=ph.prefill_fwd_tokens;p.prefill_fwd_calls=ph.prefill_fwd_calls;p.draft_s=ph.draft_s;p.verify_fwd_s=ph.verify_fwd_s;p.verify_post_s=ph.verify_post_s;p.verify_steps=ph.verify_steps;p.verify_rows=ph.verify_rows;p.plain_dec_s=ph.plain_dec_s;p.plain_dec_steps=ph.plain_dec_steps;p.tail_alloc_s=ph.tail_alloc_s;p.tail_free_s=ph.tail_free_s;p.tail_d2h_s=ph.tail_d2h_s;p.tail_h2d_s=ph.tail_h2d_s;p.tail_d2h_calls=ph.tail_d2h_calls;p.tail_h2d_calls=ph.tail_h2d_calls;for(int r=0;r<engine.tp_size();++r){p.cublas_tune_s+=engine.worker(r).cublas.nvfp4_tune_s;p.cublas_tune_calls+=engine.worker(r).cublas.nvfp4_tune_calls;}p.idle_s=ph.idle_s;p.active_span_s=ph.has_work?seconds(ph.first_work,ph.last_work):0.0;ipc.send_stats(p);continue;}
+            if(c.type==IpcCommandType::Stats){auto s=kv.stats();IpcStatsPayload p;for(auto& r:active)(r->decoding?p.active_decode:p.active_prefill)++;p.waiting=int(waiting.size()+preempted.size());p.gpu_blocks_active=s.gpu_blocks_active;p.gpu_blocks_cached=s.gpu_blocks_cached;p.gpu_blocks_free=s.gpu_blocks_free;p.gpu_blocks_total=s.gpu_blocks_total;p.cpu_blocks_cached=s.cpu_blocks_cached;p.cpu_blocks_max=s.cpu_blocks_max;p.cpu_tails_cached=s.cpu_tails_cached;p.cpu_tails_max=s.cpu_tails_max;p.disk_blocks_cached=s.disk_blocks_cached;p.disk_blocks_max=s.disk_blocks_max;p.disk_tails_cached=s.disk_tails_cached;p.disk_tails_max=s.disk_tails_max;p.disk_block_restores=s.disk_block_restores;p.disk_tail_restores=s.disk_tail_restores;p.disk_evictions=s.disk_evictions;p.prefix_hits=s.prefix_hits;p.prefix_misses=s.prefix_misses;p.cpu_block_restores=s.cpu_block_restores;p.cpu_tail_restores=s.cpu_tail_restores;p.cached_tokens_total=s.total_matched_tokens;p.prompt_tokens_total=s.total_prompt_tokens;p.gen_tokens_total=generated;p.mean_accept_len=verify_steps_total?double(verify_tokens_total)/double(verify_steps_total):1.0;p.prefill_fwd_s=ph.prefill_fwd_s;p.prefill_ingest_s=ph.prefill_ingest_s;p.prefill_fwd_tokens=ph.prefill_fwd_tokens;p.prefill_fwd_calls=ph.prefill_fwd_calls;p.draft_s=ph.draft_s;p.verify_fwd_s=ph.verify_fwd_s;p.verify_post_s=ph.verify_post_s;p.verify_steps=ph.verify_steps;p.verify_rows=ph.verify_rows;p.plain_dec_s=ph.plain_dec_s;p.plain_dec_steps=ph.plain_dec_steps;{auto [as,fs]=host_pool.timings();p.tail_alloc_s=as;p.tail_free_s=fs;}p.tail_d2h_s=ph.tail_d2h_s;p.tail_h2d_s=ph.tail_h2d_s;p.tail_d2h_calls=ph.tail_d2h_calls;p.tail_h2d_calls=ph.tail_h2d_calls;for(int r=0;r<engine.tp_size();++r){p.cublas_tune_s+=engine.worker(r).cublas.nvfp4_tune_s;p.cublas_tune_calls+=engine.worker(r).cublas.nvfp4_tune_calls;}p.idle_s=ph.idle_s;p.active_span_s=ph.has_work?seconds(ph.first_work,ph.last_work):0.0;ipc.send_stats(p);continue;}
             if(c.type!=IpcCommandType::Submit)continue;
             bool duplicate=std::any_of(active.begin(),active.end(),[&](auto& r){return r->cmd.id==c.id;})||std::any_of(waiting.begin(),waiting.end(),[&](auto& r){return r->cmd.id==c.id;})||std::any_of(preempted.begin(),preempted.end(),[&](auto& r){return r->cmd.id==c.id;});
             if(!c.parse_error.empty() || duplicate || c.tokens.empty() || c.tokens.size()>=size_t(cfg.max_context) || c.max_tokens<1 || !std::isfinite(c.temperature) || c.temperature<0 || !std::isfinite(c.top_p) || c.top_p<=0 || c.top_p>1 || std::any_of(c.tokens.begin(),c.tokens.end(),[&](int t){return t<0||t>=engine.config().vocab_size;})){ipc.send_error(c.id,c.parse_error.empty()?"invalid request parameters":c.parse_error);continue;}

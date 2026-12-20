@@ -342,7 +342,7 @@ struct CublasLtRunner {
             plan.valid = true;
             cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
             CUDA_CHECK(cudaStreamIsCapturing(s, &cap_status));
-            if (M >= 1024 && cap_status == cudaStreamCaptureStatusNone && returned > 1) {
+            if (M >= 1024 && (M & 1023) == 0 && cap_status == cudaStreamCaptureStatusNone && returned > 1) {
                 const double t_tune0 = now_ms();
                 ++nvfp4_tune_calls;
                 float best_ms = 1e30f;
