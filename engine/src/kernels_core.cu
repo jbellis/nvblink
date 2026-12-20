@@ -254,6 +254,14 @@ void launch_logit_softcap_argmax(const bf16* x,float* v,int32_t* ids,float* out,
 #include "sampling_math.hpp"
 namespace nvb {
 __device__ __forceinline__ bool sample_better(float a,int ai,float b,int bi){return ai>=0 && (bi<0||a>b||(a==b&&ai<bi));}
+__device__ __forceinline__ bool bf16_is_nan(uint16_t u) { return (u & 0x7fffu) > 0x7f80u; }
+__device__ __forceinline__ uint16_t bf16_to_ord(uint16_t u) {
+    if (u == 0x8000u) u = 0;
+    return (u & 0x8000u) ? uint16_t(~u) : uint16_t(u | 0x8000u);
+}
+__device__ __forceinline__ uint16_t ord_to_bf16(uint16_t o) {
+    return (o & 0x8000u) ? uint16_t(o & 0x7fffu) : uint16_t(~o);
+}
 // Exact zero-spill 2-pass histogram top-64 over softcapped logits in [-cap, +cap].
 __global__ void top64_kernel(const bf16* x, float* vals, int32_t* ids, int V, int off, float mul, float cap) {
     constexpr int kBins = 256;
@@ -273,6 +281,101 @@ __global__ void top64_kernel(const bf16* x, float* vals, int32_t* ids, int V, in
     const bf16* row = x + size_t(t) * V;
     const float inv_cap = mul / cap;
     const float bin_scale = 255.0f / (2.0f * cap);
+
+    // A maximum per thread supplies a lower bound on the global 64th element.
+    __shared__ int s_ord[256];
+    __shared__ int fast_threshold;
+    __shared__ int fast_fallback;
+    if (mul > 0.0f && cap > 0.0f && isfinite(inv_cap) && inv_cap > 0.0f && isfinite(cap)) {
+        int local_max = -1;
+        const bool aligned = (reinterpret_cast<uintptr_t>(row) & 15u) == 0 && V >= 8;
+        const int nvec = aligned ? V / 8 : 0;
+        for (int v = tid; v < nvec; v += 256) {
+            uint4 q = reinterpret_cast<const uint4*>(row)[v];
+            uint32_t words[4] = {q.x, q.y, q.z, q.w};
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                uint16_t u = uint16_t(words[k / 2] >> ((k & 1) * 16));
+                if (!bf16_is_nan(u)) local_max = max(local_max, int(bf16_to_ord(u)));
+            }
+        }
+        for (int j = nvec * 8 + tid; j < V; j += 256) {
+            uint16_t u = __bfloat16_as_ushort(row[j]);
+            if (!bf16_is_nan(u)) local_max = max(local_max, int(bf16_to_ord(u)));
+        }
+        s_ord[tid] = local_max;
+        __syncthreads();
+        for (int k = 2; k <= 256; k <<= 1) {
+            for (int d = k >> 1; d; d >>= 1) {
+                int other = tid ^ d;
+                if (other > tid) {
+                    int a = s_ord[tid], b = s_ord[other];
+                    bool descending = (tid & k) == 0;
+                    if ((descending && a < b) || (!descending && a > b)) {
+                        s_ord[tid] = b; s_ord[other] = a;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        if (!tid) {
+            int threshold = max(0, s_ord[63]);
+            float u = __bfloat162float(__ushort_as_bfloat16(ord_to_bf16(uint16_t(threshold)))) * inv_cap;
+            fast_fallback = u <= -6.5f || (isfinite(u) && fabsf(u) < 1.0f && (fabsf(u) < 1.0e-30f || cap < 1.0e-30f / fabsf(u))) || cap < 1.0e-30f;
+            if (u >= 6.5f) {
+                float boundary = 6.5f / inv_cap;
+                if (isfinite(boundary) && boundary <= 3.38953139e38f)
+                    threshold = int(bf16_to_ord(__bfloat16_as_ushort(__float2bfloat16_rd(boundary))));
+            }
+            fast_threshold = threshold;
+            cand_count = 0;
+        }
+        __syncthreads();
+        if (!fast_fallback) {
+            for (int v = tid; v < nvec; v += 256) {
+                uint4 q = reinterpret_cast<const uint4*>(row)[v];
+                uint32_t words[4] = {q.x, q.y, q.z, q.w};
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    uint16_t u = uint16_t(words[k / 2] >> ((k & 1) * 16));
+                    if (!bf16_is_nan(u) && int(bf16_to_ord(u)) >= fast_threshold) {
+                        float z = cap * tanhf(__bfloat162float(__ushort_as_bfloat16(u)) * inv_cap);
+                        uint32_t pos = atomicAdd(&cand_count, 1u);
+                        if (pos < kMaxCand) { cv[pos] = z; ci[pos] = off + v * 8 + k; }
+                    }
+                }
+            }
+            for (int j = nvec * 8 + tid; j < V; j += 256) {
+                uint16_t u = __bfloat16_as_ushort(row[j]);
+                if (!bf16_is_nan(u) && int(bf16_to_ord(u)) >= fast_threshold) {
+                    float z = cap * tanhf(__bfloat162float(row[j]) * inv_cap);
+                    uint32_t pos = atomicAdd(&cand_count, 1u);
+                    if (pos < kMaxCand) { cv[pos] = z; ci[pos] = off + j; }
+                }
+            }
+            __syncthreads();
+            if (cand_count <= kMaxCand) {
+                int p = 64; while (p < int(cand_count)) p <<= 1;
+                for (int i = int(cand_count) + tid; i < p; i += 256) { cv[i] = -INFINITY; ci[i] = -1; }
+                __syncthreads();
+                for (int k = 2; k <= p; k <<= 1) {
+                    for (int d = k >> 1; d; d >>= 1) {
+                        for (int i = tid; i < p; i += 256) {
+                            int j = i ^ d;
+                            if (j > i) {
+                                float a = cv[i], b = cv[j]; int ai = ci[i], bi = ci[j];
+                                bool swap = (i & k) == 0 ? sample_better(b, bi, a, ai) : sample_better(a, ai, b, bi);
+                                if (swap) { cv[i] = b; ci[i] = bi; cv[j] = a; ci[j] = ai; }
+                            }
+                        }
+                        __syncthreads();
+                    }
+                }
+                if (tid < 64) { vals[size_t(t) * 64 + tid] = cv[tid]; ids[size_t(t) * 64 + tid] = ci[tid]; }
+                return;
+            }
+        }
+    }
 
     hist[tid] = 0;
     if (tid == 0) cand_count = 0;

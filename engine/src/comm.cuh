@@ -185,6 +185,9 @@ void launch_argmax_reduce_2gpu(
 void launch_top64_reduce_2gpu(const DualGpuComm& comm, int rank, const float* vals, const int32_t* ids,
                               float* out_vals, int32_t* out_ids, int n, cudaStream_t stream);
 
+void launch_top16_reduce_rank0_2gpu(const DualGpuComm& comm, int rank, const float* vals, const int32_t* ids,
+                                    float* out_vals, int32_t* out_ids, int n, cudaStream_t stream);
+
 // Measures sustained device-memory READ bandwidth (GB/s) of device `dev` with a streaming-load kernel.
 // Used at init to size heterogeneous TP2 splits. Restores the caller's current device.
 float probe_gpu_bandwidth_gbps(int dev);

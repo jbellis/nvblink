@@ -1321,12 +1321,14 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
         const float* vals = w.localvals;
         const int32_t* ids = w.localids;
         if (w.tp == 2) {
-            launch_top64_reduce_2gpu(*comm, w.rank, w.localvals, w.localids, w.globalvals, w.globalids, S, w.stream);
+            launch_top16_reduce_rank0_2gpu(*comm, w.rank, w.localvals, w.localids, w.globalvals, w.globalids, S, w.stream);
             vals = w.globalvals;
             ids = w.globalids;
         }
-        w.blas->gemm_bf16_nt(S, 256, H, w.slots, H, w.hp, H, w.hproj, 256);
-        selector_kernel<<<B, 256, 0, w.stream>>>(w.hproj, w.pred, w.succ, vals, ids, w.req, w.d_out, stride_s);
+        if (w.tp == 1 || w.rank == 0) {
+            w.blas->gemm_bf16_nt(S, 256, H, w.slots, H, w.hp, H, w.hproj, 256);
+            selector_kernel<<<B, 256, 0, w.stream>>>(w.hproj, w.pred, w.succ, vals, ids, w.req, w.d_out, stride_s);
+        }
     };
 
     const bool graphs_enabled = std::getenv("NVBLINK_DISABLE_DRAFT_GRAPHS") == nullptr;
@@ -1354,8 +1356,10 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
         draft_body();
     }
     CUDA_CHECK_LAUNCH();
-    CUDA_CHECK(cudaMemcpyAsync(w.h_out, w.d_out, sizeof(DFlash2DraftResult) * B, cudaMemcpyDeviceToHost, w.stream));
+    if (w.tp == 1 || w.rank == 0)
+        CUDA_CHECK(cudaMemcpyAsync(w.h_out, w.d_out, sizeof(DFlash2DraftResult) * B, cudaMemcpyDeviceToHost, w.stream));
     CUDA_CHECK(cudaStreamSynchronize(w.stream));
-    std::memcpy(results.data(), w.h_out, sizeof(DFlash2DraftResult) * B);
+    if (w.tp == 1 || w.rank == 0)
+        std::memcpy(results.data(), w.h_out, sizeof(DFlash2DraftResult) * B);
 }
 } // namespace nvb

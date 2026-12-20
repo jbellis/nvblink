@@ -178,11 +178,14 @@ __global__ void top64_reduce_kernel(const float* vals,const int32_t* ids,float* 
     for(int i=threadIdx.x;i<n*64;i+=blockDim.x) peer[i]=tree_pack(vals[i],uint32_t(ids[i]));
     __threadfence_system(); __syncthreads();
     if(!threadIdx.x){st_release_sys_u32(pf+flag,seq);while(ld_acquire_sys_u32(lf+flag)<seq){if(use_sleep)__nanosleep(64);}} __syncthreads();
+    __shared__ uint64_t sh_rem[64 * 64];
+    for (int i=threadIdx.x;i<n*64;i+=blockDim.x) sh_rem[i]=local[i];
+    __syncthreads();
     for(int r=threadIdx.x;r<n;r+=blockDim.x) {
         int a=0,b=0;
         for(int k=0;k<64;++k){
             float av=a<64?vals[r*64+a]:-INFINITY; int ai=a<64?ids[r*64+a]:-1;
-            uint64_t z=b<64?local[r*64+b]:0; float bv=b<64?__uint_as_float(uint32_t(z>>32)):-INFINITY; int bi=b<64?int(uint32_t(z)):-1;
+            uint64_t z=b<64?sh_rem[r*64+b]:0; float bv=b<64?__uint_as_float(uint32_t(z>>32)):-INFINITY; int bi=b<64?int(uint32_t(z)):-1;
             bool take=a<64 && (b>=64 || (ai>=0 && (bi<0 || av>bv || (av==bv && ai<bi))));
             out[r*64+k]=take?av:bv; outid[r*64+k]=take?ai:bi; if(take)++a;else ++b;
         }
@@ -194,6 +197,47 @@ __global__ void top64_reduce_kernel(const float* vals,const int32_t* ids,float* 
         st_release_sys_u32(pf+flag,seq+1);
         while(ld_acquire_sys_u32(lf+flag)<seq+1){if(use_sleep)__nanosleep(64);}
         counter[flag]=seq+1;
+    }
+}
+
+__global__ void top16_reduce_rank0_kernel(const float* vals,const int32_t* ids,float* out,int32_t* outid,
+    uint64_t* peer0,uint64_t* peer1,const uint64_t* local0,const uint64_t* local1,
+    uint32_t* pf0,uint32_t* pf1,const uint32_t* lf0,const uint32_t* lf1,uint32_t* counter,int n,int rank,bool use_sleep) {
+    constexpr int flag=DualGpuComm::kMaxChunks-1;
+    __shared__ uint32_t seq;
+    __shared__ uint64_t sh_rem[256 * 16];
+    if (!threadIdx.x) seq=++counter[flag];
+    __syncthreads();
+    auto* peer=(seq&1)?peer1:peer0; const auto* local=(seq&1)?local1:local0;
+    auto* pf=(seq&1)?pf1:pf0; const auto* lf=(seq&1)?lf1:lf0;
+    if (rank == 1) {
+        for(int i=threadIdx.x;i<n*16;i+=blockDim.x) {
+            int j=(i/16)*64+i%16; peer[i]=tree_pack(vals[j],uint32_t(ids[j]));
+        }
+        __threadfence_system(); __syncthreads();
+        if (!threadIdx.x) {
+            st_release_sys_u32(pf+flag,seq);
+            while(ld_acquire_sys_u32(lf+flag)<seq+1) { if(use_sleep) __nanosleep(64); }
+            counter[flag]=seq+1;
+        }
+    } else {
+        if (!threadIdx.x) while(ld_acquire_sys_u32(lf+flag)<seq) { if(use_sleep) __nanosleep(64); }
+        __syncthreads();
+        for(int i=threadIdx.x;i<n*16;i+=blockDim.x) sh_rem[i]=local[i];
+        __syncthreads();
+        for(int r=threadIdx.x;r<n;r+=blockDim.x) {
+            int a=0,b=0;
+            for(int k=0;k<16;++k) {
+                float av=a<16?vals[r*64+a]:-INFINITY; int ai=a<16?ids[r*64+a]:-1;
+                uint64_t z=b<16?sh_rem[r*16+b]:0;
+                float bv=b<16?__uint_as_float(uint32_t(z>>32)):-INFINITY; int bi=b<16?int(uint32_t(z)):-1;
+                bool take=a<16 && (b>=16 || (ai>=0 && (bi<0 || av>bv || (av==bv && ai<bi))));
+                out[r*64+k]=take?av:bv; outid[r*64+k]=take?ai:bi; if(take) ++a; else ++b;
+            }
+            for(int k=16;k<64;++k) { out[r*64+k]=-INFINITY; outid[r*64+k]=-1; }
+        }
+        __syncthreads();
+        if (!threadIdx.x) { __threadfence_system(); st_release_sys_u32(pf+flag,seq+1); counter[flag]=seq+1; }
     }
 }
 
@@ -277,6 +321,15 @@ void launch_top64_reduce_2gpu(const DualGpuComm& c,int rank,const float* v,const
     int p=1-rank;
     for(int base=0;base<n;base+=64){int count=(n-base<64)?n-base:64;
         top64_reduce_kernel<<<1,128,0,stream>>>(v+base*64,id+base*64,out+base*64,outid+base*64,c.scalar_buf[p][0],c.scalar_buf[p][1],c.scalar_buf[rank][0],c.scalar_buf[rank][1],c.recv_flags[p][0],c.recv_flags[p][1],c.recv_flags[rank][0],c.recv_flags[rank][1],c.dev_seq_counter[rank],count,!c.p2p_enabled);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+void launch_top16_reduce_rank0_2gpu(const DualGpuComm& c,int rank,const float* v,const int32_t* id,float* out,int32_t* outid,int n,cudaStream_t stream) {
+    int p=1-rank;
+    for(int base=0;base<n;base+=256) {
+        int count=(n-base<256)?n-base:256;
+        top16_reduce_rank0_kernel<<<1,128,0,stream>>>(v+base*64,id+base*64,out+base*64,outid+base*64,c.scalar_buf[p][0],c.scalar_buf[p][1],c.scalar_buf[rank][0],c.scalar_buf[rank][1],c.recv_flags[p][0],c.recv_flags[p][1],c.recv_flags[rank][0],c.recv_flags[rank][1],c.dev_seq_counter[rank],count,rank,!c.p2p_enabled);
         CUDA_CHECK(cudaGetLastError());
     }
 }
