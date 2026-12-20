@@ -73,6 +73,33 @@ void launch_copy_capture_layer(
     }
 }
 
+// Zero-copy view of the contiguous [K, V] rows [qd .. qd + 2*kd) inside fused qkvg_proj.
+Nvfp4Matrix slice_qkvg_to_kv(const Nvfp4Matrix& qkvg, int qd, int kd) {
+    Nvfp4Matrix kv{};
+    kv.quant = qkvg.quant;
+    kv.N = 2 * kd;
+    kv.K = qkvg.K;
+    kv.weight = qkvg.weight + size_t(qd) * (size_t(qkvg.K) >> 1);
+    kv.num_segments = 2;
+    kv.seg_ends[0] = kd;
+    kv.seg_ends[1] = 2 * kd;
+    if (qkvg.quant == WeightQuant::INT4_G256) {
+        const size_t s_row = size_t(qkvg.K) / 256;
+        kv.scale = qkvg.scale + size_t(qd) * s_row * sizeof(__half);
+        kv.offset = qkvg.offset + size_t(qd) * s_row;
+    } else {
+        kv.scale = qkvg.scale + size_t(qd) * (size_t(qkvg.K) >> 4);
+        if (qkvg.scale_swizzled && (qd % 128 == 0) && ((2 * kd) % 128 == 0)) {
+            const size_t k_tiles = ((size_t(qkvg.K) >> 4) + 3) >> 2;
+            kv.scale_swizzled = qkvg.scale_swizzled + (size_t(qd) >> 7) * k_tiles * 512;
+        }
+        kv.seg_scale2[0] = qkvg.seg_scale2[1];
+        kv.seg_scale2[1] = qkvg.seg_scale2[2];
+        kv.input_scale = qkvg.input_scale;
+    }
+    return kv;
+}
+
 } // namespace
 
 void GlimmerWorker::init(
@@ -132,7 +159,7 @@ void GlimmerWorker::init(
     const size_t chunk_v_bytes = use_fp8_kv ? chunk_v_blks * shard.local_kv_heads * 2048 : size_t(max_T) * kd * sizeof(__half);
     size_t scratch_bytes = 0;
     scratch_bytes += align_up(size_t(max_T) * 4 * sizeof(int32_t));
-    scratch_bytes += align_up(size_t(max_logits) * sizeof(int32_t));
+    scratch_bytes += align_up(size_t(max_logits) * sizeof(int32_t)) * 3;
     scratch_bytes += align_up(size_t(max_T) * H * sizeof(bf16)) * 4;              // x, h, o_out, mlp_out
     scratch_bytes += align_up(size_t(max_T) * (2 * qd + 2 * kd) * sizeof(bf16)); // qkvg
     scratch_bytes += align_up(size_t(max_T) * qd * sizeof(__half));              // q
@@ -166,6 +193,8 @@ void GlimmerWorker::init(
     d_slots = scratch_arena.alloc<int32_t>(max_T);
     d_positions = scratch_arena.alloc<int32_t>(max_T);
     d_logit_indices = scratch_arena.alloc<int32_t>(max_logits);
+    d_logit_slots = scratch_arena.alloc<int32_t>(max_logits);
+    d_logit_positions = scratch_arena.alloc<int32_t>(max_logits);
     d_x = scratch_arena.alloc<bf16>(size_t(max_T) * H);
     d_h = scratch_arena.alloc<bf16>(size_t(max_T) * H);
     d_qkvg = scratch_arena.alloc<bf16>(size_t(max_T) * (2 * qd + 2 * kd));
@@ -217,10 +246,10 @@ void GlimmerWorker::init(
     CUDA_CHECK(cudaMalloc(&d_block_table, bt_bytes));
     CUDA_CHECK(cudaMemset(d_block_table, 0, bt_bytes));
 
-    // Pinned host staging (3 * max_T + 2 * max_logits ints + sample params)
+    // Pinned host staging (3 * max_T + 3 * max_logits ints + sample params)
     CUDA_CHECK(cudaHostAlloc(&h_pinned_attn_groups, size_t(max_T) * sizeof(AttnGroup), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_global_attn_groups, size_t(max_T) * sizeof(AttnGroup), cudaHostAllocDefault));
-    CUDA_CHECK(cudaHostAlloc(&h_pinned_i32, (size_t(max_T) * 3 + max_logits * 2) * sizeof(int32_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_pinned_i32, (size_t(max_T) * 3 + max_logits * 3) * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_capture_i32, size_t(max_capture_T) * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_sample_f32, size_t(max_logits) * 2 * sizeof(float), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_sample_i32, size_t(max_logits) * sizeof(int32_t), cudaHostAllocDefault));
@@ -387,11 +416,13 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         CUDA_CHECK(cudaMemcpyAsync(d_capture_indices, h_pinned_capture_i32, size_t(req.num_capture_rows) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     }
 
-    // Stage token_ids, slots, positions, logit_indices via pinned memory
+    // Stage token_ids, slots, positions, logit_indices (+ gathered logit slots/positions) via pinned memory
     int32_t* p_tok = h_pinned_i32;
     int32_t* p_slt = p_tok + max_T;
     int32_t* p_pos = p_slt + max_T;
     int32_t* p_lidx = p_pos + max_T;
+    int32_t* p_lslt = p_lidx + max_logits;
+    int32_t* p_lpos = p_lslt + max_logits;
 
     std::memcpy(p_tok, req.token_ids, size_t(T) * sizeof(int32_t));
     std::memcpy(p_slt, req.slots, size_t(T) * sizeof(int32_t));
@@ -399,6 +430,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     int max_pos = 0;
     for (int t = 0; t < T; ++t) max_pos = std::max(max_pos, req.positions[t]);
 
+    int max_logit_pos = 0;
     if (num_logits > 0) {
         if (req.logit_indices != nullptr) {
             std::memcpy(p_lidx, req.logit_indices, size_t(num_logits) * sizeof(int32_t));
@@ -407,6 +439,13 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 p_lidx[i] = T - num_logits + i;
             }
         }
+        for (int i = 0; i < num_logits; ++i) {
+            const int idx = p_lidx[i];
+            if (idx < 0 || idx >= T) throw std::invalid_argument("ForwardRequest logit index out of range");
+            p_lslt[i] = req.slots[idx];
+            p_lpos[i] = req.positions[idx];
+            max_logit_pos = std::max(max_logit_pos, p_lpos[i]);
+        }
     }
 
     CUDA_CHECK(cudaMemcpyAsync(d_token_ids, p_tok, size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -414,6 +453,8 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     CUDA_CHECK(cudaMemcpyAsync(d_positions, p_pos, size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     if (num_logits > 0) {
         CUDA_CHECK(cudaMemcpyAsync(d_logit_indices, p_lidx, size_t(num_logits) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_logit_slots, p_lslt, size_t(num_logits) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_logit_positions, p_lpos, size_t(num_logits) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     }
     int max_tree_prefix = 0;
     if (req.is_tree) {
@@ -596,6 +637,24 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     const bool custom_logit_idx = (num_logits != T || req.logit_indices != nullptr);
     const int cap_T = req.capture_dflash_feats ? std::min(T, max_capture_T) : 0;
     const int cap_src_start = T - cap_T;
+    static const bool sparse_last_disabled = []() {
+        const char* v = std::getenv("NVBLINK_DISABLE_SPARSE_LAST_LAYER");
+        return v != nullptr && v[0] == '1';
+    }();
+    const bool trace_on_req = (req.trace && req.trace->enabled);
+    const int last_layer_idx = cfg.num_hidden_layers - 1;
+    const bool sparse_last_layer =
+        !sparse_last_disabled && !trace_on_req && !req.is_tree &&
+        !cfg.is_sliding[last_layer_idx] &&
+        last_layer_idx > kDFlashCaptureLayers[kDFlashNumCaptureLayers - 1] &&
+        weights.layers[last_layer_idx].qkvg_proj.num_segments == 4 &&
+        (num_logits == 0 || (num_logits < T && T >= 32 && num_logits <= T / 2));
+    const Nvfp4Matrix kv_last_slice = sparse_last_layer
+        ? slice_qkvg_to_kv(weights.layers[last_layer_idx].qkvg_proj, qd, kd)
+        : Nvfp4Matrix{};
+    const int splits_last = (sparse_last_layer && num_logits > 0)
+        ? choose_attn_splits(num_logits, max_logit_pos + 1, false, 1)
+        : 1;
 
     const int32_t* out_id_ptr = (sample_mode == 0 && shard.tp_size == 1) ? d_max_id : d_global_id;
 
@@ -608,7 +667,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         }
 
         // 2. 52 Decoder layers
-        const bool trace_on = (req.trace && req.trace->enabled);
+        const bool trace_on = trace_on_req;
         const bool pre0 = !trace_on && nvfp4_can_cublaslt_preamax(weights.layers[0].qkvg_proj, T, dequant_scratch_elems);
         if (pre0) {
             uint32_t* amax_ptr = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, H);
@@ -618,10 +677,59 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             launch_rmsnorm(d_x, weights.layers[0].in_norm, d_h, T, H, cfg.rms_norm_eps, true, stream);
         }
         bool next_qkvg_has_amax = pre0;
+        bool last_layer_gathered = false;
         for (int i = 0; i < cfg.num_hidden_layers; ++i) {
             const LayerWeights& L = weights.layers[i];
             const bool sliding = cfg.is_sliding[i];
             const int kv_layer = sliding ? cfg.local_layer_idx[i] : cfg.global_layer_idx[i];
+
+            // Final global layer with fewer logit rows than T: project & store K/V for all T tokens,
+            // then run Q/G, global attention, o_proj, and MLP ONLY on the num_logits output rows.
+            if (sparse_last_layer && i == last_layer_idx) {
+                if (next_qkvg_has_amax) {
+                    launch_cublaslt_nvfp4_preamax(kv_last_slice, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                } else {
+                    launch_nvfp4_linear(kv_last_slice, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                }
+                TreeVerifySpec empty_tree{};
+                launch_qk_norm_rope_kv_store(
+                    d_qkvg, nullptr, d_slots, d_positions, T, /*q_heads=*/0, kv_heads, kv_layer,
+                    false, 0.0f, cfg.rms_norm_eps, cfg.qk_scale_factor,
+                    cache, SlidingChunkBuffer{}, stream, empty_tree);
+                if (num_logits == 0) {
+                    break;
+                }
+                launch_gather_rows_bf16(d_h, d_logit_indices, d_o_out, num_logits, H, stream);
+                launch_gather_rows_bf16(d_x, d_logit_indices, d_final_h, num_logits, H, stream);
+                CUDA_CHECK(cudaMemcpyAsync(d_x, d_final_h, size_t(num_logits) * H * sizeof(bf16), cudaMemcpyDeviceToDevice, stream));
+
+                launch_nvfp4_linear(L.qkvg_proj, d_o_out, d_qkvg, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                launch_qk_norm_rope_kv_store(
+                    d_qkvg, d_q, d_logit_slots, d_logit_positions, num_logits, q_heads, kv_heads, kv_layer,
+                    false, 0.0f, cfg.rms_norm_eps, cfg.qk_scale_factor,
+                    cache, SlidingChunkBuffer{}, stream, empty_tree);
+                launch_attention_gqa16(
+                    d_q, d_attn_out, d_logit_slots, d_logit_positions, num_logits, q_heads, kv_layer,
+                    false, cache, SlidingChunkBuffer{}, splits_last,
+                    d_attn_scratch, stream, 1, empty_tree, nullptr, 0);
+                launch_attention_gate(d_qkvg, d_attn_out, d_gated, num_logits, qd, kd, stream);
+                launch_nvfp4_linear(L.o_proj, d_gated, d_o_out, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                if (shard.tp_size == 2) {
+                    launch_allreduce_bf16_2gpu(*comm, shard.rank, d_o_out, d_o_out, num_logits * H, stream);
+                }
+                launch_post_norm_res_pre_norm(
+                    d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_h,
+                    num_logits, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream);
+                launch_nvfp4_linear(L.mlp_gate_up, d_h, d_gate_up, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                launch_swiglu(d_gate_up, d_mlp_mid, num_logits, inter, stream);
+                launch_nvfp4_linear(L.mlp_down, d_mlp_mid, d_mlp_out, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                if (shard.tp_size == 2) {
+                    launch_allreduce_bf16_2gpu(*comm, shard.rank, d_mlp_out, d_mlp_out, num_logits * H, stream);
+                }
+                launch_post_norm_res(d_x, d_mlp_out, L.post_ff_norm, num_logits, H, cfg.post_norm_eps, stream);
+                last_layer_gathered = true;
+                break;
+            }
 
             if (next_qkvg_has_amax) {
                 launch_cublaslt_nvfp4_preamax(L.qkvg_proj, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
@@ -708,7 +816,10 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
 
             bool trace_next_norm = false;
             if (!trace_on && i + 1 < cfg.num_hidden_layers) {
-                const bool pre_next = nvfp4_can_cublaslt_preamax(weights.layers[i + 1].qkvg_proj, T, dequant_scratch_elems);
+                const Nvfp4Matrix& next_qkvg = (sparse_last_layer && i + 1 == last_layer_idx)
+                    ? kv_last_slice
+                    : weights.layers[i + 1].qkvg_proj;
+                const bool pre_next = nvfp4_can_cublaslt_preamax(next_qkvg, T, dequant_scratch_elems);
                 uint32_t* next_amax = nullptr;
                 if (pre_next) {
                     next_amax = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, H);
@@ -748,7 +859,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         // 3. Final PLAIN RMSNorm (gain = w, NOT 1+w!)
         if (num_logits > 0) {
         const bf16* norm_in = d_x;
-        if (custom_logit_idx) {
+        if (custom_logit_idx && !last_layer_gathered) {
             launch_gather_rows_bf16(d_x, d_logit_indices, d_h, num_logits, H, stream);
             norm_in = d_h;
         }
@@ -798,7 +909,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     };
 
     const bool graph_eligible = use_cuda_graphs && num_logits > 0 && !req.use_sliding_chunk && !req.num_chunks && !indexed_capture &&
-                                (req.trace == nullptr) && !req.return_top10 &&
+                                !sparse_last_layer && (req.trace == nullptr) && !req.return_top10 &&
                                 (T <= 192) && (sample_mode != 2);
     if (graph_eligible) {
         DecodeGraphKey key{T, num_logits, splits_sliding, splits_global, attn_bq, sample_mode, custom_logit_idx, req.capture_dflash_feats, req.is_tree};

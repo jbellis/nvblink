@@ -165,6 +165,8 @@ struct GlimmerWorker {
     int32_t* d_slots = nullptr;
     int32_t* d_positions = nullptr;
     int32_t* d_logit_indices = nullptr;
+    int32_t* d_logit_slots = nullptr;
+    int32_t* d_logit_positions = nullptr;
     AttnGroup* d_attn_groups = nullptr;
     AttnGroup* d_global_attn_groups = nullptr;
 
