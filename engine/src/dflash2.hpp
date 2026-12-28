@@ -76,6 +76,8 @@ public:
                      bf16* d_dequant_scratch, size_t scratch_elems, DualGpuComm* comm,
                      std::vector<DFlash2DraftResult>& out_results);
     size_t total_bytes() const;
+    double tune_s() const;
+    uint64_t tune_calls() const;
 private:
     struct Impl;
     Impl* impl_ = nullptr;

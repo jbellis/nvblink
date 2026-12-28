@@ -46,7 +46,6 @@ struct CudaTimer {
 struct GemmCacheKey {
     int M, N, K, lda, ldb, ldc;
     bool f32_out;
-    bool tuned;
     bool operator==(const GemmCacheKey& o) const = default;
 };
 
@@ -59,7 +58,6 @@ struct GemmCacheHash {
         h ^= static_cast<size_t>(k.ldb) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= static_cast<size_t>(k.ldc) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= static_cast<size_t>(k.f32_out) * 0x517cc1b727220a95ULL;
-        h ^= static_cast<size_t>(k.tuned) * 0x94d049bb133111ebULL;
         return h;
     }
 };
@@ -71,6 +69,7 @@ struct CachedLtPlan {
     cublasLtMatrixLayout_t c_desc = nullptr;
     cublasLtMatmulAlgo_t algo{};
     bool valid = false;
+    bool tuned = false;
 };
 
 struct Nvfp4LtKey {
@@ -102,6 +101,7 @@ struct CublasLtRunner {
     cudaStream_t stream = nullptr;
     void* workspace = nullptr;
     bool enable_autotune = false;
+    bool owns_resources = false;
     size_t workspace_size = 32 * 1024 * 1024; // 32 MB
     cudaEvent_t ev0 = nullptr;
     cudaEvent_t ev1 = nullptr;
@@ -120,16 +120,34 @@ struct CublasLtRunner {
         CUDA_CHECK(cudaMalloc(&workspace, workspace_size));
         CUDA_CHECK(cudaEventCreate(&ev0));
         CUDA_CHECK(cudaEventCreate(&ev1));
+        owns_resources = true;
     }
 
-    void destroy(int dev) {
-        CUDA_CHECK(cudaSetDevice(dev));
-        for (auto& kv : plan_cache) {
-            if (kv.second.op_desc) cublasLtMatmulDescDestroy(kv.second.op_desc);
-            if (kv.second.a_desc) cublasLtMatrixLayoutDestroy(kv.second.a_desc);
-            if (kv.second.b_desc) cublasLtMatrixLayoutDestroy(kv.second.b_desc);
-            if (kv.second.c_desc) cublasLtMatrixLayoutDestroy(kv.second.c_desc);
-        }
+    // Create a non-owning logical runner with independent plan caches, tuning flag, and counters.
+    void init_shared(const CublasLtRunner& parent) {
+        handle = parent.handle;
+        lt_handle = parent.lt_handle;
+        stream = parent.stream;
+        workspace = parent.workspace;
+        workspace_size = parent.workspace_size;
+        ev0 = parent.ev0;
+        ev1 = parent.ev1;
+        enable_autotune = false;
+        owns_resources = false;
+        nvfp4_tune_s = 0.0;
+        nvfp4_tune_calls = 0;
+    }
+
+    static void destroy_lt_plan(CachedLtPlan& p) {
+        if (p.op_desc) cublasLtMatmulDescDestroy(p.op_desc);
+        if (p.a_desc) cublasLtMatrixLayoutDestroy(p.a_desc);
+        if (p.b_desc) cublasLtMatrixLayoutDestroy(p.b_desc);
+        if (p.c_desc) cublasLtMatrixLayoutDestroy(p.c_desc);
+        p = CachedLtPlan{};
+    }
+
+    void clear_plans() {
+        for (auto& kv : plan_cache) destroy_lt_plan(kv.second);
         plan_cache.clear();
         for (auto& kv : nvfp4_plan_cache) {
             if (kv.second.op_desc) cublasLtMatmulDescDestroy(kv.second.op_desc);
@@ -138,16 +156,24 @@ struct CublasLtRunner {
             if (kv.second.c_desc) cublasLtMatrixLayoutDestroy(kv.second.c_desc);
         }
         nvfp4_plan_cache.clear();
-        if (ev0) cudaEventDestroy(ev0);
-        if (ev1) cudaEventDestroy(ev1);
+    }
+
+    void destroy(int dev) {
+        CUDA_CHECK(cudaSetDevice(dev));
+        clear_plans();
+        if (owns_resources) {
+            if (ev0) cudaEventDestroy(ev0);
+            if (ev1) cudaEventDestroy(ev1);
+            if (workspace) cudaFree(workspace);
+            if (lt_handle) cublasLtDestroy(lt_handle);
+            if (handle) cublasDestroy(handle);
+        }
         ev0 = ev1 = nullptr;
-        if (workspace) cudaFree(workspace);
-        if (lt_handle) cublasLtDestroy(lt_handle);
-        if (handle) cublasDestroy(handle);
         workspace = nullptr;
         lt_handle = nullptr;
         handle = nullptr;
         stream = nullptr;
+        owns_resources = false;
     }
 
     const CachedLtPlan* get_or_tune_plan(
@@ -160,16 +186,22 @@ struct CublasLtRunner {
         float beta,
         bool allow_tune = true) const {
 
-        const bool hot_m = enable_autotune && allow_tune && beta == 0.0f &&
+        const bool eligible = enable_autotune && allow_tune && beta == 0.0f &&
             (M == 4096 || M == 2048 || M == 1024 || M == 512 || M == 256 || M == 192 || M == 176 || M == 128 || M == 64 || M == 32 || M == 24 || M == 16 || M == 8);
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        if (hot_m) cudaStreamIsCapturing(stream, &cap);
-        const bool want_tune = hot_m && cap == cudaStreamCaptureStatusNone;
 
-        GemmCacheKey key{M, N, K, lda_rm, ldb_rm, ldc_rm, f32_out, want_tune};
+        GemmCacheKey key{M, N, K, lda_rm, ldb_rm, ldc_rm, f32_out};
         auto it = plan_cache.find(key);
         if (it != plan_cache.end()) {
-            return it->second.valid ? &it->second : nullptr;
+            if (!eligible || it->second.tuned || !it->second.valid) {
+                return it->second.valid ? &it->second : nullptr;
+            }
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
+            if (cap != cudaStreamCaptureStatusNone) {
+                return &it->second;
+            }
+            destroy_lt_plan(it->second);
+            plan_cache.erase(it);
         }
 
         CachedLtPlan plan{};
@@ -223,9 +255,16 @@ struct CublasLtRunner {
 
         plan.algo = results[0].algo;
         plan.valid = true;
+        plan.tuned = false;
 
         // Autotune hot A=8 decode/tree M shapes (including K=5 M=40) + explicit split-K variants
-        if (want_tune) {
+        bool run_tuner = false;
+        if (eligible) {
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
+            run_tuner = (cap == cudaStreamCaptureStatusNone);
+        }
+        if (run_tuner) {
             const double tune_start = now_ms();
             const int limit = M > 64 ? std::min(returned, 16) : returned;
             std::vector<cublasLtMatmulAlgo_t> candidates;
@@ -293,6 +332,7 @@ struct CublasLtRunner {
             }
             nvfp4_tune_s += (now_ms() - tune_start) * 1e-3;
             ++nvfp4_tune_calls;
+            plan.tuned = true;
         }
 
         auto [ins_it, _] = plan_cache.emplace(key, plan);

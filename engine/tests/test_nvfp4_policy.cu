@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -173,23 +174,86 @@ void gpu_tests() {
     for (auto p : {x,y,ref,scratch}) CUDA_CHECK(cudaFree(p));
     for (auto p : {w.weight,w.scale,w.scale_swizzled}) CUDA_CHECK(cudaFree(p));
     for (int width : {512, 8704}) check_bf16_paths(blas, width);
-    {
-        auto a = alloc<BF>(128 * 256), b = alloc<BF>(256 * 256), c = alloc<BF>(128 * 256);
-        CUDA_CHECK(cudaMemset(a, 0, 128 * 256 * sizeof(BF)));
-        CUDA_CHECK(cudaMemset(b, 0, 256 * 256 * sizeof(BF)));
-        blas.plan_cache.clear();
-        const uint64_t tunes0 = blas.nvfp4_tune_calls;
-        blas.enable_autotune = true;
-        blas.gemm_bf16_nt(128, 256, 256, a, 256, b, 256, c, 256);
-        assert(blas.nvfp4_tune_calls == tunes0 + 1);
-        assert(blas.plan_cache.size() == 1);
-        blas.enable_autotune = false;
-        blas.gemm_bf16_nt(128, 256, 256, a, 256, b, 256, c, 256);
-        assert(blas.nvfp4_tune_calls == tunes0 + 1);
-        assert(blas.plan_cache.size() == 2);
-        for (auto p : {a, b, c}) CUDA_CHECK(cudaFree(p));
-    }
     blas.destroy(0);
+
+    // Test CUDA graph capture reuse of tuned plans, cold capture miss retuning, and init_shared isolation.
+    {
+        cudaStream_t cap_stream = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking));
+        CublasLtRunner target_blas, draft_blas;
+        target_blas.init(0, cap_stream);
+        target_blas.enable_autotune = true;
+        draft_blas.init_shared(target_blas);
+        draft_blas.enable_autotune = false;
+
+        constexpr int M1 = 192, M2 = 128, N1 = 256, K1 = 256;
+        auto a = alloc<BF>(M1 * K1), b = alloc<BF>(N1 * K1), c = alloc<BF>(M1 * N1), c_ref = alloc<BF>(M1 * N1);
+        std::vector<BF> ha(M1 * K1), hb(N1 * K1), hc(M1 * N1), href(M1 * N1);
+        for (int i = 0; i < M1 * K1; ++i) ha[i] = __float2bfloat16(0.25f * float((i % 7) - 3));
+        for (int i = 0; i < N1 * K1; ++i) hb[i] = __float2bfloat16(0.25f * float((i % 5) - 2));
+        CUDA_CHECK(cudaMemcpyAsync(a, ha.data(), ha.size() * sizeof(BF), cudaMemcpyHostToDevice, cap_stream));
+        CUDA_CHECK(cudaMemcpyAsync(b, hb.data(), hb.size() * sizeof(BF), cudaMemcpyHostToDevice, cap_stream));
+        CUDA_CHECK(cudaMemsetAsync(c, 0, M1 * N1 * sizeof(BF), cap_stream));
+        CUDA_CHECK(cudaMemsetAsync(c_ref, 0, M1 * N1 * sizeof(BF), cap_stream));
+
+        // 1. Warm M1=192 uncaptured, then capture and replay: must reuse exact tuned plan without retuning.
+        target_blas.gemm_bf16_nt(M1, N1, K1, a, K1, b, K1, c_ref, N1);
+        assert(target_blas.nvfp4_tune_calls == 1);
+        assert(target_blas.plan_cache.size() == 1);
+        const CachedLtPlan* warmed = target_blas.get_or_tune_plan(M1, N1, K1, K1, K1, N1, false, a, b, c_ref, 0.0f);
+        assert(warmed && warmed->valid && warmed->tuned);
+        const cublasLtMatmulAlgo_t warmed_algo = warmed->algo;
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal));
+        const CachedLtPlan* cap_plan = target_blas.get_or_tune_plan(M1, N1, K1, K1, K1, N1, false, a, b, c, 0.0f);
+        target_blas.gemm_bf16_nt(M1, N1, K1, a, K1, b, K1, c, N1);
+        CUDA_CHECK(cudaStreamEndCapture(cap_stream, &graph));
+        assert(cap_plan == warmed);
+        assert(std::memcmp(&cap_plan->algo, &warmed_algo, sizeof(warmed_algo)) == 0);
+        assert(target_blas.nvfp4_tune_calls == 1);
+        assert(target_blas.plan_cache.size() == 1);
+        CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        CUDA_CHECK(cudaGraphLaunch(exec, cap_stream));
+        CUDA_CHECK(cudaStreamSynchronize(cap_stream));
+        CUDA_CHECK(cudaMemcpy(hc.data(), c, hc.size() * sizeof(BF), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(href.data(), c_ref, href.size() * sizeof(BF), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < hc.size(); ++i)
+            assert(__bfloat162float(hc[i]) == __bfloat162float(href[i]));
+        CUDA_CHECK(cudaGraphExecDestroy(exec));
+
+        // 2. Cold capture miss on hot M2=128 must not tune during capture, then retune on next uncaptured call.
+        CUDA_CHECK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal));
+        const CachedLtPlan* cold_plan = target_blas.get_or_tune_plan(M2, N1, K1, K1, K1, N1, false, a, b, c, 0.0f);
+        target_blas.gemm_bf16_nt(M2, N1, K1, a, K1, b, K1, c, N1);
+        CUDA_CHECK(cudaStreamEndCapture(cap_stream, &graph));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        assert(cold_plan && cold_plan->valid && !cold_plan->tuned);
+        assert(target_blas.nvfp4_tune_calls == 1);
+        target_blas.gemm_bf16_nt(M2, N1, K1, a, K1, b, K1, c, N1);
+        assert(target_blas.nvfp4_tune_calls == 2);
+        const CachedLtPlan* retuned = target_blas.get_or_tune_plan(M2, N1, K1, K1, K1, N1, false, a, b, c, 0.0f);
+        assert(retuned && retuned->valid && retuned->tuned);
+
+        // 3. Draft init_shared view stays isolated from target's tuned plans and counters.
+        draft_blas.gemm_bf16_nt(M1, N1, K1, a, K1, b, K1, c, N1);
+        assert(draft_blas.nvfp4_tune_calls == 0);
+        assert(draft_blas.plan_cache.size() == 1);
+        assert(target_blas.plan_cache.size() == 2);
+        const CachedLtPlan* draft_plan = draft_blas.get_or_tune_plan(M1, N1, K1, K1, K1, N1, false, a, b, c, 0.0f);
+        assert(draft_plan && draft_plan->valid && !draft_plan->tuned && draft_plan != warmed);
+        CUDA_CHECK(cudaStreamSynchronize(cap_stream));
+
+        draft_blas.destroy(0);
+        // Parent runner remains usable after destroying non-owning view.
+        target_blas.gemm_bf16_nt(M1, N1, K1, a, K1, b, K1, c, N1);
+        CUDA_CHECK(cudaStreamSynchronize(cap_stream));
+        target_blas.destroy(0);
+        for (auto p : {a, b, c, c_ref}) CUDA_CHECK(cudaFree(p));
+        CUDA_CHECK(cudaStreamDestroy(cap_stream));
+    }
 }
 
 int main(int argc, char** argv) {

@@ -880,7 +880,7 @@ struct DraftGraphEntry {
 struct DFlash2Worker::Impl {
     Nvfp4Policy draft_policy;
     Nvfp4ProjectionMask draft_mask;
-    bool draft_enable_autotune = false;
+    CublasLtRunner draft_blas;
     struct Layer {
         bf16 *in = nullptr, *post = nullptr, *qn = nullptr, *kn = nullptr;
         bf16 *ab = nullptr, *ak = nullptr, *mb = nullptr, *mk = nullptr;
@@ -1000,6 +1000,8 @@ struct Layout {
 DFlash2Worker::DFlash2Worker() = default;
 DFlash2Worker::~DFlash2Worker() { destroy(); }
 size_t DFlash2Worker::total_bytes() const { return impl_ ? impl_->arena.capacity : 0; }
+double DFlash2Worker::tune_s() const { return impl_ ? impl_->draft_blas.nvfp4_tune_s : 0.0; }
+uint64_t DFlash2Worker::tune_calls() const { return impl_ ? impl_->draft_blas.nvfp4_tune_calls : 0; }
 
 void DFlash2Worker::destroy() {
     if (!impl_) return;
@@ -1009,6 +1011,7 @@ void DFlash2Worker::destroy() {
         if (entry.second.exec) cudaGraphExecDestroy(entry.second.exec);
     }
     w.graphs.clear();
+    w.draft_blas.destroy(w.dev);
     if (w.h_req) cudaFreeHost(w.h_req);
     if (w.h_out) cudaFreeHost(w.h_out);
     w.h_req = nullptr;
@@ -1022,7 +1025,7 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
                          int dev, int max_batch, cudaStream_t stream, CublasLtRunner* blas, bool verbose, Nvfp4Policy draft_policy) {
     destroy();
     config_ = DFlash2Config::load(dir);
-    if (!blas || max_batch <= 0 || target.hidden_size != H || target.vocab_size != config_.vocab_size ||
+    if (!blas || stream != blas->stream || max_batch <= 0 || target.hidden_size != H || target.vocab_size != config_.vocab_size ||
         target.intermediate_size != config_.intermediate_size || shard.tp_size < 1 || shard.tp_size > 2 ||
         shard.rank < 0 || shard.rank >= shard.tp_size || shard.local_inter <= 0 || shard.inter_start < 0 ||
         shard.inter_start + shard.local_inter > config_.intermediate_size || shard.local_vocab < 64 ||
@@ -1043,7 +1046,8 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
     w.vstart = shard.vocab_start;
     w.lv = shard.local_vocab;
     w.stream = stream;
-    w.blas = blas;
+    w.draft_blas.init_shared(*blas);
+    w.blas = &w.draft_blas;
     w.ctx_len.assign(max_batch, 0);
     try {
         CUDA_CHECK(cudaSetDevice(dev));
@@ -1054,7 +1058,7 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
         const bool draft_use_w4a16 = cc_major >= 12 &&
             !(dm.qg_w4a4 && dm.kv_w4a4 && dm.o_w4a4 && dm.ffn_w4a4 && dm.lm_head_w4a4 && dm.fc_w4a4);
         const char* disable_tune = std::getenv("NVBLINK_DISABLE_BF16_AUTOTUNE");
-        w.draft_enable_autotune = draft_use_w4a16 && (!disable_tune || std::strcmp(disable_tune, "1") != 0);
+        w.draft_blas.enable_autotune = draft_use_w4a16 && (!disable_tune || std::strcmp(disable_tune, "1") != 0);
         ShardedSafetensors st(dir);
         auto layout = [&](bool load) {
             Layout a{&w.arena, 0, load, &st, swizzle_nvfp4};
@@ -1151,21 +1155,9 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
     }
 }
 
-namespace {
-struct DraftAutotuneScope {
-    CublasLtRunner* blas;
-    bool prev;
-    DraftAutotuneScope(CublasLtRunner* b, bool enable) : blas(b), prev(b->enable_autotune) {
-        blas->enable_autotune = enable;
-    }
-    ~DraftAutotuneScope() { blas->enable_autotune = prev; }
-};
-} // namespace
-
 void DFlash2Worker::ingest_context(int slot, const bf16* feats, int start, int T, bf16* scratch, size_t scratch_n) {
     if (!impl_) throw std::runtime_error("DFlash2Worker: not initialized");
     auto& w = *impl_;
-    DraftAutotuneScope tune_scope(w.blas, w.draft_enable_autotune);
     if (slot < 0 || slot >= w.max_batch || start < 0 || T < 0 || (T && !feats) || start > INT_MAX - T)
         throw std::invalid_argument("DFlash2Worker: invalid context");
     CUDA_CHECK(cudaSetDevice(w.dev));
@@ -1206,7 +1198,6 @@ void DFlash2Worker::ingest_context_batch(const std::vector<DFlash2IngestItem>& i
                                          bf16* scratch, size_t scratch_n) {
     if (!impl_) throw std::runtime_error("DFlash2Worker: not initialized");
     auto& w = *impl_;
-    DraftAutotuneScope tune_scope(w.blas, w.draft_enable_autotune);
     size_t total = 0;
     for (const auto& x : items) {
         if (x.slot < 0 || x.slot >= w.max_batch || x.start_pos < 0 || x.count < 0 || x.src_row_offset < 0 ||
@@ -1275,7 +1266,6 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
                                 std::vector<DFlash2DraftResult>& results) {
     if (!impl_) throw std::runtime_error("DFlash2Worker: not initialized");
     auto& w = *impl_;
-    DraftAutotuneScope tune_scope(w.blas, w.draft_enable_autotune);
     const int B = int(reqs.size());
     if (B > w.max_batch) throw std::invalid_argument("DFlash2Worker: batch too large");
     if (embed.K != H || embed.N != config_.vocab_size || lm.K != H || lm.N != w.lv || (w.tp == 2 && !comm))
@@ -1366,13 +1356,10 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
         if (entry.exec) {
             CUDA_CHECK(cudaGraphLaunch(entry.exec, w.stream));
         } else if (entry.hits >= 2 && w.graphs.size() <= 96) {
-            const bool prev_tune = w.blas->enable_autotune;
-            w.blas->enable_autotune = false;
             cudaGraph_t graph = nullptr;
             CUDA_CHECK(cudaStreamBeginCapture(w.stream, cudaStreamCaptureModeThreadLocal));
             draft_body();
             CUDA_CHECK(cudaStreamEndCapture(w.stream, &graph));
-            w.blas->enable_autotune = prev_tune;
             CUDA_CHECK(cudaGraphInstantiate(&entry.exec, graph, nullptr, nullptr, 0));
             CUDA_CHECK(cudaGraphDestroy(graph));
             CUDA_CHECK(cudaGraphLaunch(entry.exec, w.stream));

@@ -965,13 +965,10 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             CUDA_CHECK(cudaGraphLaunch(entry.exec, stream));
         } else if (entry.hits >= 2 && decode_graphs.size() <= 128) {
             // Capture on 2nd hit (1st hit warmed cuBLASLt plan cache)
-            bool prev_tune = cublas.enable_autotune;
-            cublas.enable_autotune = false;
             cudaGraph_t graph = nullptr;
             CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
             launch_body();
             CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
-            cublas.enable_autotune = prev_tune;
             CUDA_CHECK(cudaGraphInstantiate(&entry.exec, graph, nullptr, nullptr, 0));
             CUDA_CHECK(cudaGraphDestroy(graph));
             CUDA_CHECK(cudaGraphLaunch(entry.exec, stream));
