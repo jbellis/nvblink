@@ -229,6 +229,8 @@ void print_usage(const char* argv0) {
                  "          [--serve --socket <path> [--cpu-kv-gb F] [--cpu-tail-slots N]\n"
                  "           [--disk-kv-dir P --disk-kv-gb F --disk-tail-slots N]\n"
                  "           [--nvfp4-policy NAME] [--draft-nvfp4-policy NAME]\n"
+                 "           [--prefill-nvfp4-policy NAME] [--verify-nvfp4-policy NAME]\n"
+                 "           [--nvfp4-residual none|o|attn] [--attn-static-scales PATH]\n"
                  "           [--draft-model-dir D] [--speculative none|dflash2] [--dflash-n-draft N] [--dflash-max-verify-rows N]]\n",
                  argv0);
 }
@@ -257,6 +259,14 @@ int main(int argc, char** argv) {
             serve_cfg.model_dir = opts.model_dir;
         } else if (a == "--nvfp4-policy") {
             serve_cfg.target_nvfp4_policy = opts.target_nvfp4_policy = next_arg();
+        } else if (a == "--prefill-nvfp4-policy") {
+            serve_cfg.prefill_nvfp4_policy = opts.prefill_nvfp4_policy = next_arg();
+        } else if (a == "--verify-nvfp4-policy") {
+            serve_cfg.verify_nvfp4_policy = opts.verify_nvfp4_policy = next_arg();
+        } else if (a == "--nvfp4-residual") {
+            serve_cfg.nvfp4_residual_mode = opts.nvfp4_residual_mode = next_arg();
+        } else if (a == "--attn-static-scales") {
+            serve_cfg.attn_static_scales_path = opts.attn_static_scales_path = next_arg();
         } else if (a == "--draft-nvfp4-policy") {
             serve_cfg.draft_nvfp4_policy = opts.draft_nvfp4_policy = next_arg();
         } else if (a == "--draft-model-dir") {

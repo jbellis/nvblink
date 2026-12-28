@@ -343,7 +343,7 @@ struct CublasLtRunner {
                        const uint8_t* x_fp4, const uint8_t* x_sf,
                        const uint8_t* w_fp4, const uint8_t* w_sf,
                        const float* d_alpha, const float* d_beta,
-                       __nv_bfloat16* y_bf16, cudaStream_t s) {
+                       __nv_bfloat16* y_bf16, cudaStream_t s, bool allow_tune = true) {
         const Nvfp4LtKey key{M, N, K};
         auto it = nvfp4_plan_cache.find(key);
         if (it == nvfp4_plan_cache.end()) {
@@ -394,7 +394,7 @@ struct CublasLtRunner {
             plan.valid = true;
             cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
             CUDA_CHECK(cudaStreamIsCapturing(s, &cap_status));
-            if (M >= 1024 && (M & 1023) == 0 && cap_status == cudaStreamCaptureStatusNone && returned > 1) {
+            if (allow_tune && M >= 1024 && (M & 1023) == 0 && cap_status == cudaStreamCaptureStatusNone && returned > 1) {
                 const double t_tune0 = now_ms();
                 ++nvfp4_tune_calls;
                 float best_ms = 1e30f;

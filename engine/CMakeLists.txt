@@ -84,7 +84,7 @@ target_compile_options(test_disk_kv PRIVATE -UNDEBUG)
 target_link_libraries(test_disk_kv PRIVATE Threads::Threads)
 target_link_options(test_disk_kv PRIVATE -Wl,--wrap=open)
 
-add_executable(test_nvfp4_policy tests/test_nvfp4_policy.cu src/kernels_nvfp4.cu src/kernels_int4.cu)
+add_executable(test_nvfp4_policy tests/test_nvfp4_policy.cu src/kernels_core.cu src/kernels_nvfp4.cu src/kernels_int4.cu)
 target_include_directories(test_nvfp4_policy PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_options(test_nvfp4_policy PRIVATE -UNDEBUG)
 target_link_libraries(test_nvfp4_policy PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::cuda_driver)

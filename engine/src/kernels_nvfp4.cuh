@@ -36,6 +36,36 @@ Nvfp4ProjectionMask nvfp4_policy_mask(Nvfp4Policy policy);
 Nvfp4Policy resolve_nvfp4_policy(const std::string& cli_value, const char* env_var, bool is_draft = false);
 
 
+enum class Nvfp4ResidualMode : uint8_t { None, OProj, Attn };
+Nvfp4ResidualMode parse_nvfp4_residual_mode(const std::string& name);
+Nvfp4ResidualMode resolve_nvfp4_residual_mode(const std::string& cli);
+const char* nvfp4_residual_mode_name(Nvfp4ResidualMode mode);
+Nvfp4Policy resolve_phase_policy(const std::string& cli, const char* key, Nvfp4Policy fallback);
+bool nvfp4_static_scale(const Nvfp4Matrix& w);
+bool nvfp4_can_cublaslt_residual(const Nvfp4Matrix& w, int M, size_t elems, bool allow, bool two);
+struct ResidualOptions {
+    float scale = 4.0f;
+    bool two_gemm = false;
+    bool auto_strategy = true; // Auto: stacked [2M,K] for M<=512 (weight-BW bound), two-GEMM beta=1 for M>512 (compute bound)
+    __host__ __device__ bool use_two_gemm(int M) const {
+        return auto_strategy ? (M > 512) : two_gemm;
+    }
+};
+void launch_cublaslt_nvfp4_residual(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bfloat16* y,
+    int M, __nv_bfloat16* scratch, size_t elems, CublasLtRunner& blas, cudaStream_t stream,
+    __nv_bfloat16* stack, ResidualOptions opt, bool preamax);
+void launch_attention_gate_nvfp4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* qkvg,
+    const __nv_bfloat16* attn, __nv_bfloat16* y, int M, int kd, __nv_bfloat16* scratch,
+    size_t elems, CublasLtRunner& blas, cudaStream_t stream, __nv_bfloat16* stack,
+    ResidualOptions opt, bool residual);
+void launch_cublaslt_nvfp4_from_scratch(const Nvfp4Matrix& w, __nv_bfloat16* y, int M,
+    __nv_bfloat16* scratch, CublasLtRunner& blas, cudaStream_t stream);
+bool launch_post_norm_res_pre_norm_to_nvfp4_static(
+    const Nvfp4Matrix& w, __nv_bfloat16* x, const __nv_bfloat16* y_in,
+    const __nv_bfloat16* post_w, const __nv_bfloat16* pre_w,
+    int M, int H, float eps_post, float eps_pre, __nv_bfloat16* dequant_scratch,
+    size_t scratch_elems, cudaStream_t stream, bool allow_w4a4);
+
 bool nvfp4_has_uniform_scale2(const Nvfp4Matrix& w);
 void launch_nvfp4_dequant_rows_bf16_unscaled(const Nvfp4Matrix& w, int row_start, int row_count,
                                               __nv_bfloat16* out, cudaStream_t stream);

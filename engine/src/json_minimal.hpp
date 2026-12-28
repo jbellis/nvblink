@@ -166,18 +166,24 @@ private:
     JsonValue parse_number() {
         size_t start = pos_;
         bool is_float = false;
+        auto digits = [&] {
+            size_t first = pos_;
+            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+            if (first == pos_) throw std::runtime_error("JsonParser: missing digit");
+        };
         if (s_[pos_] == '-') ++pos_;
-        while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+        if (peek() == '0') ++pos_;
+        else digits();
         if (pos_ < s_.size() && s_[pos_] == '.') {
             is_float = true;
             ++pos_;
-            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+            digits();
         }
         if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
             is_float = true;
             ++pos_;
             if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
-            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+            digits();
         }
         std::string tmp(s_.substr(start, pos_ - start));
         if (is_float) {
@@ -212,7 +218,8 @@ private:
             skip_ws();
             if (get() != ':') throw std::runtime_error("JsonParser: expected ':'");
             JsonValue val = parse_value();
-            obj.emplace(std::move(key), std::move(val));
+            if (!obj.emplace(std::move(key), std::move(val)).second)
+                throw std::runtime_error("JsonParser: duplicate key");
             skip_ws();
             char c = get();
             if (c == '}') break;

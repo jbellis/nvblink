@@ -113,11 +113,19 @@ def test_nvfp4_policy_args(monkeypatch):
     default = EngineSubprocessManager()
     assert '--nvfp4-policy' not in default.args
     assert '--draft-nvfp4-policy' not in default.args
-    manager = EngineSubprocessManager(nvfp4_policy='w4a16_kv', draft_nvfp4_policy='w4a16_all')
+    assert '--attn-static-scales' not in default.args
+    assert '--nvfp4-residual' not in default.args
+    assert '--verify-nvfp4-policy' not in default.args
+    assert '--prefill-nvfp4-policy' not in default.args
+    manager = EngineSubprocessManager(nvfp4_policy='w4a16_kv', verify_nvfp4_policy='w4a16_kv', attn_static_scales='scales.json', nvfp4_residual='attn', prefill_nvfp4_policy='baseline', draft_nvfp4_policy='w4a16_all')
     assert manager.args[manager.args.index('--nvfp4-policy') + 1] == 'w4a16_kv'
+    assert manager.args[manager.args.index('--attn-static-scales') + 1] == 'scales.json'
+    assert manager.args[manager.args.index('--nvfp4-residual') + 1] == 'attn'
+    assert manager.args[manager.args.index('--verify-nvfp4-policy') + 1] == 'w4a16_kv'
+    assert manager.args[manager.args.index('--prefill-nvfp4-policy') + 1] == 'baseline'
     assert manager.args[manager.args.index('--draft-nvfp4-policy') + 1] == 'w4a16_all'
 
-    for flag in (['--nvfp4-policy', 'w4a16_kv'], ['--draft-nvfp4-policy', 'w4a16_all']):
+    for flag in (['--nvfp4-policy', 'w4a16_kv'], ['--attn-static-scales', 'scales.json'], ['--nvfp4-residual', 'attn'], ['--verify-nvfp4-policy', 'w4a16_kv'], ['--prefill-nvfp4-policy', 'baseline'], ['--draft-nvfp4-policy', 'w4a16_all']):
         monkeypatch.setattr(sys, 'argv', ['nvblink-serve', '--engine-socket', '/tmp/engine.sock', *flag])
         with pytest.raises(SystemExit) as exc:
             serve.main()

@@ -239,6 +239,10 @@ int run_serve_daemon(const ServeConfig& sc) {
         throw std::invalid_argument("dflash2 speculative mode requires --draft-model-dir");
     EngineOptions opts;
     opts.target_nvfp4_policy = sc.target_nvfp4_policy;
+    opts.attn_static_scales_path = sc.attn_static_scales_path;
+    opts.nvfp4_residual_mode = sc.nvfp4_residual_mode;
+    opts.verify_nvfp4_policy = sc.verify_nvfp4_policy;
+    opts.prefill_nvfp4_policy = sc.prefill_nvfp4_policy;
     opts.draft_nvfp4_policy = sc.draft_nvfp4_policy;
     opts.model_dir=sc.model_dir;
     opts.draft_model_dir=use_dflash ? sc.draft_model_dir : std::string{};
@@ -385,6 +389,9 @@ int run_serve_daemon(const ServeConfig& sc) {
                 p.verify_tokens_total = verify_tokens_total;
                 p.verify_accepted_draft_tokens = verify_accepted_draft_tokens;
                 p.target_nvfp4_policy = nvfp4_policy_name(engine.worker(0).target_nvfp4_policy);
+                p.nvfp4_residual_mode = nvfp4_residual_mode_name(engine.worker(0).nvfp4_residual_mode);
+                p.verify_nvfp4_policy = nvfp4_policy_name(engine.worker(0).verify_nvfp4_policy);
+                p.prefill_nvfp4_policy = nvfp4_policy_name(engine.worker(0).prefill_nvfp4_policy);
                 p.draft_nvfp4_policy = nvfp4_policy_name(engine.worker(0).draft_nvfp4_policy);
                 int previous;
                 CUDA_CHECK(cudaGetDevice(&previous));
@@ -525,7 +532,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                         ingest_items.push_back({r->slot,r->pos+p.take-p.cap_T,p.cap_T,offset});
                     }
                 }
-                ForwardRequest req; req.token_ids=tokens.data();req.slots=slots.data();req.positions=positions.data();req.T=int(tokens.size());
+                ForwardRequest req; req.phase = ForwardPhase::Prefill; req.token_ids=tokens.data();req.slots=slots.data();req.positions=positions.data();req.T=int(tokens.size());
                 req.chunks=chunks.data();req.num_chunks=int(chunks.size());req.logit_indices=logit_indices.data();req.num_logits=int(logit_indices.size());
                 req.capture_dflash_feats=!capture_indices.empty();req.capture_indices=capture_indices.data();req.num_capture_rows=int(capture_indices.size());
                 auto start=Clock::now();ForwardResult result;
@@ -589,7 +596,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                 std::vector<int32_t> slots(take,prefill->slot),positions(take); for(int i=0;i<take;++i)positions[i]=prefill->pos+i;
                 const int df_win_start = std::max(0, int(prefill->target.size()) - kSlidingWindow);
                 const bool need_cap = engine.has_dflash2() && (prefill->pos + take > df_win_start || will_save_mid_ckpt);
-                ForwardRequest req;req.token_ids=prefill->target.data()+prefill->pos;req.slots=slots.data();req.positions=positions.data();req.T=take;req.use_sliding_chunk=true;req.chunk_slot=prefill->slot;req.chunk_start_pos=prefill->pos;req.capture_dflash_feats=need_cap;
+                ForwardRequest req; req.phase = ForwardPhase::Prefill;req.token_ids=prefill->target.data()+prefill->pos;req.slots=slots.data();req.positions=positions.data();req.T=take;req.use_sliding_chunk=true;req.chunk_slot=prefill->slot;req.chunk_start_pos=prefill->pos;req.capture_dflash_feats=need_cap;
                 const bool is_last_chunk=(prefill->pos+take==int(prefill->target.size()));
                 auto start=Clock::now();ForwardResult result;
                 if(is_last_chunk)result=engine.forward_sample(req,{sample(prefill,uint64_t(prefill->pos+take))});
@@ -721,6 +728,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                 }
             }
             ForwardRequest vreq{};
+            vreq.phase = ForwardPhase::Verify;
             vreq.token_ids = blk_tokens.data();
             vreq.slots = blk_slots.data();
             vreq.positions = blk_positions.data();
@@ -941,7 +949,7 @@ int run_serve_daemon(const ServeConfig& sc) {
         std::vector<Req> decoding;std::vector<int32_t> tokens,slots,positions;std::vector<ServeSampleParams> params;
         for(auto& r:plain_group)if(r->slot>=0 && r->decoding){decoding.push_back(r);tokens.push_back(r->pending);slots.push_back(r->slot);positions.push_back(int(r->committed.size()));params.push_back(sample(r,uint64_t(r->committed.size()+1)));}
         if(!decoding.empty()){
-            ForwardRequest req;req.token_ids=tokens.data();req.slots=slots.data();req.positions=positions.data();req.T=int(tokens.size());req.num_logits=req.T;req.capture_dflash_feats=engine.has_dflash2();
+            ForwardRequest req; req.phase = ForwardPhase::Verify; req.token_ids=tokens.data();req.slots=slots.data();req.positions=positions.data();req.T=int(tokens.size());req.num_logits=req.T;req.capture_dflash_feats=engine.has_dflash2();
             auto start=Clock::now();auto result=engine.forward_sample(req,params);double elapsed=seconds(start,Clock::now());
             ph.plain_dec_s+=elapsed; ++ph.plain_dec_steps;
             if(result.argmax_ids.size()!=decoding.size())throw std::runtime_error("invalid decode result");

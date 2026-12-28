@@ -40,6 +40,7 @@ struct LayerTrace {
 
 struct EngineOptions {
     std::string target_nvfp4_policy, draft_nvfp4_policy;
+    std::string prefill_nvfp4_policy, verify_nvfp4_policy, nvfp4_residual_mode, attn_static_scales_path;
     std::string model_dir;
     std::string draft_model_dir;
     std::vector<int> devices = {0};
@@ -63,6 +64,8 @@ struct StepTiming {
     int verify_steps = 0;
     double mean_accept_len = 1.0;
 };
+
+enum class ForwardPhase : uint8_t { Auto, Prefill, Verify };
 
 struct ForwardRequest {
     const int32_t* token_ids = nullptr; // host [T]
@@ -96,6 +99,7 @@ struct ForwardRequest {
     // Optional diagnostic outputs (populated on rank 0 / merged across TP2)
     bool return_top10 = false;
     LayerTrace* trace = nullptr;
+    ForwardPhase phase = ForwardPhase::Auto;
 };
 
 struct ForwardResult {
@@ -115,6 +119,7 @@ struct DecodeGraphKey {
     bool custom_logit_idx = false;
     bool capture_feats = false;
     bool is_tree = false;
+    bool is_prefill = false;
     bool operator==(const DecodeGraphKey&) const = default;
 };
 
@@ -126,7 +131,7 @@ struct DecodeGraphKeyHash {
         h ^= size_t(k.splits_global) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= size_t(k.attn_bq) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= size_t((k.sample_mode << 2) | (int(k.custom_logit_idx) << 1) | int(k.capture_feats));
-        h ^= size_t(k.is_tree) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= (size_t(k.is_tree) | (size_t(k.is_prefill) << 1)) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         return h;
     }
 };
@@ -139,7 +144,10 @@ struct DecodeGraphEntry {
 struct GlimmerWorker {
     Nvfp4Policy target_nvfp4_policy = Nvfp4Policy::Baseline;
     Nvfp4Policy draft_nvfp4_policy = Nvfp4Policy::Baseline;
-    Nvfp4ProjectionMask target_nvfp4_mask;
+    Nvfp4Policy prefill_nvfp4_policy{}, verify_nvfp4_policy{};
+    Nvfp4ProjectionMask prefill_nvfp4_mask, verify_nvfp4_mask;
+    Nvfp4ResidualMode nvfp4_residual_mode{};
+    ResidualOptions residual_options;
     int device_id = 0;
     int sm_count = 0;
     int cc_major = 0;
@@ -256,7 +264,7 @@ struct GlimmerWorker {
               float gpu_reserve_gb,
               bool enable_fp8_kv,
               bool enable_cuda_graphs,
-              bool verbose, Nvfp4Policy target_policy, Nvfp4Policy draft_policy);
+              bool verbose, Nvfp4Policy target_policy, Nvfp4Policy draft_policy, const EngineOptions& options);
 
     void destroy();
 

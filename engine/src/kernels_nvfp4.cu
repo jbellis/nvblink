@@ -10,6 +10,34 @@
 
 namespace nvb {
 
+Nvfp4ResidualMode parse_nvfp4_residual_mode(const std::string& name) {
+    if (name == "none") return Nvfp4ResidualMode::None;
+    if (name == "o") return Nvfp4ResidualMode::OProj;
+    if (name == "attn") return Nvfp4ResidualMode::Attn;
+    throw std::invalid_argument("Invalid NVFP4 residual mode: " + name);
+}
+
+const char* nvfp4_residual_mode_name(Nvfp4ResidualMode mode) {
+    switch (mode) {
+        case Nvfp4ResidualMode::None: return "none";
+        case Nvfp4ResidualMode::OProj: return "o";
+        case Nvfp4ResidualMode::Attn: return "attn";
+    }
+    throw std::invalid_argument("Invalid NVFP4 residual mode");
+}
+
+Nvfp4ResidualMode resolve_nvfp4_residual_mode(const std::string& cli) {
+    const char* env = std::getenv("NVBLINK_NVFP4_RESIDUAL");
+    return parse_nvfp4_residual_mode(cli.empty() ? (env && *env ? env : "none") : cli);
+}
+
+Nvfp4Policy resolve_phase_policy(const std::string& cli, const char* key, Nvfp4Policy fallback) {
+    if (!cli.empty()) return parse_nvfp4_policy(cli);
+    const char* env = std::getenv(key);
+    return env && *env ? parse_nvfp4_policy(env) : fallback;
+}
+
+
 // Zero-copy view of the contiguous [K, V] rows [qd .. qd + 2*kd) inside fused qkvg_proj.
 Nvfp4Matrix slice_qkvg_to_kv(const Nvfp4Matrix& qkvg, int qd, int kd) {
     Nvfp4Matrix kv{};
@@ -649,6 +677,108 @@ __device__ __forceinline__ void store_fp4_group(const float v[16], uint64_t* out
 }
 #endif
 
+#if NVB_HW_FP4
+__device__ __forceinline__ float e2m1_decode(unsigned nib) {
+    constexpr float mag[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+    return (nib & 8) ? -mag[nib & 7] : mag[nib & 7];
+}
+
+__device__ __forceinline__ void store_fp4_residual_group(float v[16], uint64_t* a, uint8_t* sa,
+                                                         uint64_t* b, uint8_t* sb, float scale) {
+    uint64_t packed;
+    uint8_t sf;
+    store_fp4_group(v, &packed, &sf);
+    *a = packed;
+    *sa = sf;
+    float s = fp8_e4m3_to_f32(sf);
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+        v[i] = (v[i] - e2m1_decode(packed >> (4*i)) * s) * scale;
+    store_fp4_group(v, b, sb);
+}
+#endif
+
+// In stacked mode the second term starts at logical row M, even inside a swizzle tile.
+template<bool Gate, bool Residual>
+__global__ void __launch_bounds__(256)
+quantize_bf16_to_nvfp4_static_swizzled_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ qkvg, int kd, int M, int K,
+    uint64_t* __restrict__ a, uint8_t* __restrict__ sa, uint64_t* __restrict__ b, uint8_t* __restrict__ sb,
+    float* __restrict__ meta, float input_scale, float weight_scale, ResidualOptions opt) {
+#if NVB_HW_FP4
+    const int m = blockIdx.x, groups = K >> 4;
+    const bool stacked = Residual && !opt.use_two_gemm(M);
+    const float global_amax = __uint_as_float(*reinterpret_cast<const uint32_t*>(meta));
+    const float s = input_scale > 0.0f ? input_scale : fmaxf(global_amax / 2688.0f, 1e-12f);
+    if (!m && !threadIdx.x) {
+        meta[1] = s * weight_scale;
+        meta[2] = 0.0f;
+        meta[3] = (s / opt.scale) * weight_scale;
+        meta[4] = 1.0f;
+    }
+    const float inv_s = 1.0f / s;
+    const __nv_bfloat16* x_row = x + size_t(m) * K;
+    const __nv_bfloat16* g_row = Gate ? (qkvg + size_t(m) * (2 * K + 2 * kd) + K + 2 * kd) : nullptr;
+    for (int g = threadIdx.x; g < groups; g += blockDim.x) {
+        if (m >= M) {
+            sa[nvfp4_sf_swiz_idx(m + (stacked ? M : 0), g, groups)] = 0;
+            if (Residual && !stacked) sb[nvfp4_sf_swiz_idx(m, g, groups)] = 0;
+            continue;
+        }
+        const size_t idx = size_t(m) * groups + g;
+        const uint4 xlo = __ldg(reinterpret_cast<const uint4*>(x_row + g * 16));
+        const uint4 xhi = __ldg(reinterpret_cast<const uint4*>(x_row + g * 16) + 1);
+        const __nv_bfloat16* xl = reinterpret_cast<const __nv_bfloat16*>(&xlo);
+        const __nv_bfloat16* xh = reinterpret_cast<const __nv_bfloat16*>(&xhi);
+        float v[16];
+        if constexpr (Gate) {
+            const uint4 glo = __ldg(reinterpret_cast<const uint4*>(g_row + g * 16));
+            const uint4 ghi = __ldg(reinterpret_cast<const uint4*>(g_row + g * 16) + 1);
+            const __nv_bfloat16* gl = reinterpret_cast<const __nv_bfloat16*>(&glo);
+            const __nv_bfloat16* gh = reinterpret_cast<const __nv_bfloat16*>(&ghi);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                v[i] = (__bfloat162float(xl[i]) / (1.0f + expf(-__bfloat162float(gl[i])))) * inv_s;
+                v[8 + i] = (__bfloat162float(xh[i]) / (1.0f + expf(-__bfloat162float(gh[i])))) * inv_s;
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                v[i] = __bfloat162float(xl[i]) * inv_s;
+                v[8 + i] = __bfloat162float(xh[i]) * inv_s;
+            }
+        }
+        auto sf = sa + nvfp4_sf_swiz_idx(m, g, groups);
+        if constexpr (Residual)
+            store_fp4_residual_group(v, a + idx, sf, b + idx,
+                sb + nvfp4_sf_swiz_idx(m + (stacked ? M : 0), g, groups), opt.scale);
+        else store_fp4_group(v, a + idx, sf);
+    }
+#endif
+}
+
+__global__ void __launch_bounds__(256)
+add_residual_bf16_vec8_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst,
+                              size_t vec8, float inv) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < vec8) {
+        const uint4 a4 = __ldg(src + i);
+        const uint4 b4 = __ldg(src + vec8 + i);
+        const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&a4);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&b4);
+        uint4 out4;
+        __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out4);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 fa = __bfloat1622float2(a2[k]);
+            const float2 fb = __bfloat1622float2(b2[k]);
+            o2[k] = __floats2bfloat162_rn(fa.x + inv * fb.x, fa.y + inv * fb.y);
+        }
+        dst[i] = out4;
+    }
+}
+
+
 __global__ void __launch_bounds__(256)
 swiglu_to_nvfp4_swizzled_kernel(const __nv_bfloat16* __restrict__ gate_up,
                                 uint8_t* __restrict__ x_fp4,
@@ -1190,6 +1320,14 @@ void launch_cublaslt_nvfp4(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bf
     float* d_alpha = reinterpret_cast<float*>(d_meta + 4);
     float* d_beta = reinterpret_cast<float*>(d_meta + 8);
 
+    if (nvfp4_static_scale(w)) {
+        quantize_bf16_to_nvfp4_static_swizzled_kernel<false,false><<<align_up(M,128),256,0,stream>>>(
+            x, nullptr, 0, M, w.K, reinterpret_cast<uint64_t*>(x_fp4), x_sf_swiz, nullptr, nullptr,
+            reinterpret_cast<float*>(d_meta), w.input_scale, w.seg_scale2[0], ResidualOptions{});
+        CUDA_CHECK(cudaGetLastError());
+        launch_cublaslt_nvfp4_from_scratch(w, y, M, dequant_scratch, cublas, stream);
+        return;
+    }
     CUDA_CHECK(cudaMemsetAsync(d_amax_u32, 0, sizeof(uint32_t), stream));
     const size_t total = static_cast<size_t>(M) * w.K;
     const size_t total_vec8 = total >> 3;
@@ -1537,11 +1675,91 @@ bool launch_swiglu_nvfp4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* gate_
     return true;
 }
 
-bool launch_post_norm_res_pre_norm_nvfp4_linear(
+
+bool nvfp4_static_scale(const Nvfp4Matrix& w) {
+    return w.input_scale > 0 && !static_input_scale_disabled();
+}
+
+bool nvfp4_can_cublaslt_residual(const Nvfp4Matrix& w, int M, size_t elems, bool allow, bool two) {
+    if (!allow || M <= 64 || w4a4_disabled() || cublaslt_fp4_disabled() ||
+        !nvfp4_has_uniform_scale2(w) || !w.scale_swizzled || w.K % 128 || w.N % 128 ||
+        (two ? 2*cublaslt_nvfp4_scratch_bytes(M,w.K) : cublaslt_nvfp4_scratch_bytes(2*M,w.K))
+            > elems*sizeof(__nv_bfloat16)) return false;
+    int dev;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    return device_is_sm120(dev);
+}
+
+void launch_cublaslt_nvfp4_from_scratch(const Nvfp4Matrix& w, __nv_bfloat16* y, int M,
+    __nv_bfloat16* scratch, CublasLtRunner& blas, cudaStream_t stream) {
+    auto a = reinterpret_cast<uint8_t*>(scratch);
+    auto sa = a + align_up(size_t(M)*w.K/2);
+    auto meta = reinterpret_cast<float*>(nvfp4_cublaslt_amax_ptr(scratch,M,w.K));
+    set_cublas_stream(blas, stream);
+    blas.gemm_nvfp4_nt(M,w.N,w.K,a,sa,w.weight,w.scale_swizzled,meta+1,meta+2,y,stream);
+}
+
+template<bool Gate, bool Residual>
+static void run_fp4(const Nvfp4Matrix& w, const __nv_bfloat16* x, const __nv_bfloat16* qkvg,
+    int kd, __nv_bfloat16* y, int M, __nv_bfloat16* scratch, size_t elems, CublasLtRunner& blas,
+    cudaStream_t stream, __nv_bfloat16* stack, ResidualOptions opt, bool preamax) {
+    const bool stacked = Residual && !opt.use_two_gemm(M);
+    int rows = stacked ? 2*M : M;
+    size_t bytes = cublaslt_nvfp4_scratch_bytes(rows,w.K);
+    if (bytes*(Residual && !stacked ? 2 : 1) > elems*sizeof(*scratch) || (stacked && !stack))
+        throw std::runtime_error("Insufficient FP4 residual workspace");
+    auto a = reinterpret_cast<uint8_t*>(scratch);
+    auto sa = a + align_up(size_t(rows)*w.K/2);
+    auto b = !Residual ? nullptr : a + (stacked ? size_t(M)*w.K/2 : bytes);
+    auto sb = stacked || !Residual ? sa : sa + bytes;
+    auto amax = nvfp4_cublaslt_amax_ptr(scratch,rows,w.K);
+    float scale = nvfp4_static_scale(w) ? w.input_scale : 0.f;
+    if (!scale) {
+        if (Gate) throw std::invalid_argument("Static gate scale required");
+        if (!preamax) {
+            CUDA_CHECK(cudaMemsetAsync(amax,0,sizeof(*amax),stream));
+            nvfp4_tensor_amax_kernel<<<512,256,0,stream>>>(x,size_t(M)*w.K,amax);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+    auto meta = reinterpret_cast<float*>(amax);
+    quantize_bf16_to_nvfp4_static_swizzled_kernel<Gate,Residual>
+        <<<M + align_up(rows,128) - rows,256,0,stream>>>(x,qkvg,kd,M,w.K,
+        reinterpret_cast<uint64_t*>(a),sa,reinterpret_cast<uint64_t*>(b),sb,
+        meta,scale,w.seg_scale2[0],opt);
+    CUDA_CHECK(cudaGetLastError());
+    launch_cublaslt_nvfp4_from_scratch(w,stacked ? stack : y,rows,scratch,blas,stream);
+    if (stacked) {
+        const size_t vec8 = size_t(M) * w.N / 8;
+        add_residual_bf16_vec8_kernel<<<(vec8 + 255) / 256, 256, 0, stream>>>(
+            reinterpret_cast<const uint4*>(stack), reinterpret_cast<uint4*>(y), vec8, 1.0f / opt.scale);
+        CUDA_CHECK(cudaGetLastError());
+    } else if (Residual) {
+        blas.gemm_nvfp4_nt(M,w.N,w.K,b,sb,w.weight,w.scale_swizzled,meta+3,meta+4,y,stream,false);
+    }
+}
+
+void launch_cublaslt_nvfp4_residual(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bfloat16* y,
+    int M, __nv_bfloat16* scratch, size_t elems, CublasLtRunner& blas, cudaStream_t stream,
+    __nv_bfloat16* stack, ResidualOptions opt, bool preamax) {
+    run_fp4<false,true>(w,x,nullptr,0,y,M,scratch,elems,blas,stream,stack,opt,preamax);
+}
+
+void launch_attention_gate_nvfp4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* qkvg,
+    const __nv_bfloat16* attn, __nv_bfloat16* y, int M, int kd, __nv_bfloat16* scratch,
+    size_t elems, CublasLtRunner& blas, cudaStream_t stream, __nv_bfloat16* stack,
+    ResidualOptions opt, bool residual) {
+    if (residual)
+        run_fp4<true,true>(w,attn,qkvg,kd,y,M,scratch,elems,blas,stream,stack,opt,false);
+    else
+        run_fp4<true,false>(w,attn,qkvg,kd,y,M,scratch,elems,blas,stream,stack,opt,false);
+}
+
+bool launch_post_norm_res_pre_norm_to_nvfp4_static(
     const Nvfp4Matrix& w, __nv_bfloat16* x, const __nv_bfloat16* y_in,
-    const __nv_bfloat16* post_w, const __nv_bfloat16* pre_w, __nv_bfloat16* out,
+    const __nv_bfloat16* post_w, const __nv_bfloat16* pre_w,
     int M, int H, float eps_post, float eps_pre, __nv_bfloat16* dequant_scratch,
-    size_t scratch_elems, CublasLtRunner& cublas, cudaStream_t stream, bool allow_w4a4) {
+    size_t scratch_elems, cudaStream_t stream, bool allow_w4a4) {
     if (!nvfp4_can_cublaslt_preamax(w, M, scratch_elems, allow_w4a4) || static_input_scale_disabled() ||
         w.input_scale <= 0.0f || H != w.K || H % 16 != 0 || H > 8192 ||
         ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y_in) |
@@ -1562,9 +1780,17 @@ bool launch_post_norm_res_pre_norm_nvfp4_linear(
         x, y_in, post_w, pre_w, x_fp4, x_sf_swiz, d_alpha, d_beta,
         w.input_scale, w.seg_scale2[0], M, H, eps_post, eps_pre);
     CUDA_CHECK(cudaGetLastError());
-    set_cublas_stream(cublas, stream);
-    cublas.gemm_nvfp4_nt(M, w.N, w.K, x_fp4, x_sf_swiz, w.weight, w.scale_swizzled,
-                         d_alpha, d_beta, out, stream);
+    return true;
+}
+
+bool launch_post_norm_res_pre_norm_nvfp4_linear(
+    const Nvfp4Matrix& w, __nv_bfloat16* x, const __nv_bfloat16* y_in,
+    const __nv_bfloat16* post_w, const __nv_bfloat16* pre_w, __nv_bfloat16* out,
+    int M, int H, float eps_post, float eps_pre, __nv_bfloat16* dequant_scratch,
+    size_t scratch_elems, CublasLtRunner& cublas, cudaStream_t stream, bool allow_w4a4) {
+    if (!launch_post_norm_res_pre_norm_to_nvfp4_static(w,x,y_in,post_w,pre_w,M,H,eps_post,eps_pre,
+            dequant_scratch,scratch_elems,stream,allow_w4a4)) return false;
+    launch_cublaslt_nvfp4_from_scratch(w,out,M,dequant_scratch,cublas,stream);
     return true;
 }
 

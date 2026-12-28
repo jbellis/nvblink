@@ -30,9 +30,15 @@ int main(){
     IpcReadyInfo ri;ri.model="m\"x";assert(ServerIpc::format_ready(ri).find("\"model\":\"m\\\"x\"")!=std::string::npos);
     IpcStatsPayload st;st.prefix_hits=3;assert(ServerIpc::format_stats(st).find("\"prefix_hits\":3")!=std::string::npos);
     st.target_nvfp4_policy = "w4a16_kv";
+    st.nvfp4_residual_mode = "attn";
+    st.verify_nvfp4_policy = "w4a16_kv";
+    st.prefill_nvfp4_policy = "w4a16_kv";
     st.verify_tokens_total = 12345678901ULL;
     const auto stats = ServerIpc::format_stats(st);
     assert(stats.find("\"target_nvfp4_policy\":\"w4a16_kv\"") != std::string::npos);
+    assert(stats.find("\"nvfp4_residual_mode\":\"attn\"") != std::string::npos);
+    assert(stats.find("\"verify_nvfp4_policy\":\"w4a16_kv\"") != std::string::npos);
+    assert(stats.find("\"prefill_nvfp4_policy\":\"w4a16_kv\"") != std::string::npos);
     assert(stats.find("\"draft_nvfp4_policy\":\"baseline\"") != std::string::npos);
     assert(stats.find("\"verify_tokens_total\":12345678901") != std::string::npos);
     for(const char* key:{"verify_steps_total","verify_accepted_draft_tokens","vram_used_bytes","vram_total_bytes","disk_blocks_cached","disk_blocks_max","disk_tails_cached","disk_tails_max","disk_block_restores","disk_tail_restores","disk_evictions"}) assert(ServerIpc::format_stats(st).find(std::string("\"")+key+"\":0")!=std::string::npos);

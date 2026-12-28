@@ -64,6 +64,9 @@ std::string ServerIpc::format_stats(const IpcStatsPayload& s){return "{\"type\":
     ",\"vram_used_bytes\":"+std::to_string(s.vram_used_bytes)+
     ",\"vram_total_bytes\":"+std::to_string(s.vram_total_bytes)+
     ",\"target_nvfp4_policy\":\""+json_escape(s.target_nvfp4_policy)+"\""+
+    ",\"nvfp4_residual_mode\":\""+json_escape(s.nvfp4_residual_mode)+"\""+
+    ",\"verify_nvfp4_policy\":\""+json_escape(s.verify_nvfp4_policy)+"\""+
+    ",\"prefill_nvfp4_policy\":\""+json_escape(s.prefill_nvfp4_policy)+"\""+
     ",\"draft_nvfp4_policy\":\""+json_escape(s.draft_nvfp4_policy)+"\""+
     ",\"prefill_fwd_s\":"+std::to_string(s.prefill_fwd_s)+",\"prefill_ingest_s\":"+std::to_string(s.prefill_ingest_s)+",\"prefill_fwd_tokens\":"+std::to_string(s.prefill_fwd_tokens)+",\"prefill_fwd_calls\":"+std::to_string(s.prefill_fwd_calls)+",\"draft_s\":"+std::to_string(s.draft_s)+",\"verify_fwd_s\":"+std::to_string(s.verify_fwd_s)+",\"verify_post_s\":"+std::to_string(s.verify_post_s)+",\"verify_steps\":"+std::to_string(s.verify_steps)+",\"verify_rows\":"+std::to_string(s.verify_rows)+",\"plain_dec_s\":"+std::to_string(s.plain_dec_s)+",\"plain_dec_steps\":"+std::to_string(s.plain_dec_steps)+",\"tail_alloc_s\":"+std::to_string(s.tail_alloc_s)+",\"tail_free_s\":"+std::to_string(s.tail_free_s)+",\"tail_d2h_s\":"+std::to_string(s.tail_d2h_s)+",\"tail_h2d_s\":"+std::to_string(s.tail_h2d_s)+",\"tail_d2h_calls\":"+std::to_string(s.tail_d2h_calls)+",\"tail_h2d_calls\":"+std::to_string(s.tail_h2d_calls)+",\"cublas_tune_s\":"+std::to_string(s.cublas_tune_s)+",\"cublas_tune_calls\":"+std::to_string(s.cublas_tune_calls)+",\"idle_s\":"+std::to_string(s.idle_s)+",\"active_span_s\":"+std::to_string(s.active_span_s)+"}\n";}
 

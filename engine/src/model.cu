@@ -1,4 +1,6 @@
 #include "model.hpp"
+#include "json_minimal.hpp"
+#include <fstream>
 
 #include <algorithm>
 #include <chrono>
@@ -89,10 +91,33 @@ void GlimmerWorker::init(
     float gpu_reserve_gb,
     bool enable_fp8_kv,
     bool enable_cuda_graphs,
-    bool verbose, Nvfp4Policy target_policy, Nvfp4Policy draft_policy) {
+    bool verbose, Nvfp4Policy target_policy, Nvfp4Policy draft_policy, const EngineOptions& options) {
     target_nvfp4_policy = target_policy;
     draft_nvfp4_policy = draft_policy;
-    target_nvfp4_mask = nvfp4_policy_mask(target_policy);
+    prefill_nvfp4_policy = parse_nvfp4_policy(options.prefill_nvfp4_policy);
+    verify_nvfp4_policy = parse_nvfp4_policy(options.verify_nvfp4_policy);
+    prefill_nvfp4_mask = nvfp4_policy_mask(prefill_nvfp4_policy);
+    verify_nvfp4_mask = nvfp4_policy_mask(verify_nvfp4_policy);
+    nvfp4_residual_mode = parse_nvfp4_residual_mode(options.nvfp4_residual_mode);
+    if (nvfp4_residual_mode != Nvfp4ResidualMode::None) {
+        if (const char* value = std::getenv("NVBLINK_RESIDUAL_FP4_SCALE")) {
+            char* end;
+            float s = std::strtof(value, &end);
+            if (*end || !(s > 0) || !std::isfinite(s) || !std::isfinite(1.f/s))
+                throw std::invalid_argument("Invalid NVBLINK_RESIDUAL_FP4_SCALE");
+            residual_options.scale = s;
+        }
+        if (const char* value = std::getenv("NVBLINK_RESIDUAL_FP4_TWOGEMM")) {
+            if (!std::strcmp(value, "auto")) {
+                residual_options.auto_strategy = true;
+            } else if (!std::strcmp(value, "0") || !std::strcmp(value, "1")) {
+                residual_options.auto_strategy = false;
+                residual_options.two_gemm = (*value == '1');
+            } else {
+                throw std::invalid_argument("Invalid NVBLINK_RESIDUAL_FP4_TWOGEMM");
+            }
+        }
+    }
     use_fp8_kv = enable_fp8_kv;
     cfg = config;
     shard = rank_shard;
@@ -115,7 +140,10 @@ void GlimmerWorker::init(
 
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     cublas.init(dev, stream);
-    const auto& mask = target_nvfp4_mask;
+    const auto& p = prefill_nvfp4_mask;
+    const auto& v = verify_nvfp4_mask;
+    Nvfp4ProjectionMask mask{p.qg_w4a4 && v.qg_w4a4, p.kv_w4a4 && v.kv_w4a4,
+        p.o_w4a4 && v.o_w4a4, p.ffn_w4a4 && v.ffn_w4a4, p.lm_head_w4a4 && v.lm_head_w4a4};
     const bool use_w4a16 = cc_major >= 12 &&
         !(mask.qg_w4a4 && mask.kv_w4a4 && mask.o_w4a4 && mask.ffn_w4a4 && mask.lm_head_w4a4);
     const char* disable_tune = std::getenv("NVBLINK_DISABLE_BF16_AUTOTUNE");
@@ -123,6 +151,33 @@ void GlimmerWorker::init(
 
     // Load weights first
     weights.load(model_dir, cfg, shard, dev);
+    if (!options.attn_static_scales_path.empty()) {
+        std::ifstream file(options.attn_static_scales_path);
+        if (!file) throw std::runtime_error("Cannot open " + options.attn_static_scales_path);
+        std::string data{std::istreambuf_iterator<char>(file), {}};
+        auto scales = JsonParser(data).parse();
+        if (!scales.is_object()) throw std::invalid_argument("Expected static scales object");
+        auto positive = [](const JsonValue& val) {
+            float scale = float(val.as_double());
+            if (!(scale > 0) || !std::isfinite(scale))
+                throw std::invalid_argument("Expected finite positive static scale");
+            return scale;
+        };
+        for (const auto& [name, value] : scales.as_object()) {
+            if (name == "lm_head") {
+                weights.lm_head.input_scale = positive(value);
+                continue;
+            }
+            if ((name != "qkvg_proj" && name != "o_proj") || !value.is_array() ||
+                value.as_array().size() != size_t(cfg.num_hidden_layers))
+                throw std::invalid_argument("Invalid static scales for " + name);
+            for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+                auto& layer = weights.layers[i];
+                auto& w = name == "qkvg_proj" ? layer.qkvg_proj : layer.o_proj;
+                w.input_scale = positive(value.as_array()[i]);
+            }
+        }
+    }
 
     // Size scratch buffers (smaller dequant scratch on <=20GB cards to preserve KV headroom)
     size_t total_mem = 0, free_mem = 0;
@@ -283,7 +338,7 @@ void GlimmerWorker::init(
             }
         };
         if (!mask.lm_head_w4a4) consider(weights.lm_head);
-        if (!mask.kv_w4a4 && mask.qg_w4a4) {
+        if ((!p.kv_w4a4 && p.qg_w4a4) || (!v.kv_w4a4 && v.qg_w4a4)) {
             cached_kv_slices.resize(cfg.num_hidden_layers);
             for (int i = 0; i < cfg.num_hidden_layers; ++i) {
                 cached_kv_slices[i] = slice_qkvg_to_kv(weights.layers[i].qkvg_proj, qd, kd);
@@ -416,6 +471,10 @@ void GlimmerWorker::record_trace_tensor(const bf16* d_buf, int tok_idx, int H, c
 }
 
 void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, ForwardResult* out_result) {
+    const bool is_prefill = req.phase == ForwardPhase::Prefill ||
+        (req.phase == ForwardPhase::Auto && (req.use_sliding_chunk || req.num_chunks > 0 ||
+                                             (req.num_logits <= 1 && req.T > 64)));
+    const auto& active_mask = is_prefill ? prefill_nvfp4_mask : verify_nvfp4_mask;
     const int T = req.T;
     if (T <= 0 || T > max_T) {
         throw std::invalid_argument("ForwardRequest T out of range: " + std::to_string(T));
@@ -698,25 +757,68 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
 
         // 2. 52 Decoder layers
         const bool trace_on = trace_on_req;
+        bool next_static = false;
+        auto residual_for = [&](const Nvfp4Matrix& w, int M, bool allow) {
+            const bool two = residual_options.use_two_gemm(M);
+            return (two || size_t(M)*w.N <= size_t(max_T)*inter) &&
+                nvfp4_can_cublaslt_residual(w, M, dequant_scratch_elems, allow, two);
+        };
+        auto run_o_proj = [&](const Nvfp4Matrix& w, int M, bool sparse) {
+            const bool residual = nvfp4_residual_mode != Nvfp4ResidualMode::None &&
+                                  residual_for(w, M, active_mask.o_w4a4);
+            const bool fuse = !trace_on && (!sparse || residual || nvfp4_static_scale(w)) &&
+                nvfp4_can_cublaslt_preamax(w, M, dequant_scratch_elems, active_mask.o_w4a4);
+            if (fuse && nvfp4_static_scale(w)) {
+                launch_attention_gate_nvfp4_linear(w, d_qkvg, d_attn_out, d_o_out, M, kd,
+                    d_dequant_scratch, dequant_scratch_elems, cublas, stream, d_gate_up, residual_options, residual);
+                return;
+            }
+            uint32_t* amax = nullptr;
+            if (fuse) {
+                int rows = residual && !residual_options.use_two_gemm(M) ? 2*M : M;
+                amax = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, rows, qd);
+                CUDA_CHECK(cudaMemsetAsync(amax, 0, sizeof(*amax), stream));
+            }
+            launch_attention_gate(d_qkvg, d_attn_out, d_gated, M, qd, kd, stream, amax);
+            if (residual)
+                launch_cublaslt_nvfp4_residual(w, d_gated, d_o_out, M, d_dequant_scratch,
+                    dequant_scratch_elems, cublas, stream, d_gate_up, residual_options, fuse);
+            else if (fuse)
+                launch_cublaslt_nvfp4_preamax(w, d_gated, d_o_out, M, d_dequant_scratch,
+                    dequant_scratch_elems, cublas, stream);
+            else
+                launch_nvfp4_linear(w, d_gated, d_o_out, M, d_dequant_scratch,
+                    dequant_scratch_elems, cublas, stream, active_mask.o_w4a4);
+        };
         auto run_qkvg_proj = [&](int layer_idx, const __nv_bfloat16* in_h,
                                  __nv_bfloat16* out_qkvg, int M, bool has_preamax) {
             const auto& qkvg = weights.layers[layer_idx].qkvg_proj;
             bool used_w4a4 = has_preamax;
-            if (has_preamax) {
+            if (next_static) {
+                launch_cublaslt_nvfp4_from_scratch(qkvg, out_qkvg, M, d_dequant_scratch, cublas, stream);
+                next_static = false;
+                used_w4a4 = true;
+            } else if (nvfp4_residual_mode == Nvfp4ResidualMode::Attn &&
+                       residual_for(qkvg, M, active_mask.qg_w4a4)) {
+                launch_cublaslt_nvfp4_residual(qkvg, in_h, out_qkvg, M, d_dequant_scratch,
+                    dequant_scratch_elems, cublas, stream, d_gate_up, residual_options, false);
+                used_w4a4 = true;
+            } else if (has_preamax) {
                 launch_cublaslt_nvfp4_preamax(qkvg, in_h, out_qkvg, M, d_dequant_scratch,
                                               dequant_scratch_elems, cublas, stream);
             } else {
                 used_w4a4 = launch_nvfp4_linear(qkvg, in_h, out_qkvg, M, d_dequant_scratch,
-                    dequant_scratch_elems, cublas, stream, target_nvfp4_mask.qg_w4a4);
+                    dequant_scratch_elems, cublas, stream, active_mask.qg_w4a4);
             }
-            if (used_w4a4 && !target_nvfp4_mask.kv_w4a4 &&
+            if (used_w4a4 && !active_mask.kv_w4a4 &&
                 qkvg.quant == WeightQuant::NVFP4 && qkvg.num_segments == 4) {
                 auto kv = cached_kv_slices.empty() ? slice_qkvg_to_kv(qkvg, qd, kd) : cached_kv_slices[layer_idx];
                 launch_nvfp4_linear(kv, in_h, out_qkvg + qd, M, d_dequant_scratch,
                     dequant_scratch_elems, cublas, stream, false, 2 * qd + 2 * kd);
             }
         };
-        const bool pre0 = !trace_on && nvfp4_can_cublaslt_preamax(weights.layers[0].qkvg_proj, T, dequant_scratch_elems, target_nvfp4_mask.qg_w4a4);
+        const bool pre0 = !trace_on && nvfp4_residual_mode != Nvfp4ResidualMode::Attn &&
+            !nvfp4_static_scale(weights.layers[0].qkvg_proj) && nvfp4_can_cublaslt_preamax(weights.layers[0].qkvg_proj, T, dequant_scratch_elems, active_mask.qg_w4a4);
         if (pre0) {
             uint32_t* amax_ptr = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, H);
             CUDA_CHECK(cudaMemsetAsync(amax_ptr, 0, sizeof(uint32_t), stream));
@@ -737,7 +839,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 if (next_qkvg_has_amax) {
                     launch_cublaslt_nvfp4_preamax(kv_last_slice, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
                 } else {
-                    launch_nvfp4_linear(kv_last_slice, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream, target_nvfp4_mask.kv_w4a4);
+                    launch_nvfp4_linear(kv_last_slice, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream, active_mask.kv_w4a4);
                 }
                 TreeVerifySpec empty_tree{};
                 launch_qk_norm_rope_kv_store(
@@ -760,17 +862,16 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                     d_q, d_attn_out, d_logit_slots, d_logit_positions, num_logits, q_heads, kv_layer,
                     false, cache, SlidingChunkBuffer{}, splits_last,
                     d_attn_scratch, stream, 1, empty_tree, nullptr, 0);
-                launch_attention_gate(d_qkvg, d_attn_out, d_gated, num_logits, qd, kd, stream);
-                launch_nvfp4_linear(L.o_proj, d_gated, d_o_out, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream, target_nvfp4_mask.o_w4a4);
+                run_o_proj(L.o_proj, num_logits, true);
                 if (shard.tp_size == 2) {
                     launch_allreduce_bf16_2gpu(*comm, shard.rank, d_o_out, d_o_out, num_logits * H, stream);
                 }
                 launch_post_norm_res_pre_norm(
                     d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_h,
                     num_logits, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream);
-                launch_nvfp4_linear(L.mlp_gate_up, d_h, d_gate_up, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream, target_nvfp4_mask.ffn_w4a4);
+                launch_nvfp4_linear(L.mlp_gate_up, d_h, d_gate_up, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream, active_mask.ffn_w4a4);
                 launch_swiglu(d_gate_up, d_mlp_mid, num_logits, inter, stream);
-                launch_nvfp4_linear(L.mlp_down, d_mlp_mid, d_mlp_out, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream, target_nvfp4_mask.ffn_w4a4);
+                launch_nvfp4_linear(L.mlp_down, d_mlp_mid, d_mlp_out, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream, active_mask.ffn_w4a4);
                 if (shard.tp_size == 2) {
                     launch_allreduce_bf16_2gpu(*comm, shard.rank, d_mlp_out, d_mlp_out, num_logits * H, stream);
                 }
@@ -816,15 +917,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 }
             }
 
-            if (!trace_on && nvfp4_can_cublaslt_preamax(L.o_proj, T, dequant_scratch_elems, target_nvfp4_mask.o_w4a4)) {
-                uint32_t* amax_ptr = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, qd);
-                CUDA_CHECK(cudaMemsetAsync(amax_ptr, 0, sizeof(uint32_t), stream));
-                launch_attention_gate(d_qkvg, d_attn_out, d_gated, T, qd, kd, stream, amax_ptr);
-                launch_cublaslt_nvfp4_preamax(L.o_proj, d_gated, d_o_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
-            } else {
-                launch_attention_gate(d_qkvg, d_attn_out, d_gated, T, qd, kd, stream);
-                launch_nvfp4_linear(L.o_proj, d_gated, d_o_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream, target_nvfp4_mask.o_w4a4);
-            }
+            run_o_proj(L.o_proj, T, false);
             if (shard.tp_size == 2) {
                 launch_allreduce_bf16_2gpu(*comm, shard.rank, d_o_out, d_o_out, T * H, stream);
             }
@@ -832,8 +925,8 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             if (!trace_on && launch_post_norm_res_pre_norm_nvfp4_linear(
                     L.mlp_gate_up, d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_gate_up,
                     T, H, cfg.post_norm_eps, cfg.rms_norm_eps, d_dequant_scratch,
-                    dequant_scratch_elems, cublas, stream, target_nvfp4_mask.ffn_w4a4)) {
-            } else if (!trace_on && nvfp4_can_cublaslt_preamax(L.mlp_gate_up, T, dequant_scratch_elems, target_nvfp4_mask.ffn_w4a4)) {
+                    dequant_scratch_elems, cublas, stream, active_mask.ffn_w4a4)) {
+            } else if (!trace_on && nvfp4_can_cublaslt_preamax(L.mlp_gate_up, T, dequant_scratch_elems, active_mask.ffn_w4a4)) {
                 uint32_t* amax_ptr = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, H);
                 CUDA_CHECK(cudaMemsetAsync(amax_ptr, 0, sizeof(uint32_t), stream));
                 launch_post_norm_res_pre_norm(
@@ -844,15 +937,15 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 launch_post_norm_res_pre_norm(
                     d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_h,
                     T, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream);
-                launch_nvfp4_linear(L.mlp_gate_up, d_h, d_gate_up, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream, target_nvfp4_mask.ffn_w4a4);
+                launch_nvfp4_linear(L.mlp_gate_up, d_h, d_gate_up, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream, active_mask.ffn_w4a4);
             }
 
             if (!trace_on && launch_swiglu_nvfp4_linear(
                     L.mlp_down, d_gate_up, d_mlp_out, T, inter, d_dequant_scratch,
-                    dequant_scratch_elems, cublas, stream, target_nvfp4_mask.ffn_w4a4)) {
+                    dequant_scratch_elems, cublas, stream, active_mask.ffn_w4a4)) {
             } else {
                 launch_swiglu(d_gate_up, d_mlp_mid, T, inter, stream);
-                launch_nvfp4_linear(L.mlp_down, d_mlp_mid, d_mlp_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream, target_nvfp4_mask.ffn_w4a4);
+                launch_nvfp4_linear(L.mlp_down, d_mlp_mid, d_mlp_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream, active_mask.ffn_w4a4);
             }
             if (shard.tp_size == 2) {
                 launch_allreduce_bf16_2gpu(*comm, shard.rank, d_mlp_out, d_mlp_out, T * H, stream);
@@ -864,14 +957,20 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                     ? kv_last_slice
                     : weights.layers[i + 1].qkvg_proj;
                 const bool next_allow_w4a4 = (sparse_last_layer && i + 1 == last_layer_idx)
-                    ? target_nvfp4_mask.kv_w4a4 : target_nvfp4_mask.qg_w4a4;
-                const bool pre_next = nvfp4_can_cublaslt_preamax(next_qkvg, T, dequant_scratch_elems, next_allow_w4a4);
+                    ? active_mask.kv_w4a4 : active_mask.qg_w4a4;
+                next_static = nvfp4_static_scale(next_qkvg) && !(sparse_last_layer && i + 1 == last_layer_idx) &&
+                    active_mask.qg_w4a4 && active_mask.kv_w4a4 && nvfp4_residual_mode != Nvfp4ResidualMode::Attn &&
+                    launch_post_norm_res_pre_norm_to_nvfp4_static(next_qkvg, d_x, d_mlp_out, L.post_ff_norm,
+                        weights.layers[i + 1].in_norm, T, H, cfg.post_norm_eps, cfg.rms_norm_eps,
+                        d_dequant_scratch, dequant_scratch_elems, stream, true);
+                const bool pre_next = !nvfp4_static_scale(next_qkvg) &&
+                    nvfp4_residual_mode != Nvfp4ResidualMode::Attn && nvfp4_can_cublaslt_preamax(next_qkvg, T, dequant_scratch_elems, next_allow_w4a4);
                 uint32_t* next_amax = nullptr;
                 if (pre_next) {
                     next_amax = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, H);
                     CUDA_CHECK(cudaMemsetAsync(next_amax, 0, sizeof(uint32_t), stream));
                 }
-                launch_post_norm_res_pre_norm(
+                if (!next_static) launch_post_norm_res_pre_norm(
                     d_x, d_mlp_out, L.post_ff_norm, weights.layers[i + 1].in_norm, d_h,
                     T, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream, next_amax);
                 next_qkvg_has_amax = pre_next;
@@ -916,7 +1015,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         }
 
         // 4. LM head + softcap argmax / stochastic sampling
-        launch_nvfp4_linear(weights.lm_head, d_final_h, d_logits, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream, target_nvfp4_mask.lm_head_w4a4);
+        launch_nvfp4_linear(weights.lm_head, d_final_h, d_logits, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream, active_mask.lm_head_w4a4);
 
         if (sample_mode == 0) {
             launch_logit_softcap_argmax(
@@ -958,7 +1057,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                                 !sparse_last_layer && (req.trace == nullptr) && !req.return_top10 &&
                                 (T <= 192) && (sample_mode != 2);
     if (graph_eligible) {
-        DecodeGraphKey key{T, num_logits, splits_sliding, splits_global, attn_bq, sample_mode, custom_logit_idx, req.capture_dflash_feats, req.is_tree};
+        DecodeGraphKey key{T, num_logits, splits_sliding, splits_global, attn_bq, sample_mode, custom_logit_idx, req.capture_dflash_feats, req.is_tree, is_prefill};
         auto& entry = decode_graphs[key];
         ++entry.hits;
         if (entry.exec != nullptr) {
@@ -1082,8 +1181,17 @@ void GlimmerEngine::init(const EngineOptions& opts) {
     opts_ = opts;
     const auto target_policy = resolve_nvfp4_policy(opts.target_nvfp4_policy, "NVBLINK_NVFP4_POLICY");
     const auto draft_policy = resolve_nvfp4_policy(opts.draft_nvfp4_policy, "NVBLINK_DRAFT_NVFP4_POLICY", true);
-    if (opts.verbose) std::fprintf(stderr, "[nvfp4] target=%s draft=%s\n",
-                                   nvfp4_policy_name(target_policy), nvfp4_policy_name(draft_policy));
+    opts_.prefill_nvfp4_policy = nvfp4_policy_name(resolve_phase_policy(
+        opts.prefill_nvfp4_policy, "NVBLINK_PREFILL_NVFP4_POLICY", target_policy));
+    opts_.verify_nvfp4_policy = nvfp4_policy_name(resolve_phase_policy(
+        opts.verify_nvfp4_policy, "NVBLINK_VERIFY_NVFP4_POLICY", target_policy));
+    opts_.nvfp4_residual_mode = nvfp4_residual_mode_name(resolve_nvfp4_residual_mode(opts.nvfp4_residual_mode));
+    if (const char* path = std::getenv("NVBLINK_ATTN_STATIC_SCALES"); path && opts_.attn_static_scales_path.empty())
+        opts_.attn_static_scales_path = path;
+    if (opts.verbose) std::fprintf(stderr, "[nvfp4] target=%s draft=%s prefill=%s verify=%s residual=%s static=%s\n",
+        nvfp4_policy_name(target_policy), nvfp4_policy_name(draft_policy), opts_.prefill_nvfp4_policy.c_str(),
+        opts_.verify_nvfp4_policy.c_str(), opts_.nvfp4_residual_mode.c_str(),
+        opts_.attn_static_scales_path.empty() ? "off" : opts_.attn_static_scales_path.c_str());
     if (opts_.devices.empty() || opts_.devices.size() > 2) {
         throw std::invalid_argument("GlimmerEngine supports 1 or 2 devices per replica");
     }
@@ -1145,7 +1253,7 @@ void GlimmerEngine::init(const EngineOptions& opts) {
     if (tp_size_ == 1) {
         RankShard s = make_rank_shard(cfg_, 1, 0, 1.0f);
         workers_[0]->init(cfg_, s, opts_.model_dir, opts_.draft_model_dir, opts_.devices[0], opts_.max_batch, max_context_,
-                          opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, target_policy, draft_policy);
+                          opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, target_policy, draft_policy, opts_);
         num_global_blocks_ = workers_[0]->num_global_blocks;
     } else {
         // Probe uniform global block count across both TP2 ranks (min of both cards' capacity)
@@ -1156,13 +1264,13 @@ void GlimmerEngine::init(const EngineOptions& opts) {
         std::thread t0([&] {
             try {
                 workers_[0]->init(cfg_, s0, opts_.model_dir, opts_.draft_model_dir, opts_.devices[0], opts_.max_batch, max_context_,
-                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, target_policy, draft_policy);
+                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, target_policy, draft_policy, opts_);
             } catch (...) { e0 = std::current_exception(); }
         });
         std::thread t1([&] {
             try {
                 workers_[1]->init(cfg_, s1, opts_.model_dir, opts_.draft_model_dir, opts_.devices[1], opts_.max_batch, max_context_,
-                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, target_policy, draft_policy);
+                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, target_policy, draft_policy, opts_);
             } catch (...) { e1 = std::current_exception(); }
         });
         t0.join();

@@ -1,4 +1,5 @@
 #include "kernels_nvfp4.cuh"
+#include "kernels_core.cuh"
 
 #include <cassert>
 #include <cmath>
@@ -16,6 +17,24 @@ template<class F> void rejects(F fn) {
 }
 
 void cpu_tests() {
+    unsetenv("NVBLINK_NVFP4_RESIDUAL");
+    assert(resolve_nvfp4_residual_mode("") == Nvfp4ResidualMode::None);
+    setenv("NVBLINK_NVFP4_RESIDUAL", "attn", 1);
+    assert(resolve_nvfp4_residual_mode("") == Nvfp4ResidualMode::Attn);
+    assert(resolve_nvfp4_residual_mode("o") == Nvfp4ResidualMode::OProj);
+    rejects([] { parse_nvfp4_residual_mode("all"); });
+    unsetenv("NVBLINK_NVFP4_RESIDUAL");
+    for (auto key : {"NVBLINK_PREFILL_NVFP4_POLICY", "NVBLINK_VERIFY_NVFP4_POLICY"}) {
+        unsetenv(key);
+        auto fallback = Nvfp4Policy::W4A16All;
+        assert(resolve_phase_policy("", key, fallback) == fallback);
+        setenv(key, "w4a16_kv", 1);
+        assert(resolve_phase_policy("", key, fallback) == Nvfp4Policy::W4A16Kv);
+        assert(resolve_phase_policy("baseline", key, fallback) == Nvfp4Policy::Baseline);
+        setenv(key, "bogus", 1);
+        rejects([&] { resolve_phase_policy("", key, fallback); });
+        unsetenv(key);
+    }
     const char* names[] = {"baseline", "w4a16_lm_head", "w4a16_kv", "w4a16_kv_lm_head",
         "w4a16_kv_o_lm_head", "w4a16_qkvg_lm_head", "w4a16_attn_lm_head", "w4a16_all"};
     // QG, KV, O, FFN, LM head, FC
@@ -121,6 +140,76 @@ void check_bf16_paths(CublasLtRunner& blas, int N) {
     CUDA_CHECK(cudaFree(w.scale));
 }
 
+// An identity projection makes the exact reference independent of GEMM rounding.
+void check_residual(CublasLtRunner& blas) {
+    using BF = __nv_bfloat16;
+    constexpr int M = 192, K = 256, kd = 128, count = M*K, elems = 1<<20;
+    Nvfp4Matrix w;
+    w.N = w.K = w.seg_ends[0] = K;
+    w.num_segments = 1;
+    w.seg_scale2[0] = 1.f;
+    w.weight = alloc<uint8_t>(K*K/2);
+    w.scale = alloc<uint8_t>(K*K/16);
+    w.scale_swizzled = alloc<uint8_t>(nvfp4_swizzled_scale_bytes(K,K));
+    std::vector<uint8_t> eye(K*K/2);
+    for (int i = 0; i < K; ++i) eye[(i*K+i)/2] = 2 << (4*(i%2));
+    CUDA_CHECK(cudaMemcpy(w.weight, eye.data(), eye.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(w.scale, 0x38, K*K/16));
+    launch_nvfp4_swizzle_scales(w.scale, w.scale_swizzled, K, K, nullptr);
+    auto x = alloc<BF>(count), y = alloc<BF>(count), stack = alloc<BF>(2*count);
+    auto scratch = alloc<BF>(elems), gated = alloc<BF>(count), qkvg = alloc<BF>(M*(2*K+2*kd));
+    std::vector<BF> input(count);
+    for (int i = 0; i < count; ++i)
+        input[i] = __float2bfloat16(std::sin(i*.173f) + .31f*std::cos(i*.019f));
+    auto upload = [&] {
+        CUDA_CHECK(cudaMemcpy(x, input.data(), count*sizeof(BF), cudaMemcpyHostToDevice));
+    };
+    auto read = [&] {
+        std::vector<BF> out(count);
+        CUDA_CHECK(cudaMemcpy(out.data(), y, count*sizeof(BF), cudaMemcpyDeviceToHost));
+        return out;
+    };
+    auto run = [&](bool residual, bool two = false) {
+        if (residual) {
+            assert(nvfp4_can_cublaslt_residual(w, M, elems, true, two));
+            launch_cublaslt_nvfp4_residual(w, x, y, M, scratch, elems, blas, nullptr,
+                                          stack, {4.f, two, false}, false);
+        } else {
+            assert(launch_nvfp4_linear(w, x, y, M, scratch, elems, blas, nullptr));
+        }
+        return read();
+    };
+    auto rmse = [&](const auto& a, const auto& b) {
+        double sum = 0;
+        for (int i = 0; i < count; ++i) {
+            double d = __bfloat162float(a[i]) - __bfloat162float(b[i]);
+            sum += d*d;
+        }
+        return std::sqrt(sum/count);
+    };
+    upload();
+    auto one = run(false), two = run(true), separate = run(true, true);
+    assert(rmse(input, two)*3 < rmse(input, one));
+    assert(rmse(two, separate) <= .01*rmse(two, std::vector<BF>(count, __float2bfloat16(0.f))));
+    w.input_scale = .001f;
+    // Zero gate logits make the sigmoid exactly 1/2, so BF16 staging is exact.
+    CUDA_CHECK(cudaMemset(qkvg, 0, M*(2*K+2*kd)*sizeof(BF)));
+    launch_attention_gate(qkvg, x, gated, M, K, kd, nullptr);
+    launch_cublaslt_nvfp4_residual(w, gated, y, M, scratch, elems, blas, nullptr, stack, {}, false);
+    auto unfused = read();
+    launch_attention_gate_nvfp4_linear(w, qkvg, x, y, M, kd, scratch, elems, blas, nullptr, stack, {}, true);
+    assert(rmse(unfused, read()) == 0);
+    one = run(false);
+    two = run(true);
+    for (int i = count/2; i < count; ++i)
+        input[i] = __float2bfloat16(100.f*__bfloat162float(input[i]));
+    upload();
+    assert(!std::memcmp(one.data(), run(false).data(), count/2*sizeof(BF)));
+    assert(!std::memcmp(two.data(), run(true).data(), count/2*sizeof(BF)));
+    for (auto p : {x,y,stack,scratch,gated,qkvg}) CUDA_CHECK(cudaFree(p));
+    for (auto p : {w.weight,w.scale,w.scale_swizzled}) CUDA_CHECK(cudaFree(p));
+}
+
 void gpu_tests() {
     using BF = __nv_bfloat16;
     constexpr int D = 128, K = 256, N = 4 * D, Mmax = 192, scratch_n = 1 << 20;
@@ -128,6 +217,7 @@ void gpu_tests() {
     blas.init(0, nullptr);
     int major;
     CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0));
+    if (major == 12) check_residual(blas);
     Nvfp4Matrix w;
     w.N = N;
     w.K = K;

@@ -136,7 +136,7 @@ STATE_KEY = web.AppKey('state', _AppState)
 
 
 class EngineSubprocessManager:
-    def __init__(self, model_dir=MODEL_DIR, tp=2, devices='1,3', max_batch=24, max_context=131072, prefill_chunk=2048, gpu_mem_util=0.88, cpu_kv_gb=32, cpu_tail_slots=128, tree_size=None, executable=DEFAULT_EXECUTABLE, timeout=180, gpu_reserve_gb=None, name=None, speed_weight=1.0, prefill_weight=None, decode_weight=None, soft_prompt_cap=None, disk_kv_dir=None, disk_kv_gb=0.0, disk_tail_slots=0, speculative=None, draft_model_dir=None, gamma=None, tp_split="auto", socket=None, nvfp4_policy=None, draft_nvfp4_policy=None):
+    def __init__(self, model_dir=MODEL_DIR, tp=2, devices='1,3', max_batch=24, max_context=131072, prefill_chunk=2048, gpu_mem_util=0.88, cpu_kv_gb=32, cpu_tail_slots=128, tree_size=None, executable=DEFAULT_EXECUTABLE, timeout=180, gpu_reserve_gb=None, name=None, speed_weight=1.0, prefill_weight=None, decode_weight=None, soft_prompt_cap=None, disk_kv_dir=None, disk_kv_gb=0.0, disk_tail_slots=0, speculative=None, draft_model_dir=None, gamma=None, tp_split="auto", socket=None, nvfp4_policy=None, draft_nvfp4_policy=None, attn_static_scales=None, nvfp4_residual=None, verify_nvfp4_policy=None, prefill_nvfp4_policy=None):
         self.tempdir = tempfile.TemporaryDirectory(prefix='nvblink-engine-')
         self.socket = str(socket or Path(self.tempdir.name) / 'engine.sock')
         self.args = [str(executable), '--serve', '--socket', self.socket, '--model-dir', str(model_dir), '--tp', str(tp), '--devices', str(devices), '--max-batch', str(max_batch), '--max-context', str(max_context), '--prefill-chunk', str(prefill_chunk), '--gpu-mem-util', str(gpu_mem_util), '--cpu-kv-gb', str(cpu_kv_gb), '--cpu-tail-slots', str(cpu_tail_slots)]
@@ -150,6 +150,14 @@ class EngineSubprocessManager:
             self.args += ['--nvfp4-policy', nvfp4_policy]
         if draft_nvfp4_policy:
             self.args += ['--draft-nvfp4-policy', draft_nvfp4_policy]
+        if attn_static_scales is not None:
+            self.args += ['--attn-static-scales', attn_static_scales]
+        if nvfp4_residual is not None:
+            self.args += ['--nvfp4-residual', nvfp4_residual]
+        if verify_nvfp4_policy is not None:
+            self.args += ['--verify-nvfp4-policy', verify_nvfp4_policy]
+        if prefill_nvfp4_policy is not None:
+            self.args += ['--prefill-nvfp4-policy', prefill_nvfp4_policy]
         if draft_model_dir is not None:
             self.args += ['--draft-model-dir', str(draft_model_dir)]
         if gamma is not None:
@@ -789,6 +797,10 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
                     raise ConnectionError('Engine disconnected')
                 fields = ('active_decode', 'active_prefill', 'waiting', 'gpu_blocks_active', 'gpu_blocks_cached', 'gpu_blocks_free', 'gpu_blocks_total', 'cpu_blocks_cached', 'cpu_blocks_max', 'cpu_tails_cached', 'cpu_tails_max', 'prefix_hits', 'prefix_misses', 'cpu_block_restores', 'cpu_tail_restores', 'disk_blocks_cached', 'disk_blocks_max', 'disk_tails_cached', 'disk_tails_max', 'disk_block_restores', 'disk_tail_restores', 'disk_evictions', 'cached_tokens_total', 'prompt_tokens_total', 'gen_tokens_total', 'running')
                 stats = {k: sum(v.get(k, 0) for _, v in pairs) for k in fields if any(k in v for _, v in pairs)}
+                for field in ('prefill_nvfp4_policy', 'verify_nvfp4_policy', 'nvfp4_residual_mode'):
+                    values = {v[field] for _, v in pairs if field in v}
+                    if values:
+                        stats[field] = values.pop() if len(values) == 1 else 'mixed'
                 total = sum(v.get('gen_tokens_total', 0) for _, v in pairs)
                 stats['mean_accept_len'] = sum(v.get('mean_accept_len', 0) * v.get('gen_tokens_total', 0) for _, v in pairs) / total if total else 0
                 stats['replicas'] = [{'name': r.name, 'weight': r.speed_weight, 'in_flight_reqs': r.in_flight_reqs, **v, 'prefill_weight': round(r.prefill_weight, 3), 'decode_weight': round(r.decode_weight, 3), 'obs_prefill_tok_s': round(r.obs_prefill_rate or (r.ema_prefill_work / r.ema_prefill_busy_s if r.ema_prefill_busy_s else 0.0), 1), 'obs_decode_tok_s': round(r.obs_decode_rate or (r.ema_decode_tokens / r.ema_decode_busy_s if r.ema_decode_busy_s else 0.0), 1)} for r, v in pairs]
@@ -1241,6 +1253,10 @@ def main():
     p.add_argument('--model-dir', default=str(MODEL_DIR))
     p.add_argument('--nvfp4-policy')
     p.add_argument('--draft-nvfp4-policy')
+    p.add_argument('--attn-static-scales')
+    p.add_argument('--nvfp4-residual')
+    p.add_argument('--verify-nvfp4-policy')
+    p.add_argument('--prefill-nvfp4-policy')
     p.add_argument('--draft-model-dir')
     p.add_argument('--int4-model-dir', default='auto')
     p.add_argument('--int4-draft-model-dir')
@@ -1264,8 +1280,8 @@ def main():
     p.add_argument('--port', type=int, default=8000)
     p.add_argument('--api-key')
     a = p.parse_args()
-    if a.engine_socket and (a.nvfp4_policy or a.draft_nvfp4_policy):
-        p.error('--nvfp4-policy and --draft-nvfp4-policy cannot be used with --engine-socket')
+    if a.engine_socket and (a.attn_static_scales is not None or a.nvfp4_residual is not None or a.verify_nvfp4_policy is not None or a.prefill_nvfp4_policy is not None or a.nvfp4_policy is not None or a.draft_nvfp4_policy is not None):
+        p.error('NVFP4 precision options cannot be used with --engine-socket')
     if not 1 <= a.dflash_n_draft <= 15: p.error('--dflash-n-draft must be between 1 and 15')
     if not 1 <= a.max_context <= 1048576: p.error('--max-context must be between 1 and 1048576')
     if a.tp_split != 'auto':
@@ -1301,7 +1317,7 @@ def main():
             if a.max_batch is not None: item['max_batch'] = a.max_batch
             if a.gpu_mem_util is not None: item['gpu_mem_util'] = a.gpu_mem_util
             if a.gpu_reserve_gb is not None: item['gpu_reserve_gb'] = a.gpu_reserve_gb
-            managers.append(EngineSubprocessManager(model_dir=int4_model if use_int4 else a.model_dir, executable=a.engine_bin, nvfp4_policy=a.nvfp4_policy, draft_nvfp4_policy=a.draft_nvfp4_policy, speculative=spec, draft_model_dir=int4_draft if use_int4 else draft, gamma=a.dflash_n_draft, tp_split=tp_split, name='gpu-'+item['devices'], **item))
+            managers.append(EngineSubprocessManager(model_dir=int4_model if use_int4 else a.model_dir, executable=a.engine_bin, nvfp4_policy=a.nvfp4_policy, draft_nvfp4_policy=a.draft_nvfp4_policy, attn_static_scales=a.attn_static_scales, nvfp4_residual=a.nvfp4_residual, verify_nvfp4_policy=a.verify_nvfp4_policy, prefill_nvfp4_policy=a.prefill_nvfp4_policy, speculative=spec, draft_model_dir=int4_draft if use_int4 else draft, gamma=a.dflash_n_draft, tp_split=tp_split, name='gpu-'+item['devices'], **item))
         manager = MultiReplicaManager(managers, best_effort=a.replicas == 'auto' and groups is None)
     web.run_app(create_app(engine_socket=a.engine_socket, model_dir=a.model_dir, served_model_name=a.served_model_name, api_key=a.api_key, manager=manager), host=a.host, port=a.port, handler_cancellation=True)
 
