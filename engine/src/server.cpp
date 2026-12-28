@@ -794,7 +794,6 @@ int run_serve_daemon(const ServeConfig& sc) {
                 }
                 const int advance = accepted + 1;
                 ++verify_steps_total;
-                verify_accepted_draft_tokens += accepted;
                 verify_advance_total += uint64_t(advance);
                 r->decode_s += elapsed;
                 r->decode_steps += advance;
@@ -819,6 +818,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                 for(int j=0;j<accepted && !finished;++j) push_tok(dr.draft_ids[j], true);
                 if(!finished) push_tok(replacement, false);
                 verify_tokens_total += batch_emit.size();
+                verify_accepted_draft_tokens += uint64_t(committed_draft);
                 kv.commit_full_blocks(r->slot, r->committed, int(r->committed.size()));
                 if(!batch_emit.empty()) ipc.send_tokens(r->cmd.id, batch_emit);
                 ingest_items.push_back({r->slot,p0,1+committed_draft,off});
@@ -906,7 +906,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                     const int advance = accepted + 1;
                     verify_tokens_total += batch_emit.size();
                     ++verify_steps_total;
-                    verify_accepted_draft_tokens += accepted;
+                    verify_accepted_draft_tokens += uint64_t(path.size() - 1);
                     verify_advance_total += uint64_t(advance);
                     r->decode_s += elapsed;
                     r->decode_steps += advance;

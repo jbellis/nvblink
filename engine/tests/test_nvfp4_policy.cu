@@ -173,6 +173,22 @@ void gpu_tests() {
     for (auto p : {x,y,ref,scratch}) CUDA_CHECK(cudaFree(p));
     for (auto p : {w.weight,w.scale,w.scale_swizzled}) CUDA_CHECK(cudaFree(p));
     for (int width : {512, 8704}) check_bf16_paths(blas, width);
+    {
+        auto a = alloc<BF>(128 * 256), b = alloc<BF>(256 * 256), c = alloc<BF>(128 * 256);
+        CUDA_CHECK(cudaMemset(a, 0, 128 * 256 * sizeof(BF)));
+        CUDA_CHECK(cudaMemset(b, 0, 256 * 256 * sizeof(BF)));
+        blas.plan_cache.clear();
+        const uint64_t tunes0 = blas.nvfp4_tune_calls;
+        blas.enable_autotune = true;
+        blas.gemm_bf16_nt(128, 256, 256, a, 256, b, 256, c, 256);
+        assert(blas.nvfp4_tune_calls == tunes0 + 1);
+        assert(blas.plan_cache.size() == 1);
+        blas.enable_autotune = false;
+        blas.gemm_bf16_nt(128, 256, 256, a, 256, b, 256, c, 256);
+        assert(blas.nvfp4_tune_calls == tunes0 + 1);
+        assert(blas.plan_cache.size() == 2);
+        for (auto p : {a, b, c}) CUDA_CHECK(cudaFree(p));
+    }
     blas.destroy(0);
 }
 

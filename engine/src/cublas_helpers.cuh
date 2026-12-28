@@ -46,6 +46,7 @@ struct CudaTimer {
 struct GemmCacheKey {
     int M, N, K, lda, ldb, ldc;
     bool f32_out;
+    bool tuned;
     bool operator==(const GemmCacheKey& o) const = default;
 };
 
@@ -58,6 +59,7 @@ struct GemmCacheHash {
         h ^= static_cast<size_t>(k.ldb) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= static_cast<size_t>(k.ldc) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= static_cast<size_t>(k.f32_out) * 0x517cc1b727220a95ULL;
+        h ^= static_cast<size_t>(k.tuned) * 0x94d049bb133111ebULL;
         return h;
     }
 };
@@ -158,7 +160,13 @@ struct CublasLtRunner {
         float beta,
         bool allow_tune = true) const {
 
-        GemmCacheKey key{M, N, K, lda_rm, ldb_rm, ldc_rm, f32_out};
+        const bool hot_m = enable_autotune && allow_tune && beta == 0.0f &&
+            (M == 4096 || M == 2048 || M == 1024 || M == 512 || M == 256 || M == 192 || M == 176 || M == 128 || M == 64 || M == 32 || M == 24 || M == 16 || M == 8);
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (hot_m) cudaStreamIsCapturing(stream, &cap);
+        const bool want_tune = hot_m && cap == cudaStreamCaptureStatusNone;
+
+        GemmCacheKey key{M, N, K, lda_rm, ldb_rm, ldc_rm, f32_out, want_tune};
         auto it = plan_cache.find(key);
         if (it != plan_cache.end()) {
             return it->second.valid ? &it->second : nullptr;
@@ -213,15 +221,11 @@ struct CublasLtRunner {
             return nullptr;
         }
 
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        cudaStreamIsCapturing(stream, &cap);
-
         plan.algo = results[0].algo;
         plan.valid = true;
 
         // Autotune hot A=8 decode/tree M shapes (including K=5 M=40) + explicit split-K variants
-        const bool hot_m = enable_autotune && allow_tune && (M == 4096 || M == 2048 || M == 1024 || M == 512 || M == 256 || M == 192 || M == 176 || M == 128 || M == 64 || M == 32 || M == 24 || M == 16 || M == 8);
-        if (cap == cudaStreamCaptureStatusNone && beta == 0.0f && hot_m) {
+        if (want_tune) {
             const double tune_start = now_ms();
             const int limit = M > 64 ? std::min(returned, 16) : returned;
             std::vector<cublasLtMatmulAlgo_t> candidates;

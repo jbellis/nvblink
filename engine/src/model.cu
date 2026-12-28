@@ -245,19 +245,34 @@ void GlimmerWorker::init(
         dflash->init(draft_model_dir, cfg, shard, dev, max_batch, stream, &cublas, verbose, draft_policy);
     }
 
-    // Size global paged KV pool from remaining free VRAM
+    // Size and allocate global paged KV pool BEFORE optional BF16 weight caching so
+    // non-baseline policies retain the exact same KV block capacity as baseline.
     CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
     const size_t block_bytes = use_fp8_kv ? global_block_bytes_fp8(shard.local_kv_heads)
                                           : global_block_bytes(shard.local_kv_heads);
     constexpr size_t GiB = 1ULL << 30;
     const size_t reserve_bytes = size_t(gpu_reserve_gb * double(GiB));
     const size_t max_useful = std::min<size_t>(65536, size_t(max_batch) * max_blocks_per_slot);
+    if (forced_global_blocks > 0) {
+        num_global_blocks = forced_global_blocks;
+    } else {
+        const size_t usable = (free_mem > reserve_bytes) ? static_cast<size_t>((free_mem - reserve_bytes) * gpu_mem_util) : 0;
+        // Cap global blocks at a sensible ceiling (e.g. max_batch * max_blocks_per_slot or 65536 blocks = 2M tokens)
+        num_global_blocks = static_cast<int>(std::min(usable / block_bytes, max_useful));
+        if (num_global_blocks < 64) {
+            throw std::runtime_error("Insufficient VRAM on GPU " + std::to_string(dev) +
+                                     " for global KV cache (free=" + std::to_string(free_mem / (1024 * 1024)) + " MiB)");
+        }
+    }
+    const size_t global_pool_bytes = size_t(num_global_blocks) * block_bytes;
+    CUDA_CHECK(cudaMalloc(&d_global_pool, global_pool_bytes));
+    if (use_fp8_kv) CUDA_CHECK(cudaMemset(d_global_pool, 0, global_pool_bytes));
+
     const char* disable_cache = std::getenv("NVBLINK_DISABLE_W4A16_BF16_CACHE");
-    if (use_w4a16 && (!disable_cache || disable_cache[0] != '1') &&
+    if (use_w4a16 && (!disable_cache || std::strcmp(disable_cache, "1") != 0) &&
         weights.layers[0].qkvg_proj.quant == WeightQuant::NVFP4) {
-        const size_t kv_floor = forced_global_blocks > 0 ? size_t(forced_global_blocks) * block_bytes
-            : std::min(max_useful * block_bytes, 10 * GiB);
-        const size_t keep = reserve_bytes + kv_floor + GiB / 2;
+        CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
+        const size_t keep = reserve_bytes + GiB / 2;
         const size_t budget = free_mem > keep ? free_mem - keep : 0;
         std::vector<Nvfp4Matrix*> plan;
         auto consider = [&](Nvfp4Matrix& w) {
@@ -291,23 +306,8 @@ void GlimmerWorker::init(
                 w->bf16_cache = dst;
             }
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
         }
     }
-    if (forced_global_blocks > 0) {
-        num_global_blocks = forced_global_blocks;
-    } else {
-        const size_t usable = (free_mem > reserve_bytes) ? static_cast<size_t>((free_mem - reserve_bytes) * gpu_mem_util) : 0;
-        // Cap global blocks at a sensible ceiling (e.g. max_batch * max_blocks_per_slot or 65536 blocks = 2M tokens)
-        num_global_blocks = static_cast<int>(std::min(usable / block_bytes, max_useful));
-        if (num_global_blocks < 64) {
-            throw std::runtime_error("Insufficient VRAM on GPU " + std::to_string(dev) +
-                                     " for global KV cache (free=" + std::to_string(free_mem / (1024 * 1024)) + " MiB)");
-        }
-    }
-    const size_t global_pool_bytes = size_t(num_global_blocks) * block_bytes;
-    CUDA_CHECK(cudaMalloc(&d_global_pool, global_pool_bytes));
-    if (use_fp8_kv) CUDA_CHECK(cudaMemset(d_global_pool, 0, global_pool_bytes));
 
     if (verbose) {
         std::fprintf(stderr,

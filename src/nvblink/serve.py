@@ -1264,6 +1264,8 @@ def main():
     p.add_argument('--port', type=int, default=8000)
     p.add_argument('--api-key')
     a = p.parse_args()
+    if a.engine_socket and (a.nvfp4_policy or a.draft_nvfp4_policy):
+        p.error('--nvfp4-policy and --draft-nvfp4-policy cannot be used with --engine-socket')
     if not 1 <= a.dflash_n_draft <= 15: p.error('--dflash-n-draft must be between 1 and 15')
     if not 1 <= a.max_context <= 1048576: p.error('--max-context must be between 1 and 1048576')
     if a.tp_split != 'auto':

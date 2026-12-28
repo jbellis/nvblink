@@ -105,7 +105,9 @@ async def test_router_pull_queue_and_cancel():
     assert len(router._cold_queue) == 0
 
 
-def test_nvfp4_policy_args():
+def test_nvfp4_policy_args(monkeypatch):
+    import sys
+    from nvblink import serve
     from nvblink.serve import EngineSubprocessManager
 
     default = EngineSubprocessManager()
@@ -114,3 +116,9 @@ def test_nvfp4_policy_args():
     manager = EngineSubprocessManager(nvfp4_policy='w4a16_kv', draft_nvfp4_policy='w4a16_all')
     assert manager.args[manager.args.index('--nvfp4-policy') + 1] == 'w4a16_kv'
     assert manager.args[manager.args.index('--draft-nvfp4-policy') + 1] == 'w4a16_all'
+
+    for flag in (['--nvfp4-policy', 'w4a16_kv'], ['--draft-nvfp4-policy', 'w4a16_all']):
+        monkeypatch.setattr(sys, 'argv', ['nvblink-serve', '--engine-socket', '/tmp/engine.sock', *flag])
+        with pytest.raises(SystemExit) as exc:
+            serve.main()
+        assert exc.value.code == 2
