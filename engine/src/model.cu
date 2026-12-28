@@ -836,7 +836,11 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             // Final global layer with fewer logit rows than T: project & store K/V for all T tokens,
             // then run Q/G, global attention, o_proj, and MLP ONLY on the num_logits output rows.
             if (sparse_last_layer && i == last_layer_idx) {
-                if (next_qkvg_has_amax) {
+                if (nvfp4_residual_mode == Nvfp4ResidualMode::Attn &&
+                    residual_for(kv_last_slice, T, active_mask.kv_w4a4)) {
+                    launch_cublaslt_nvfp4_residual(kv_last_slice, d_h, d_qkvg, T, d_dequant_scratch,
+                        dequant_scratch_elems, cublas, stream, d_gate_up, residual_options, false);
+                } else if (next_qkvg_has_amax) {
                     launch_cublaslt_nvfp4_preamax(kv_last_slice, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
                 } else {
                     launch_nvfp4_linear(kv_last_slice, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream, active_mask.kv_w4a4);
