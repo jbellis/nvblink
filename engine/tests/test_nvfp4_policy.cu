@@ -62,6 +62,27 @@ void cpu_tests() {
     setenv(env, "unknown", 1);
     rejects([&]{ resolve_nvfp4_policy("baseline", env); });
     unsetenv(env);
+
+    // Scale validation rejects non-positive, non-finite, subnormal, and reciprocal-overflow/subnormal values.
+    assert(validate_nvfp4_scale(0.001, "test") == 0.001f);
+    assert(validate_nvfp4_scale(4.0, "test") == 4.0f);
+    for (double bad : {0.0, -1.0, double(NAN), double(INFINITY), 1e-40, 1e-38, 1e38, 1e40})
+        rejects([&]{ validate_nvfp4_scale(bad, "test"); });
+
+    // Static scale provenance: fused-only checkpoint FFN scales stay off generic paths; slice propagates both fields.
+    Nvfp4Matrix qkvg{};
+    qkvg.K = 256;
+    qkvg.N = 512;
+    qkvg.num_segments = 4;
+    qkvg.input_scale = 0.01f;
+    qkvg.input_scale_fused_only = false;
+    assert(nvfp4_static_scale(qkvg));
+    auto kv_cal = slice_qkvg_to_kv(qkvg, 128, 128);
+    assert(kv_cal.input_scale == 0.01f && !kv_cal.input_scale_fused_only && nvfp4_static_scale(kv_cal));
+    qkvg.input_scale_fused_only = true;
+    assert(!nvfp4_static_scale(qkvg));
+    auto kv_ffn = slice_qkvg_to_kv(qkvg, 128, 128);
+    assert(kv_ffn.input_scale == 0.01f && kv_ffn.input_scale_fused_only && !nvfp4_static_scale(kv_ffn));
 }
 
 template<class T> T* alloc(size_t n) {
@@ -210,6 +231,93 @@ void check_residual(CublasLtRunner& blas) {
     for (auto p : {w.weight,w.scale,w.scale_swizzled}) CUDA_CHECK(cudaFree(p));
 }
 
+void check_native_static_scale(CublasLtRunner& blas) {
+    using BF = __nv_bfloat16;
+    constexpr int M = 128, K = 256, D = 128, N = 4 * D, elems = 1 << 20;
+    Nvfp4Matrix w{};
+    w.N = N;
+    w.K = K;
+    w.num_segments = 4;
+    w.weight = alloc<uint8_t>(N * K / 2);
+    w.scale = alloc<uint8_t>(N * K / 16);
+    w.scale_swizzled = alloc<uint8_t>(nvfp4_swizzled_scale_bytes(N, K));
+    for (int i = 0; i < 4; ++i) {
+        w.seg_ends[i] = (i + 1) * D;
+        w.seg_scale2[i] = float(1 << i); // non-uniform -> forces launch_sm120_w4a4
+    }
+    CUDA_CHECK(cudaMemset(w.weight, 0x22, N * K / 2)); // +1.0 nibbles
+    CUDA_CHECK(cudaMemset(w.scale, 0x38, N * K / 16)); // 1.0 FP8 scales
+    launch_nvfp4_swizzle_scales(w.scale, w.scale_swizzled, N, K, nullptr);
+
+    auto x = alloc<BF>(M * K), y = alloc<BF>(M * N), scratch = alloc<BF>(elems);
+    std::vector<BF> hx(M * K), y_dyn(M * N), y_fused(M * N), y_clip(M * N), y_noclip(M * N);
+    for (int m = 0; m < M; ++m) {
+        const float amp = (m < M / 2) ? 0.5f : 12.0f;
+        for (int k = 0; k < K; ++k) hx[m * K + k] = __float2bfloat16(amp);
+    }
+    CUDA_CHECK(cudaMemcpy(x, hx.data(), hx.size() * sizeof(BF), cudaMemcpyHostToDevice));
+
+    auto align256 = [](size_t b) { return (b + 255) & ~size_t(255); };
+    const size_t row_s2_off = align256(align256(size_t(M) * (K >> 1)) + size_t(M) * (K >> 4));
+    auto read_row_scales = [&] {
+        std::vector<float> rs(M);
+        CUDA_CHECK(cudaMemcpy(rs.data(), reinterpret_cast<const uint8_t*>(scratch) + row_s2_off,
+                              M * sizeof(float), cudaMemcpyDeviceToHost));
+        return rs;
+    };
+    auto run_copy = [&](const Nvfp4Matrix& m, std::vector<BF>& out) {
+        assert(launch_nvfp4_linear(m, x, y, M, scratch, elems, blas, nullptr));
+        CUDA_CHECK(cudaMemcpy(out.data(), y, out.size() * sizeof(BF), cudaMemcpyDeviceToHost));
+    };
+
+    // 1. Dynamic baseline: per-row scales differ between low-amp and high-amp halves.
+    run_copy(w, y_dyn);
+    auto rs_dyn = read_row_scales();
+    assert(rs_dyn[0] < rs_dyn[M / 2]);
+
+    // 2. Fused-only checkpoint FFN provenance stays dynamic on both native SM120 and generic cuBLASLt.
+    auto w_ffn = w;
+    w_ffn.input_scale = 1e-4f;
+    w_ffn.input_scale_fused_only = true;
+    run_copy(w_ffn, y_fused);
+    assert(read_row_scales() == rs_dyn);
+    assert(std::memcmp(y_dyn.data(), y_fused.data(), y_dyn.size() * sizeof(BF)) == 0);
+
+    auto w_unif = w;
+    w_unif.num_segments = 1;
+    w_unif.seg_ends[0] = N;
+    w_unif.seg_scale2[0] = 1.0f;
+    std::vector<BF> y_lt_dyn(M * N), y_lt_ffn(M * N);
+    run_copy(w_unif, y_lt_dyn);
+    auto w_unif_ffn = w_unif;
+    w_unif_ffn.input_scale = 1e-4f;
+    w_unif_ffn.input_scale_fused_only = true;
+    run_copy(w_unif_ffn, y_lt_ffn);
+    assert(std::memcmp(y_lt_dyn.data(), y_lt_ffn.data(), y_lt_dyn.size() * sizeof(BF)) == 0);
+
+    // 3. Calibrated static scales on native SM120 override every row scale and affect clipped output.
+    auto w_clip = w;
+    w_clip.input_scale = 1e-4f; // max representable = 2688 * 1e-4 = 0.2688 -> clips both halves
+    run_copy(w_clip, y_clip);
+    auto rs_clip = read_row_scales();
+    for (float s : rs_clip) assert(s == 1e-4f);
+
+    auto w_noclip = w;
+    w_noclip.input_scale = 0.05f; // max representable = 134.4 -> exact for 0.5 and 12.0
+    run_copy(w_noclip, y_noclip);
+    auto rs_noclip = read_row_scales();
+    for (float s : rs_noclip) assert(s == 0.05f);
+
+    // Unclipped high-amp row segment 0 output ~= 256 * 12 = 3072; clipped <= 256 * 0.27 ~= 69.
+    assert(__bfloat162float(y_noclip[(M / 2) * N]) > 2500.0f);
+    assert(__bfloat162float(y_clip[(M / 2) * N]) < 100.0f);
+    // Segment 1 has seg_scale2 = 2x segment 0.
+    assert(std::abs(__bfloat162float(y_noclip[D]) - 2.0f * __bfloat162float(y_noclip[0])) < 1.0f);
+
+    for (auto p : {x, y, scratch}) CUDA_CHECK(cudaFree(p));
+    for (auto p : {w.weight, w.scale, w.scale_swizzled}) CUDA_CHECK(cudaFree(p));
+}
+
 void gpu_tests() {
     using BF = __nv_bfloat16;
     constexpr int D = 128, K = 256, N = 4 * D, Mmax = 192, scratch_n = 1 << 20;
@@ -217,7 +325,10 @@ void gpu_tests() {
     blas.init(0, nullptr);
     int major;
     CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0));
-    if (major == 12) check_residual(blas);
+    if (major == 12) {
+        check_residual(blas);
+        check_native_static_scale(blas);
+    }
     Nvfp4Matrix w;
     w.N = N;
     w.K = K;

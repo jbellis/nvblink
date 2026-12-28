@@ -41,6 +41,7 @@ Nvfp4ResidualMode parse_nvfp4_residual_mode(const std::string& name);
 Nvfp4ResidualMode resolve_nvfp4_residual_mode(const std::string& cli);
 const char* nvfp4_residual_mode_name(Nvfp4ResidualMode mode);
 Nvfp4Policy resolve_phase_policy(const std::string& cli, const char* key, Nvfp4Policy fallback);
+float validate_nvfp4_scale(double value, const char* label);
 bool nvfp4_static_scale(const Nvfp4Matrix& w);
 bool nvfp4_can_cublaslt_residual(const Nvfp4Matrix& w, int M, size_t elems, bool allow, bool two);
 struct ResidualOptions {

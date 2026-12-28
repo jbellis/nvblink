@@ -4,6 +4,7 @@
 #include "kernels_int4.cuh"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -62,6 +63,7 @@ Nvfp4Matrix slice_qkvg_to_kv(const Nvfp4Matrix& qkvg, int qd, int kd) {
         kv.seg_scale2[0] = qkvg.seg_scale2[1];
         kv.seg_scale2[1] = qkvg.seg_scale2[2];
         kv.input_scale = qkvg.input_scale;
+        kv.input_scale_fused_only = qkvg.input_scale_fused_only;
     }
     return kv;
 }
@@ -533,37 +535,44 @@ quantize_bf16_to_nvfp4_kernel(const __nv_bfloat16* __restrict__ x,
                               uint8_t* __restrict__ x_fp4,
                               uint8_t* __restrict__ x_sf,
                               float* __restrict__ x_row_scale2,
-                              int M, int K) {
+                              int M, int K,
+                              float static_scale = 0.0f) {
 #if NVB_HW_FP4
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
     const __nv_bfloat16* row = x + static_cast<size_t>(m) * K;
-    float amax = 0.0f;
-    for (int q = tid; q < (K >> 3); q += 256) {
-        const uint4 v = __ldg(reinterpret_cast<const uint4*>(row) + q);
-        const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+    float s2 = static_scale;
+    if (s2 > 0.0f) {
+        if (tid == 0) x_row_scale2[m] = s2;
+    } else {
+        float amax = 0.0f;
+        for (int q = tid; q < (K >> 3); q += 256) {
+            const uint4 v = __ldg(reinterpret_cast<const uint4*>(row) + q);
+            const uint32_t words[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            amax = fmaxf(amax, fabsf(__uint_as_float(words[j] << 16)));
-            amax = fmaxf(amax, fabsf(__uint_as_float(words[j] & 0xffff0000u)));
+            for (int j = 0; j < 4; ++j) {
+                amax = fmaxf(amax, fabsf(__uint_as_float(words[j] << 16)));
+                amax = fmaxf(amax, fabsf(__uint_as_float(words[j] & 0xffff0000u)));
+            }
         }
-    }
 #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1)
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
-    __shared__ float warp_amax[8];
-    __shared__ float row_s2;
-    if ((tid & 31) == 0) warp_amax[tid >> 5] = amax;
-    __syncthreads();
-    if (tid == 0) {
+        for (int offset = 16; offset > 0; offset >>= 1)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+        __shared__ float warp_amax[8];
+        __shared__ float row_s2;
+        if ((tid & 31) == 0) warp_amax[tid >> 5] = amax;
+        __syncthreads();
+        if (tid == 0) {
 #pragma unroll
-        for (int i = 1; i < 8; ++i) amax = fmaxf(amax, warp_amax[i]);
-        row_s2 = fmaxf(amax / 2048.0f, 1e-12f);
-        x_row_scale2[m] = row_s2;
+            for (int i = 1; i < 8; ++i) amax = fmaxf(amax, warp_amax[i]);
+            row_s2 = fmaxf(amax / 2048.0f, 1e-12f);
+            x_row_scale2[m] = row_s2;
+        }
+        __syncthreads();
+        s2 = row_s2;
     }
-    __syncthreads();
-    const float inv_s2 = 1.0f / row_s2;
+    const float inv_s2 = 1.0f / s2;
     uint8_t* out_fp4 = x_fp4 + static_cast<size_t>(m) * (K >> 1);
     uint8_t* out_sf = x_sf + static_cast<size_t>(m) * (K >> 4);
     for (int g = tid; g < (K >> 4); g += 256) {
@@ -1352,7 +1361,8 @@ void launch_sm120_w4a4(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bfloat
     uint8_t* x_fp4 = scratch;
     uint8_t* x_sf = scratch + sf_offset;
     float* x_row_scale2 = reinterpret_cast<float*>(scratch + row_scale_offset);
-    quantize_bf16_to_nvfp4_kernel<<<M, 256, 0, stream>>>(x, x_fp4, x_sf, x_row_scale2, M, w.K);
+    const float static_scale = nvfp4_static_scale(w) ? w.input_scale : 0.0f;
+    quantize_bf16_to_nvfp4_kernel<<<M, 256, 0, stream>>>(x, x_fp4, x_sf, x_row_scale2, M, w.K, static_scale);
     CUDA_CHECK(cudaGetLastError());
     const int tiles_m128 = (M + 127) / 128;
     const int tiles_n128 = (w.N + 127) / 128;
@@ -1676,8 +1686,17 @@ bool launch_swiglu_nvfp4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* gate_
 }
 
 
+float validate_nvfp4_scale(double value, const char* label) {
+    if (!(value > 0.0) || !std::isfinite(value))
+        throw std::invalid_argument(std::string("Invalid ") + label);
+    const float s = static_cast<float>(value);
+    if (!(s > 0.0f) || !std::isnormal(s) || !std::isnormal(1.0f / s))
+        throw std::invalid_argument(std::string("Invalid ") + label);
+    return s;
+}
+
 bool nvfp4_static_scale(const Nvfp4Matrix& w) {
-    return w.input_scale > 0 && !static_input_scale_disabled();
+    return w.input_scale > 0.0f && !w.input_scale_fused_only && !static_input_scale_disabled();
 }
 
 bool nvfp4_can_cublaslt_residual(const Nvfp4Matrix& w, int M, size_t elems, bool allow, bool two) {

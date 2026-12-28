@@ -299,6 +299,7 @@ Nvfp4Matrix load_nvfp4(Uploader& up, DeviceArena& arena, const ShardedSafetensor
     }
     if (want_input_scale && st.has(parts[0].prefix + ".input_scale")) {
         m.input_scale = st.read_f32_scalar(parts[0].prefix + ".input_scale");
+        m.input_scale_fused_only = true;
     }
     return m;
 }

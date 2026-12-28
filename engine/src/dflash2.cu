@@ -1334,6 +1334,7 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
         Nvfp4Matrix draft_lm = lm;
         draft_lm.bf16_cache = nullptr;
         draft_lm.input_scale = 0.0f;
+        draft_lm.input_scale_fused_only = false;
         launch_nvfp4_linear(draft_lm, w.slots, w.logits, S, scratch, scratch_n, *w.blas, w.stream, w.draft_mask.lm_head_w4a4);
         top64_kernel<<<S, 512, 0, w.stream>>>(w.logits, w.localvals, w.localids, w.lv, w.vstart);
         const float* vals = w.localvals;

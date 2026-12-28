@@ -102,10 +102,9 @@ void GlimmerWorker::init(
     if (nvfp4_residual_mode != Nvfp4ResidualMode::None) {
         if (const char* value = std::getenv("NVBLINK_RESIDUAL_FP4_SCALE")) {
             char* end;
-            float s = std::strtof(value, &end);
-            if (*end || !(s > 0) || !std::isfinite(s) || !std::isfinite(1.f/s))
-                throw std::invalid_argument("Invalid NVBLINK_RESIDUAL_FP4_SCALE");
-            residual_options.scale = s;
+            double s = std::strtod(value, &end);
+            if (*end) throw std::invalid_argument("Invalid NVBLINK_RESIDUAL_FP4_SCALE");
+            residual_options.scale = validate_nvfp4_scale(s, "NVBLINK_RESIDUAL_FP4_SCALE");
         }
         if (const char* value = std::getenv("NVBLINK_RESIDUAL_FP4_TWOGEMM")) {
             if (!std::strcmp(value, "auto")) {
@@ -157,15 +156,24 @@ void GlimmerWorker::init(
         std::string data{std::istreambuf_iterator<char>(file), {}};
         auto scales = JsonParser(data).parse();
         if (!scales.is_object()) throw std::invalid_argument("Expected static scales object");
-        auto positive = [](const JsonValue& val) {
-            float scale = float(val.as_double());
-            if (!(scale > 0) || !std::isfinite(scale))
-                throw std::invalid_argument("Expected finite positive static scale");
-            return scale;
+        auto assign_scale = [&](Nvfp4Matrix& w, const JsonValue& val, const std::string& label) {
+            const float scale = validate_nvfp4_scale(val.as_double(), label.c_str());
+            for (int s = 0; s < w.num_segments; ++s) {
+                const float alpha = scale * w.seg_scale2[s];
+                if (!std::isfinite(alpha) || (w.seg_scale2[s] > 0.0f && !std::isnormal(alpha)))
+                    throw std::invalid_argument("Static scale out of range for " + label);
+                if (nvfp4_residual_mode != Nvfp4ResidualMode::None) {
+                    const float res_alpha = (scale / residual_options.scale) * w.seg_scale2[s];
+                    if (!std::isfinite(res_alpha) || (w.seg_scale2[s] > 0.0f && !std::isnormal(res_alpha)))
+                        throw std::invalid_argument("Residual static scale out of range for " + label);
+                }
+            }
+            w.input_scale = scale;
+            w.input_scale_fused_only = false;
         };
         for (const auto& [name, value] : scales.as_object()) {
             if (name == "lm_head") {
-                weights.lm_head.input_scale = positive(value);
+                assign_scale(weights.lm_head, value, "static scale for lm_head");
                 continue;
             }
             if ((name != "qkvg_proj" && name != "o_proj") || !value.is_array() ||
@@ -174,7 +182,8 @@ void GlimmerWorker::init(
             for (int i = 0; i < cfg.num_hidden_layers; ++i) {
                 auto& layer = weights.layers[i];
                 auto& w = name == "qkvg_proj" ? layer.qkvg_proj : layer.o_proj;
-                w.input_scale = positive(value.as_array()[i]);
+                assign_scale(w, value.as_array()[i],
+                             "static scale for " + name + "[" + std::to_string(i) + "]");
             }
         }
     }

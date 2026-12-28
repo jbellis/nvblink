@@ -26,7 +26,8 @@ struct Nvfp4Matrix {
     int num_segments = 1;
     int seg_ends[4] = {0, 0, 0, 0};            // exclusive end row of each segment (cumulative)
     float seg_scale2[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    float input_scale = 0.0f;   // >0 if input_scale present in checkpoint
+    float input_scale = 0.0f;            // >0 if input_scale present in checkpoint or calibrated
+    bool input_scale_fused_only = false; // checkpoint FFN scale: fused paths only, generic paths stay dynamic
 };
 
 struct LayerWeights {
