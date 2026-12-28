@@ -878,6 +878,8 @@ struct DraftGraphEntry {
 }
 
 struct DFlash2Worker::Impl {
+    Nvfp4Policy draft_policy;
+    Nvfp4ProjectionMask draft_mask;
     struct Layer {
         bf16 *in = nullptr, *post = nullptr, *qn = nullptr, *kn = nullptr;
         bf16 *ab = nullptr, *ak = nullptr, *mb = nullptr, *mk = nullptr;
@@ -1016,7 +1018,7 @@ void DFlash2Worker::destroy() {
 }
 
 void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, const RankShard& shard,
-                         int dev, int max_batch, cudaStream_t stream, CublasLtRunner* blas, bool verbose) {
+                         int dev, int max_batch, cudaStream_t stream, CublasLtRunner* blas, bool verbose, Nvfp4Policy draft_policy) {
     destroy();
     config_ = DFlash2Config::load(dir);
     if (!blas || max_batch <= 0 || target.hidden_size != H || target.vocab_size != config_.vocab_size ||
@@ -1026,6 +1028,9 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
         shard.vocab_start < 0 || shard.vocab_start + shard.local_vocab > config_.vocab_size)
         throw std::invalid_argument("DFlash2Worker: invalid target or shard");
     impl_ = new Impl;
+    impl_->draft_policy = draft_policy;
+    impl_->draft_mask = nvfp4_policy_mask(draft_policy);
+    if (verbose) std::fprintf(stderr, "[dflash2] NVFP4 policy=%s\n", nvfp4_policy_name(draft_policy));
     auto& w = *impl_;
     w.dev = dev;
     w.max_batch = max_batch;
@@ -1154,11 +1159,11 @@ void DFlash2Worker::ingest_context(int slot, const bf16* feats, int start, int T
     if (n > 16 && (!scratch || scratch_n < size_t(16) * 5 * H))
         throw std::invalid_argument("DFlash2Worker: insufficient ingestion dequant scratch");
     if (n) {
-        launch_nvfp4_linear(w.fc, feats + size_t(skip) * 5 * H, w.ctx, n, scratch, scratch_n, *w.blas, w.stream);
+        launch_nvfp4_linear(w.fc, feats + size_t(skip) * 5 * H, w.ctx, n, scratch, scratch_n, *w.blas, w.stream, w.draft_mask.fc_w4a4);
         launch_rmsnorm(w.ctx, w.hn, w.ctx, n, H, config_.rms_norm_eps, false, w.stream);
         for (int l = 0; l < 5; ++l) {
             auto& a = w.layer[l];
-            launch_nvfp4_linear(a.kv, w.ctx, w.ctxkv, n, scratch, scratch_n, *w.blas, w.stream);
+            launch_nvfp4_linear(a.kv, w.ctx, w.ctxkv, n, scratch, scratch_n, *w.blas, w.stream, w.draft_mask.kv_w4a4);
             head_rope_kernel<<<n * (w.kd / 128), 32, 0, w.stream>>>(
                 w.ctxkv, w.ctxk, a.kn, 2 * w.kd, 0, w.kd / 128, n, nullptr, pos, 1);
             const size_t count = size_t(n) * (w.kd / 8);
@@ -1227,11 +1232,11 @@ void DFlash2Worker::ingest_context_batch(const std::vector<DFlash2IngestItem>& i
         }
         CUDA_CHECK(cudaMemcpyAsync(w.ing_slot, slots.data() + off, n * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
         CUDA_CHECK(cudaMemcpyAsync(w.ing_pos, pos.data() + off, n * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
-        launch_nvfp4_linear(w.fc, fc_in, w.ctx, n, scratch, scratch_n, *w.blas, w.stream);
+        launch_nvfp4_linear(w.fc, fc_in, w.ctx, n, scratch, scratch_n, *w.blas, w.stream, w.draft_mask.fc_w4a4);
         launch_rmsnorm(w.ctx, w.hn, w.ctx, n, H, config_.rms_norm_eps, false, w.stream);
         for (int l = 0; l < 5; ++l) {
             auto& a = w.layer[l];
-            launch_nvfp4_linear(a.kv, w.ctx, w.ctxkv, n, scratch, scratch_n, *w.blas, w.stream);
+            launch_nvfp4_linear(a.kv, w.ctx, w.ctxkv, n, scratch, scratch_n, *w.blas, w.stream, w.draft_mask.kv_w4a4);
             head_rope_kernel<<<n * (w.kd / 128), 32, 0, w.stream>>>(
                 w.ctxkv, w.ctxk, a.kn, 2 * w.kd, 0, w.kd / 128, n, nullptr, 0, 1, w.ing_pos);
             const size_t count = size_t(n) * (w.kd / 8);
@@ -1291,7 +1296,7 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
             else launch_rmsnorm(w.res, a.in, w.x, N, H, config_.rms_norm_eps, false, w.stream);
             w.blas->gemm_bf16_nt(N, DELTA, H, w.x, H, a.ak, H, w.delta, DELTA);
             conv_kernel<<<(nh / 8 + 255) / 256, 256, 0, w.stream>>>(w.x, w.tmp, a.ab, w.delta, 0, N);
-            launch_nvfp4_linear(a.qkv, w.tmp, w.qkv, N, scratch, scratch_n, *w.blas, w.stream);
+            launch_nvfp4_linear(a.qkv, w.tmp, w.qkv, N, scratch, scratch_n, *w.blas, w.stream, w.draft_mask.qg_w4a4 && w.draft_mask.kv_w4a4);
             dflash2_qkv_prep_kernel<<<dim3(N, qh + 2 * kh), 32, 0, w.stream>>>(
                 w.qkv, w.q, w.bk, w.bv, a.qn, a.kn, w.req, qh, kh);
             dflash2_attn_tc_kernel<<<dim3(B, kh, splits), 128, 0, w.stream>>>(
@@ -1300,23 +1305,23 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
                 dflash2_attn_merge_kernel<<<dim3(B * 16, qh), 32, 0, w.stream>>>(
                     w.attn_scratch, w.att, qh, splits);
             }
-            launch_nvfp4_linear(a.o, w.att, w.tmp, N, scratch, scratch_n, *w.blas, w.stream);
+            launch_nvfp4_linear(a.o, w.att, w.tmp, N, scratch, scratch_n, *w.blas, w.stream, w.draft_mask.o_w4a4);
             if (w.tp == 2) launch_allreduce_bf16_2gpu(*comm, w.rank, w.tmp, w.tmp, int(nh), w.stream);
             conv_kernel<<<(nh / 8 + 255) / 256, 256, 0, w.stream>>>(w.tmp, w.x, a.ab, w.delta, 1, N);
             add_norm_kernel<<<N, 256, 0, w.stream>>>(w.x, w.res, a.post, w.x, H, config_.rms_norm_eps);
             w.blas->gemm_bf16_nt(N, DELTA, H, w.x, H, a.mk, H, w.delta, DELTA);
             conv_kernel<<<(nh / 8 + 255) / 256, 256, 0, w.stream>>>(w.x, w.tmp, a.mb, w.delta, 0, N);
-            launch_nvfp4_linear(a.gu, w.tmp, w.gu, N, scratch, scratch_n, *w.blas, w.stream);
+            launch_nvfp4_linear(a.gu, w.tmp, w.gu, N, scratch, scratch_n, *w.blas, w.stream, w.draft_mask.ffn_w4a4);
             const size_t swiglu_items = w.li % 8 == 0 ? size_t(N) * (w.li / 8) : size_t(N) * w.li;
             draft_swiglu_kernel<<<(swiglu_items + 255) / 256, 256, 0, w.stream>>>(w.gu, w.mid, N, w.li);
-            launch_nvfp4_linear(a.down, w.mid, w.tmp, N, scratch, scratch_n, *w.blas, w.stream);
+            launch_nvfp4_linear(a.down, w.mid, w.tmp, N, scratch, scratch_n, *w.blas, w.stream, w.draft_mask.ffn_w4a4);
             if (w.tp == 2) launch_allreduce_bf16_2gpu(*comm, w.rank, w.tmp, w.tmp, int(nh), w.stream);
             conv_kernel<<<(nh / 8 + 255) / 256, 256, 0, w.stream>>>(w.tmp, w.x, a.mb, w.delta, 1, N);
         }
         add_norm_kernel<<<N, 256, 0, w.stream>>>(w.x, w.res, w.fn, w.x, H, config_.rms_norm_eps);
         const size_t extract_items = size_t(S) * (H / 8);
         extract_kernel<<<(extract_items + 255) / 256, 256, 0, w.stream>>>(w.x, w.slots, S, stride_s);
-        launch_nvfp4_linear(lm, w.slots, w.logits, S, scratch, scratch_n, *w.blas, w.stream);
+        launch_nvfp4_linear(lm, w.slots, w.logits, S, scratch, scratch_n, *w.blas, w.stream, w.draft_mask.lm_head_w4a4);
         top64_kernel<<<S, 512, 0, w.stream>>>(w.logits, w.localvals, w.localids, w.lv, w.vstart);
         const float* vals = w.localvals;
         const int32_t* ids = w.localids;

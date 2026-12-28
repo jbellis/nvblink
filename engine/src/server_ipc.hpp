@@ -42,6 +42,9 @@ struct IpcStatsPayload {
     uint64_t cached_tokens_total = 0;
     uint64_t prompt_tokens_total = 0;
     uint64_t gen_tokens_total = 0;
+    uint64_t verify_steps_total = 0, verify_tokens_total = 0, verify_accepted_draft_tokens = 0;
+    uint64_t vram_used_bytes = 0, vram_total_bytes = 0;
+    std::string target_nvfp4_policy = "baseline", draft_nvfp4_policy = "baseline";
     double mean_accept_len = 1.0;
     // Per-phase wall-clock accounting (seconds & counts)
     double prefill_fwd_s = 0.0;

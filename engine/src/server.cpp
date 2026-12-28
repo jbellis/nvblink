@@ -238,6 +238,8 @@ int run_serve_daemon(const ServeConfig& sc) {
     if(use_dflash && sc.draft_model_dir.empty())
         throw std::invalid_argument("dflash2 speculative mode requires --draft-model-dir");
     EngineOptions opts;
+    opts.target_nvfp4_policy = sc.target_nvfp4_policy;
+    opts.draft_nvfp4_policy = sc.draft_nvfp4_policy;
     opts.model_dir=sc.model_dir;
     opts.draft_model_dir=use_dflash ? sc.draft_model_dir : std::string{};
     opts.dflash_n_draft=std::clamp(sc.dflash_n_draft, 1, 15);
@@ -366,7 +368,9 @@ int run_serve_daemon(const ServeConfig& sc) {
     ServerIpc ipc; IpcReadyInfo ready; ready.model=sc.model_dir; ready.max_batch=cfg.max_batch; ready.max_context=cfg.max_context; ready.gpu_kv_blocks=cfg.num_gpu_blocks; ready.gpu_kv_tokens=int64_t(cfg.num_gpu_blocks)*kGlobalBlockTokens; ready.cpu_kv_blocks=cfg.max_cpu_blocks; ipc.start(sc.socket_path,ready);
     Signals signals;
     std::deque<Req> waiting,preempted; std::vector<Req> active;
-    uint64_t generated=0, verify_steps_total=0, verify_tokens_total=0;
+    uint64_t generated=0, verify_steps_total=0, verify_tokens_total=0, verify_accepted_draft_tokens=0;
+    // The historical mean counts the full advance even when a stop truncates emission.
+    uint64_t verify_advance_total = 0;
     auto done=[&](const Req& r,const char* reason){ph.last_work=Clock::now();ipc.send_done(r->cmd.id,reason,int(r->cmd.tokens.size()),r->cached,r->emitted,r->decode_s>0?r->decode_steps/r->decode_s:0);};
     auto release=[&](const Req& r,bool save){if(r->slot>=0){kv.release_slot(r->slot,r->committed,int(r->committed.size()),save);r->slot=-1;}};
     auto remove=[&](const Req& r){active.erase(std::remove(active.begin(),active.end(),r),active.end());};
@@ -376,7 +380,25 @@ int run_serve_daemon(const ServeConfig& sc) {
             if(c.type==IpcCommandType::Shutdown){shutdown=true;break;}
             if(c.type==IpcCommandType::ClientDisconnected){for(auto& r:active)release(r,false);active.clear();waiting.clear();preempted.clear();continue;}
             if(c.type==IpcCommandType::Cancel){for(auto* q:{&waiting,&preempted})for(auto it=q->begin();it!=q->end();)if((*it)->cmd.id==c.id){done(*it,"cancelled");it=q->erase(it);}else ++it; for(size_t i=0;i<active.size();)if(active[i]->cmd.id==c.id){auto r=active[i];release(r,false);done(r,"cancelled");active.erase(active.begin()+i);}else ++i;continue;}
-            if(c.type==IpcCommandType::Stats){auto s=kv.stats();IpcStatsPayload p;for(auto& r:active)(r->decoding?p.active_decode:p.active_prefill)++;p.waiting=int(waiting.size()+preempted.size());p.gpu_blocks_active=s.gpu_blocks_active;p.gpu_blocks_cached=s.gpu_blocks_cached;p.gpu_blocks_free=s.gpu_blocks_free;p.gpu_blocks_total=s.gpu_blocks_total;p.cpu_blocks_cached=s.cpu_blocks_cached;p.cpu_blocks_max=s.cpu_blocks_max;p.cpu_tails_cached=s.cpu_tails_cached;p.cpu_tails_max=s.cpu_tails_max;p.disk_blocks_cached=s.disk_blocks_cached;p.disk_blocks_max=s.disk_blocks_max;p.disk_tails_cached=s.disk_tails_cached;p.disk_tails_max=s.disk_tails_max;p.disk_block_restores=s.disk_block_restores;p.disk_tail_restores=s.disk_tail_restores;p.disk_evictions=s.disk_evictions;p.prefix_hits=s.prefix_hits;p.prefix_misses=s.prefix_misses;p.cpu_block_restores=s.cpu_block_restores;p.cpu_tail_restores=s.cpu_tail_restores;p.cached_tokens_total=s.total_matched_tokens;p.prompt_tokens_total=s.total_prompt_tokens;p.gen_tokens_total=generated;p.mean_accept_len=verify_steps_total?double(verify_tokens_total)/double(verify_steps_total):1.0;p.prefill_fwd_s=ph.prefill_fwd_s;p.prefill_ingest_s=ph.prefill_ingest_s;p.prefill_fwd_tokens=ph.prefill_fwd_tokens;p.prefill_fwd_calls=ph.prefill_fwd_calls;p.draft_s=ph.draft_s;p.verify_fwd_s=ph.verify_fwd_s;p.verify_post_s=ph.verify_post_s;p.verify_steps=ph.verify_steps;p.verify_rows=ph.verify_rows;p.plain_dec_s=ph.plain_dec_s;p.plain_dec_steps=ph.plain_dec_steps;{auto [as,fs]=host_pool.timings();p.tail_alloc_s=as;p.tail_free_s=fs;}p.tail_d2h_s=ph.tail_d2h_s;p.tail_h2d_s=ph.tail_h2d_s;p.tail_d2h_calls=ph.tail_d2h_calls;p.tail_h2d_calls=ph.tail_h2d_calls;for(int r=0;r<engine.tp_size();++r){p.cublas_tune_s+=engine.worker(r).cublas.nvfp4_tune_s;p.cublas_tune_calls+=engine.worker(r).cublas.nvfp4_tune_calls;}p.idle_s=ph.idle_s;p.active_span_s=ph.has_work?seconds(ph.first_work,ph.last_work):0.0;ipc.send_stats(p);continue;}
+            if(c.type==IpcCommandType::Stats){auto s=kv.stats();IpcStatsPayload p;for(auto& r:active)(r->decoding?p.active_decode:p.active_prefill)++;p.waiting=int(waiting.size()+preempted.size());p.gpu_blocks_active=s.gpu_blocks_active;p.gpu_blocks_cached=s.gpu_blocks_cached;p.gpu_blocks_free=s.gpu_blocks_free;p.gpu_blocks_total=s.gpu_blocks_total;p.cpu_blocks_cached=s.cpu_blocks_cached;p.cpu_blocks_max=s.cpu_blocks_max;p.cpu_tails_cached=s.cpu_tails_cached;p.cpu_tails_max=s.cpu_tails_max;p.disk_blocks_cached=s.disk_blocks_cached;p.disk_blocks_max=s.disk_blocks_max;p.disk_tails_cached=s.disk_tails_cached;p.disk_tails_max=s.disk_tails_max;p.disk_block_restores=s.disk_block_restores;p.disk_tail_restores=s.disk_tail_restores;p.disk_evictions=s.disk_evictions;p.prefix_hits=s.prefix_hits;p.prefix_misses=s.prefix_misses;p.cpu_block_restores=s.cpu_block_restores;p.cpu_tail_restores=s.cpu_tail_restores;p.cached_tokens_total=s.total_matched_tokens;p.prompt_tokens_total=s.total_prompt_tokens;p.gen_tokens_total=generated;p.mean_accept_len=verify_steps_total?double(verify_advance_total)/double(verify_steps_total):1.0;p.prefill_fwd_s=ph.prefill_fwd_s;p.prefill_ingest_s=ph.prefill_ingest_s;p.prefill_fwd_tokens=ph.prefill_fwd_tokens;p.prefill_fwd_calls=ph.prefill_fwd_calls;p.draft_s=ph.draft_s;p.verify_fwd_s=ph.verify_fwd_s;p.verify_post_s=ph.verify_post_s;p.verify_steps=ph.verify_steps;p.verify_rows=ph.verify_rows;p.plain_dec_s=ph.plain_dec_s;p.plain_dec_steps=ph.plain_dec_steps;{auto [as,fs]=host_pool.timings();p.tail_alloc_s=as;p.tail_free_s=fs;}p.tail_d2h_s=ph.tail_d2h_s;p.tail_h2d_s=ph.tail_h2d_s;p.tail_d2h_calls=ph.tail_d2h_calls;p.tail_h2d_calls=ph.tail_h2d_calls;for(int r=0;r<engine.tp_size();++r){p.cublas_tune_s+=engine.worker(r).cublas.nvfp4_tune_s;p.cublas_tune_calls+=engine.worker(r).cublas.nvfp4_tune_calls;}p.idle_s=ph.idle_s;p.active_span_s=ph.has_work?seconds(ph.first_work,ph.last_work):0.0;
+                p.verify_steps_total = verify_steps_total;
+                p.verify_tokens_total = verify_tokens_total;
+                p.verify_accepted_draft_tokens = verify_accepted_draft_tokens;
+                p.target_nvfp4_policy = nvfp4_policy_name(engine.worker(0).target_nvfp4_policy);
+                p.draft_nvfp4_policy = nvfp4_policy_name(engine.worker(0).draft_nvfp4_policy);
+                int previous;
+                CUDA_CHECK(cudaGetDevice(&previous));
+                for (int device : opts.devices) {
+                    CUDA_CHECK(cudaSetDevice(device));
+                    size_t free_bytes, total_bytes;
+                    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+                    p.vram_used_bytes += total_bytes - free_bytes;
+                    p.vram_total_bytes += total_bytes;
+                }
+                CUDA_CHECK(cudaSetDevice(previous));
+                ipc.send_stats(p);
+                continue;
+            }
             if(c.type!=IpcCommandType::Submit)continue;
             bool duplicate=std::any_of(active.begin(),active.end(),[&](auto& r){return r->cmd.id==c.id;})||std::any_of(waiting.begin(),waiting.end(),[&](auto& r){return r->cmd.id==c.id;})||std::any_of(preempted.begin(),preempted.end(),[&](auto& r){return r->cmd.id==c.id;});
             if(!c.parse_error.empty() || duplicate || c.tokens.empty() || c.tokens.size()>=size_t(cfg.max_context) || c.max_tokens<1 || !std::isfinite(c.temperature) || c.temperature<0 || !std::isfinite(c.top_p) || c.top_p<=0 || c.top_p>1 || std::any_of(c.tokens.begin(),c.tokens.end(),[&](int t){return t<0||t>=engine.config().vocab_size;})){ipc.send_error(c.id,c.parse_error.empty()?"invalid request parameters":c.parse_error);continue;}
@@ -772,7 +794,8 @@ int run_serve_daemon(const ServeConfig& sc) {
                 }
                 const int advance = accepted + 1;
                 ++verify_steps_total;
-                verify_tokens_total += uint64_t(advance);
+                verify_accepted_draft_tokens += accepted;
+                verify_advance_total += uint64_t(advance);
                 r->decode_s += elapsed;
                 r->decode_steps += advance;
 
@@ -795,6 +818,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                 };
                 for(int j=0;j<accepted && !finished;++j) push_tok(dr.draft_ids[j], true);
                 if(!finished) push_tok(replacement, false);
+                verify_tokens_total += batch_emit.size();
                 kv.commit_full_blocks(r->slot, r->committed, int(r->committed.size()));
                 if(!batch_emit.empty()) ipc.send_tokens(r->cmd.id, batch_emit);
                 ingest_items.push_back({r->slot,p0,1+committed_draft,off});
@@ -880,8 +904,10 @@ int run_serve_daemon(const ServeConfig& sc) {
                         if (!finished) push_tok(replacement, false, 0);
                     }
                     const int advance = accepted + 1;
+                    verify_tokens_total += batch_emit.size();
                     ++verify_steps_total;
-                    verify_tokens_total += uint64_t(advance);
+                    verify_accepted_draft_tokens += accepted;
+                    verify_advance_total += uint64_t(advance);
                     r->decode_s += elapsed;
                     r->decode_steps += advance;
                     for (size_t j = 0; j < path.size(); ++j) {

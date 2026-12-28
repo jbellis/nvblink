@@ -6,8 +6,42 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace nvb {
+
+enum class Nvfp4Policy : uint8_t {
+    Baseline = 0,
+    W4A16LmHead = 1,
+    W4A16Kv = 2,
+    W4A16KvLmHead = 3,
+    W4A16KvOLmHead = 4,
+    W4A16QkvgLmHead = 5,
+    W4A16AttnLmHead = 6,
+    W4A16All = 7,
+};
+
+struct Nvfp4ProjectionMask {
+    bool qg_w4a4 = true;
+    bool kv_w4a4 = true;
+    bool o_w4a4 = true;
+    bool ffn_w4a4 = true;
+    bool lm_head_w4a4 = true;
+    bool fc_w4a4 = true;
+};
+
+Nvfp4Policy parse_nvfp4_policy(const std::string& name, bool is_draft = false);
+const char* nvfp4_policy_name(Nvfp4Policy policy);
+Nvfp4ProjectionMask nvfp4_policy_mask(Nvfp4Policy policy);
+Nvfp4Policy resolve_nvfp4_policy(const std::string& cli_value, const char* env_var, bool is_draft = false);
+
+
+bool nvfp4_has_uniform_scale2(const Nvfp4Matrix& w);
+void launch_nvfp4_dequant_rows_bf16_unscaled(const Nvfp4Matrix& w, int row_start, int row_count,
+                                              __nv_bfloat16* out, cudaStream_t stream);
+
+// Zero-copy view of the contiguous [K, V] rows [qd .. qd + 2*kd) inside fused qkvg_proj.
+Nvfp4Matrix slice_qkvg_to_kv(const Nvfp4Matrix& qkvg, int qd, int kd);
 
 // out[t, :] = dequant(embed row token_ids[t]) (FP32 math, BF16 store), optionally followed by a
 // weightless RMSNorm  x * rsqrt(mean(x^2) + rms_eps).  Out-of-range token ids produce zeros.
@@ -45,7 +79,7 @@ void launch_nvfp4_swizzle_scales(const uint8_t* linear_scale, uint8_t* swizzled_
 //  * Other large M: rows of W are dequantised in chunks into `dequant_scratch` and multiplied with
 //    cuBLASLt. The per-segment weight_scale_2 is applied as the GEMM alpha, so the BF16 copy is exact.
 // `cublas` must be initialised for the same device; its stream is switched to `stream` if different.
-void launch_nvfp4_linear(
+bool launch_nvfp4_linear(
     const Nvfp4Matrix& w,
     const __nv_bfloat16* x,   // [M, K]
     __nv_bfloat16* y,         // [M, N]
@@ -53,9 +87,9 @@ void launch_nvfp4_linear(
     __nv_bfloat16* dequant_scratch, // reusable scratch buffer
     size_t scratch_elems,           // e.g. 64M bf16 elems = 128 MB
     CublasLtRunner& cublas,
-    cudaStream_t stream);
+    cudaStream_t stream, bool allow_w4a4 = true, int y_ld = 0);
 
-bool nvfp4_can_cublaslt_preamax(const Nvfp4Matrix& w, int M, size_t scratch_elems);
+bool nvfp4_can_cublaslt_preamax(const Nvfp4Matrix& w, int M, size_t scratch_elems, bool allow_w4a4 = true);
 uint32_t* nvfp4_cublaslt_amax_ptr(__nv_bfloat16* dequant_scratch, int M, int K);
 void launch_cublaslt_nvfp4_preamax(
     const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bfloat16* y, int M,
@@ -64,11 +98,11 @@ void launch_cublaslt_nvfp4_preamax(
 bool launch_swiglu_nvfp4_linear(
     const Nvfp4Matrix& w, const __nv_bfloat16* gate_up, __nv_bfloat16* y, int M, int I,
     __nv_bfloat16* dequant_scratch, size_t scratch_elems, CublasLtRunner& cublas,
-    cudaStream_t stream);
+    cudaStream_t stream, bool allow_w4a4 = true);
 bool launch_post_norm_res_pre_norm_nvfp4_linear(
     const Nvfp4Matrix& w, __nv_bfloat16* x, const __nv_bfloat16* y_in,
     const __nv_bfloat16* post_w, const __nv_bfloat16* pre_w, __nv_bfloat16* out,
     int M, int H, float eps_post, float eps_pre, __nv_bfloat16* dequant_scratch,
-    size_t scratch_elems, CublasLtRunner& cublas, cudaStream_t stream);
+    size_t scratch_elems, CublasLtRunner& cublas, cudaStream_t stream, bool allow_w4a4 = true);
 
 } // namespace nvb

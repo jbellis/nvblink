@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "kernels_nvfp4.cuh"
 #include "kernels_core.cuh"
 #include "weights.hpp"
 
@@ -60,7 +61,8 @@ public:
     DFlash2Worker& operator=(const DFlash2Worker&) = delete;
     void init(const std::string& draft_dir, const GlimmerConfig& target_cfg,
               const RankShard& target_shard, int dev, int max_batch,
-              cudaStream_t stream, CublasLtRunner* cublas_ptr, bool verbose);
+              cudaStream_t stream, CublasLtRunner* cublas_ptr, bool verbose,
+              Nvfp4Policy draft_policy = Nvfp4Policy::Baseline);
     void destroy();
     const DFlash2Config& config() const { return config_; }
     void ingest_context(int slot, const bf16* d_feats_cat, int start_pos, int T,

@@ -39,6 +39,7 @@ struct LayerTrace {
 };
 
 struct EngineOptions {
+    std::string target_nvfp4_policy, draft_nvfp4_policy;
     std::string model_dir;
     std::string draft_model_dir;
     std::vector<int> devices = {0};
@@ -136,6 +137,9 @@ struct DecodeGraphEntry {
 };
 
 struct GlimmerWorker {
+    Nvfp4Policy target_nvfp4_policy = Nvfp4Policy::Baseline;
+    Nvfp4Policy draft_nvfp4_policy = Nvfp4Policy::Baseline;
+    Nvfp4ProjectionMask target_nvfp4_mask;
     int device_id = 0;
     int sm_count = 0;
     int cc_major = 0;
@@ -161,6 +165,9 @@ struct GlimmerWorker {
 
     // Scratch & activations (DeviceArena for zero-alloc forward)
     DeviceArena scratch_arena;
+    DeviceArena bf16_cache_arena;
+    size_t bf16_cache_bytes = 0;
+    std::vector<Nvfp4Matrix> cached_kv_slices;
     int32_t* d_token_ids = nullptr;
     int32_t* d_slots = nullptr;
     int32_t* d_positions = nullptr;
@@ -249,7 +256,7 @@ struct GlimmerWorker {
               float gpu_reserve_gb,
               bool enable_fp8_kv,
               bool enable_cuda_graphs,
-              bool verbose);
+              bool verbose, Nvfp4Policy target_policy, Nvfp4Policy draft_policy);
 
     void destroy();
 

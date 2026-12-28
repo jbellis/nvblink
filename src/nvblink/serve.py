@@ -136,7 +136,7 @@ STATE_KEY = web.AppKey('state', _AppState)
 
 
 class EngineSubprocessManager:
-    def __init__(self, model_dir=MODEL_DIR, tp=2, devices='1,3', max_batch=24, max_context=131072, prefill_chunk=2048, gpu_mem_util=0.88, cpu_kv_gb=32, cpu_tail_slots=128, tree_size=None, executable=DEFAULT_EXECUTABLE, timeout=180, gpu_reserve_gb=None, name=None, speed_weight=1.0, prefill_weight=None, decode_weight=None, soft_prompt_cap=None, disk_kv_dir=None, disk_kv_gb=0.0, disk_tail_slots=0, speculative=None, draft_model_dir=None, gamma=None, tp_split="auto", socket=None):
+    def __init__(self, model_dir=MODEL_DIR, tp=2, devices='1,3', max_batch=24, max_context=131072, prefill_chunk=2048, gpu_mem_util=0.88, cpu_kv_gb=32, cpu_tail_slots=128, tree_size=None, executable=DEFAULT_EXECUTABLE, timeout=180, gpu_reserve_gb=None, name=None, speed_weight=1.0, prefill_weight=None, decode_weight=None, soft_prompt_cap=None, disk_kv_dir=None, disk_kv_gb=0.0, disk_tail_slots=0, speculative=None, draft_model_dir=None, gamma=None, tp_split="auto", socket=None, nvfp4_policy=None, draft_nvfp4_policy=None):
         self.tempdir = tempfile.TemporaryDirectory(prefix='nvblink-engine-')
         self.socket = str(socket or Path(self.tempdir.name) / 'engine.sock')
         self.args = [str(executable), '--serve', '--socket', self.socket, '--model-dir', str(model_dir), '--tp', str(tp), '--devices', str(devices), '--max-batch', str(max_batch), '--max-context', str(max_context), '--prefill-chunk', str(prefill_chunk), '--gpu-mem-util', str(gpu_mem_util), '--cpu-kv-gb', str(cpu_kv_gb), '--cpu-tail-slots', str(cpu_tail_slots)]
@@ -146,6 +146,10 @@ class EngineSubprocessManager:
             self.args += ['--tree-size', str(tree_size)]
         if speculative is not None:
             self.args += ['--speculative', speculative]
+        if nvfp4_policy:
+            self.args += ['--nvfp4-policy', nvfp4_policy]
+        if draft_nvfp4_policy:
+            self.args += ['--draft-nvfp4-policy', draft_nvfp4_policy]
         if draft_model_dir is not None:
             self.args += ['--draft-model-dir', str(draft_model_dir)]
         if gamma is not None:
@@ -1235,6 +1239,8 @@ def main():
     p.add_argument('--engine-socket')
     p.add_argument('--engine-bin', default=str(DEFAULT_EXECUTABLE))
     p.add_argument('--model-dir', default=str(MODEL_DIR))
+    p.add_argument('--nvfp4-policy')
+    p.add_argument('--draft-nvfp4-policy')
     p.add_argument('--draft-model-dir')
     p.add_argument('--int4-model-dir', default='auto')
     p.add_argument('--int4-draft-model-dir')
@@ -1293,7 +1299,7 @@ def main():
             if a.max_batch is not None: item['max_batch'] = a.max_batch
             if a.gpu_mem_util is not None: item['gpu_mem_util'] = a.gpu_mem_util
             if a.gpu_reserve_gb is not None: item['gpu_reserve_gb'] = a.gpu_reserve_gb
-            managers.append(EngineSubprocessManager(model_dir=int4_model if use_int4 else a.model_dir, executable=a.engine_bin, speculative=spec, draft_model_dir=int4_draft if use_int4 else draft, gamma=a.dflash_n_draft, tp_split=tp_split, name='gpu-'+item['devices'], **item))
+            managers.append(EngineSubprocessManager(model_dir=int4_model if use_int4 else a.model_dir, executable=a.engine_bin, nvfp4_policy=a.nvfp4_policy, draft_nvfp4_policy=a.draft_nvfp4_policy, speculative=spec, draft_model_dir=int4_draft if use_int4 else draft, gamma=a.dflash_n_draft, tp_split=tp_split, name='gpu-'+item['devices'], **item))
         manager = MultiReplicaManager(managers, best_effort=a.replicas == 'auto' and groups is None)
     web.run_app(create_app(engine_socket=a.engine_socket, model_dir=a.model_dir, served_model_name=a.served_model_name, api_key=a.api_key, manager=manager), host=a.host, port=a.port, handler_cancellation=True)
 

@@ -73,33 +73,6 @@ void launch_copy_capture_layer(
     }
 }
 
-// Zero-copy view of the contiguous [K, V] rows [qd .. qd + 2*kd) inside fused qkvg_proj.
-Nvfp4Matrix slice_qkvg_to_kv(const Nvfp4Matrix& qkvg, int qd, int kd) {
-    Nvfp4Matrix kv{};
-    kv.quant = qkvg.quant;
-    kv.N = 2 * kd;
-    kv.K = qkvg.K;
-    kv.weight = qkvg.weight + size_t(qd) * (size_t(qkvg.K) >> 1);
-    kv.num_segments = 2;
-    kv.seg_ends[0] = kd;
-    kv.seg_ends[1] = 2 * kd;
-    if (qkvg.quant == WeightQuant::INT4_G256) {
-        const size_t s_row = size_t(qkvg.K) / 256;
-        kv.scale = qkvg.scale + size_t(qd) * s_row * sizeof(__half);
-        kv.offset = qkvg.offset + size_t(qd) * s_row;
-    } else {
-        kv.scale = qkvg.scale + size_t(qd) * (size_t(qkvg.K) >> 4);
-        if (qkvg.scale_swizzled && (qd % 128 == 0) && ((2 * kd) % 128 == 0)) {
-            const size_t k_tiles = ((size_t(qkvg.K) >> 4) + 3) >> 2;
-            kv.scale_swizzled = qkvg.scale_swizzled + (size_t(qd) >> 7) * k_tiles * 512;
-        }
-        kv.seg_scale2[0] = qkvg.seg_scale2[1];
-        kv.seg_scale2[1] = qkvg.seg_scale2[2];
-        kv.input_scale = qkvg.input_scale;
-    }
-    return kv;
-}
-
 } // namespace
 
 void GlimmerWorker::init(
@@ -116,7 +89,10 @@ void GlimmerWorker::init(
     float gpu_reserve_gb,
     bool enable_fp8_kv,
     bool enable_cuda_graphs,
-    bool verbose) {
+    bool verbose, Nvfp4Policy target_policy, Nvfp4Policy draft_policy) {
+    target_nvfp4_policy = target_policy;
+    draft_nvfp4_policy = draft_policy;
+    target_nvfp4_mask = nvfp4_policy_mask(target_policy);
     use_fp8_kv = enable_fp8_kv;
     cfg = config;
     shard = rank_shard;
@@ -139,6 +115,11 @@ void GlimmerWorker::init(
 
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     cublas.init(dev, stream);
+    const auto& mask = target_nvfp4_mask;
+    const bool use_w4a16 = cc_major >= 12 &&
+        !(mask.qg_w4a4 && mask.kv_w4a4 && mask.o_w4a4 && mask.ffn_w4a4 && mask.lm_head_w4a4);
+    const char* disable_tune = std::getenv("NVBLINK_DISABLE_BF16_AUTOTUNE");
+    cublas.enable_autotune = use_w4a16 && (!disable_tune || std::strcmp(disable_tune, "1") != 0);
 
     // Load weights first
     weights.load(model_dir, cfg, shard, dev);
@@ -261,20 +242,63 @@ void GlimmerWorker::init(
     // Load optional DFlash-2 draft model BEFORE sizing global KV pool so VRAM budget accounts for it!
     if (!draft_model_dir.empty()) {
         dflash = std::make_unique<DFlash2Worker>();
-        dflash->init(draft_model_dir, cfg, shard, dev, max_batch, stream, &cublas, verbose);
+        dflash->init(draft_model_dir, cfg, shard, dev, max_batch, stream, &cublas, verbose, draft_policy);
     }
 
     // Size global paged KV pool from remaining free VRAM
     CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
     const size_t block_bytes = use_fp8_kv ? global_block_bytes_fp8(shard.local_kv_heads)
                                           : global_block_bytes(shard.local_kv_heads);
+    constexpr size_t GiB = 1ULL << 30;
+    const size_t reserve_bytes = size_t(gpu_reserve_gb * double(GiB));
+    const size_t max_useful = std::min<size_t>(65536, size_t(max_batch) * max_blocks_per_slot);
+    const char* disable_cache = std::getenv("NVBLINK_DISABLE_W4A16_BF16_CACHE");
+    if (use_w4a16 && (!disable_cache || disable_cache[0] != '1') &&
+        weights.layers[0].qkvg_proj.quant == WeightQuant::NVFP4) {
+        const size_t kv_floor = forced_global_blocks > 0 ? size_t(forced_global_blocks) * block_bytes
+            : std::min(max_useful * block_bytes, 10 * GiB);
+        const size_t keep = reserve_bytes + kv_floor + GiB / 2;
+        const size_t budget = free_mem > keep ? free_mem - keep : 0;
+        std::vector<Nvfp4Matrix*> plan;
+        auto consider = [&](Nvfp4Matrix& w) {
+            const size_t bytes = align_up(size_t(w.N) * w.K * sizeof(bf16));
+            if (bytes <= budget - bf16_cache_bytes && nvfp4_has_uniform_scale2(w)) {
+                plan.push_back(&w);
+                bf16_cache_bytes += bytes;
+            }
+        };
+        if (!mask.lm_head_w4a4) consider(weights.lm_head);
+        if (!mask.kv_w4a4 && mask.qg_w4a4) {
+            cached_kv_slices.resize(cfg.num_hidden_layers);
+            for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+                cached_kv_slices[i] = slice_qkvg_to_kv(weights.layers[i].qkvg_proj, qd, kd);
+                consider(cached_kv_slices[i]);
+            }
+        }
+        if (!mask.o_w4a4)
+            for (auto& layer : weights.layers) consider(layer.o_proj);
+        if (!mask.qg_w4a4 && !mask.kv_w4a4)
+            for (auto& layer : weights.layers) consider(layer.qkvg_proj);
+
+        if (bf16_cache_bytes) {
+            bf16_cache_arena.init(dev, bf16_cache_bytes);
+            for (auto* w : plan) {
+                auto* dst = bf16_cache_arena.alloc<bf16>(size_t(w->N) * w->K);
+                for (int row = 0; row < w->N; row += 4096) {
+                    launch_nvfp4_dequant_rows_bf16_unscaled(*w, row, std::min(4096, w->N - row),
+                                                             dst + size_t(row) * w->K, stream);
+                }
+                w->bf16_cache = dst;
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
+        }
+    }
     if (forced_global_blocks > 0) {
         num_global_blocks = forced_global_blocks;
     } else {
-        const size_t reserve_bytes = static_cast<size_t>(gpu_reserve_gb * 1024.0 * 1024.0 * 1024.0);
         const size_t usable = (free_mem > reserve_bytes) ? static_cast<size_t>((free_mem - reserve_bytes) * gpu_mem_util) : 0;
         // Cap global blocks at a sensible ceiling (e.g. max_batch * max_blocks_per_slot or 65536 blocks = 2M tokens)
-        size_t max_useful = std::min<size_t>(65536, size_t(max_batch) * max_blocks_per_slot);
         num_global_blocks = static_cast<int>(std::min(usable / block_bytes, max_useful));
         if (num_global_blocks < 64) {
             throw std::runtime_error("Insufficient VRAM on GPU " + std::to_string(dev) +
@@ -288,7 +312,7 @@ void GlimmerWorker::init(
     if (verbose) {
         std::fprintf(stderr,
                      "[nvblink] GPU %d (%s, SM %d.%d, %d SMs) rank %d/%d | inter=[%d..%d) vocab=[%d..%d) | "
-                     "weights=%.2f GB, local_ring=%.1f MB, global_kv=%d blocks (%.2f GB = %lld toks), kv=%s\n",
+                     "weights=%.2f GB, local_ring=%.1f MB, global_kv=%d blocks (%.2f GB = %lld toks), kv=%s",
                      dev, prop.name, cc_major, cc_minor, sm_count, shard.rank, shard.tp_size,
                      shard.inter_start, shard.inter_start + shard.local_inter,
                      shard.vocab_start, shard.vocab_start + shard.local_vocab,
@@ -298,6 +322,8 @@ void GlimmerWorker::init(
                      double(global_pool_bytes) / 1e9,
                      static_cast<long long>(num_global_blocks) * kGlobalBlockTokens,
                      use_fp8_kv ? "FP8" : "FP16");
+        if (bf16_cache_bytes) std::fprintf(stderr, ", bf16_cache=%.2f GB", double(bf16_cache_bytes) / 1e9);
+        std::fputc('\n', stderr);
     }
 }
 
@@ -321,6 +347,9 @@ void GlimmerWorker::destroy() {
     if (h_pinned_tree_i32) { cudaFreeHost(h_pinned_tree_i32); h_pinned_tree_i32 = nullptr; }
     if (h_pinned_tree_u16) { cudaFreeHost(h_pinned_tree_u16); h_pinned_tree_u16 = nullptr; }
     if (h_pinned_tree_commits) { cudaFreeHost(h_pinned_tree_commits); h_pinned_tree_commits = nullptr; }
+    cached_kv_slices.clear();
+    bf16_cache_arena.destroy();
+    bf16_cache_bytes = 0;
     scratch_arena.destroy();
     weights.destroy();
     cublas.destroy(device_id);
@@ -650,7 +679,8 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         weights.layers[last_layer_idx].qkvg_proj.num_segments == 4 &&
         (num_logits == 0 || (num_logits < T && T >= 32 && num_logits <= T / 2));
     const Nvfp4Matrix kv_last_slice = sparse_last_layer
-        ? slice_qkvg_to_kv(weights.layers[last_layer_idx].qkvg_proj, qd, kd)
+        ? (cached_kv_slices.empty() ? slice_qkvg_to_kv(weights.layers[last_layer_idx].qkvg_proj, qd, kd)
+                                    : cached_kv_slices[last_layer_idx])
         : Nvfp4Matrix{};
     const int splits_last = (sparse_last_layer && num_logits > 0)
         ? choose_attn_splits(num_logits, max_logit_pos + 1, false, 1)
@@ -668,7 +698,25 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
 
         // 2. 52 Decoder layers
         const bool trace_on = trace_on_req;
-        const bool pre0 = !trace_on && nvfp4_can_cublaslt_preamax(weights.layers[0].qkvg_proj, T, dequant_scratch_elems);
+        auto run_qkvg_proj = [&](int layer_idx, const __nv_bfloat16* in_h,
+                                 __nv_bfloat16* out_qkvg, int M, bool has_preamax) {
+            const auto& qkvg = weights.layers[layer_idx].qkvg_proj;
+            bool used_w4a4 = has_preamax;
+            if (has_preamax) {
+                launch_cublaslt_nvfp4_preamax(qkvg, in_h, out_qkvg, M, d_dequant_scratch,
+                                              dequant_scratch_elems, cublas, stream);
+            } else {
+                used_w4a4 = launch_nvfp4_linear(qkvg, in_h, out_qkvg, M, d_dequant_scratch,
+                    dequant_scratch_elems, cublas, stream, target_nvfp4_mask.qg_w4a4);
+            }
+            if (used_w4a4 && !target_nvfp4_mask.kv_w4a4 &&
+                qkvg.quant == WeightQuant::NVFP4 && qkvg.num_segments == 4) {
+                auto kv = cached_kv_slices.empty() ? slice_qkvg_to_kv(qkvg, qd, kd) : cached_kv_slices[layer_idx];
+                launch_nvfp4_linear(kv, in_h, out_qkvg + qd, M, d_dequant_scratch,
+                    dequant_scratch_elems, cublas, stream, false, 2 * qd + 2 * kd);
+            }
+        };
+        const bool pre0 = !trace_on && nvfp4_can_cublaslt_preamax(weights.layers[0].qkvg_proj, T, dequant_scratch_elems, target_nvfp4_mask.qg_w4a4);
         if (pre0) {
             uint32_t* amax_ptr = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, H);
             CUDA_CHECK(cudaMemsetAsync(amax_ptr, 0, sizeof(uint32_t), stream));
@@ -689,7 +737,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 if (next_qkvg_has_amax) {
                     launch_cublaslt_nvfp4_preamax(kv_last_slice, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
                 } else {
-                    launch_nvfp4_linear(kv_last_slice, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                    launch_nvfp4_linear(kv_last_slice, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream, target_nvfp4_mask.kv_w4a4);
                 }
                 TreeVerifySpec empty_tree{};
                 launch_qk_norm_rope_kv_store(
@@ -703,7 +751,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 launch_gather_rows_bf16(d_x, d_logit_indices, d_final_h, num_logits, H, stream);
                 CUDA_CHECK(cudaMemcpyAsync(d_x, d_final_h, size_t(num_logits) * H * sizeof(bf16), cudaMemcpyDeviceToDevice, stream));
 
-                launch_nvfp4_linear(L.qkvg_proj, d_o_out, d_qkvg, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                run_qkvg_proj(i, d_o_out, d_qkvg, num_logits, false);
                 launch_qk_norm_rope_kv_store(
                     d_qkvg, d_q, d_logit_slots, d_logit_positions, num_logits, q_heads, kv_heads, kv_layer,
                     false, 0.0f, cfg.rms_norm_eps, cfg.qk_scale_factor,
@@ -713,16 +761,16 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                     false, cache, SlidingChunkBuffer{}, splits_last,
                     d_attn_scratch, stream, 1, empty_tree, nullptr, 0);
                 launch_attention_gate(d_qkvg, d_attn_out, d_gated, num_logits, qd, kd, stream);
-                launch_nvfp4_linear(L.o_proj, d_gated, d_o_out, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                launch_nvfp4_linear(L.o_proj, d_gated, d_o_out, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream, target_nvfp4_mask.o_w4a4);
                 if (shard.tp_size == 2) {
                     launch_allreduce_bf16_2gpu(*comm, shard.rank, d_o_out, d_o_out, num_logits * H, stream);
                 }
                 launch_post_norm_res_pre_norm(
                     d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_h,
                     num_logits, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream);
-                launch_nvfp4_linear(L.mlp_gate_up, d_h, d_gate_up, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                launch_nvfp4_linear(L.mlp_gate_up, d_h, d_gate_up, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream, target_nvfp4_mask.ffn_w4a4);
                 launch_swiglu(d_gate_up, d_mlp_mid, num_logits, inter, stream);
-                launch_nvfp4_linear(L.mlp_down, d_mlp_mid, d_mlp_out, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                launch_nvfp4_linear(L.mlp_down, d_mlp_mid, d_mlp_out, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream, target_nvfp4_mask.ffn_w4a4);
                 if (shard.tp_size == 2) {
                     launch_allreduce_bf16_2gpu(*comm, shard.rank, d_mlp_out, d_mlp_out, num_logits * H, stream);
                 }
@@ -731,11 +779,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 break;
             }
 
-            if (next_qkvg_has_amax) {
-                launch_cublaslt_nvfp4_preamax(L.qkvg_proj, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
-            } else {
-                launch_nvfp4_linear(L.qkvg_proj, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
-            }
+            run_qkvg_proj(i, d_h, d_qkvg, T, next_qkvg_has_amax);
 
             SlidingChunkBuffer layer_chunk = sliding ? chunk : SlidingChunkBuffer{};
             TreeVerifySpec layer_tree = tree;
@@ -772,14 +816,14 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 }
             }
 
-            if (!trace_on && nvfp4_can_cublaslt_preamax(L.o_proj, T, dequant_scratch_elems)) {
+            if (!trace_on && nvfp4_can_cublaslt_preamax(L.o_proj, T, dequant_scratch_elems, target_nvfp4_mask.o_w4a4)) {
                 uint32_t* amax_ptr = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, qd);
                 CUDA_CHECK(cudaMemsetAsync(amax_ptr, 0, sizeof(uint32_t), stream));
                 launch_attention_gate(d_qkvg, d_attn_out, d_gated, T, qd, kd, stream, amax_ptr);
                 launch_cublaslt_nvfp4_preamax(L.o_proj, d_gated, d_o_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
             } else {
                 launch_attention_gate(d_qkvg, d_attn_out, d_gated, T, qd, kd, stream);
-                launch_nvfp4_linear(L.o_proj, d_gated, d_o_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                launch_nvfp4_linear(L.o_proj, d_gated, d_o_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream, target_nvfp4_mask.o_w4a4);
             }
             if (shard.tp_size == 2) {
                 launch_allreduce_bf16_2gpu(*comm, shard.rank, d_o_out, d_o_out, T * H, stream);
@@ -788,8 +832,8 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             if (!trace_on && launch_post_norm_res_pre_norm_nvfp4_linear(
                     L.mlp_gate_up, d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_gate_up,
                     T, H, cfg.post_norm_eps, cfg.rms_norm_eps, d_dequant_scratch,
-                    dequant_scratch_elems, cublas, stream)) {
-            } else if (!trace_on && nvfp4_can_cublaslt_preamax(L.mlp_gate_up, T, dequant_scratch_elems)) {
+                    dequant_scratch_elems, cublas, stream, target_nvfp4_mask.ffn_w4a4)) {
+            } else if (!trace_on && nvfp4_can_cublaslt_preamax(L.mlp_gate_up, T, dequant_scratch_elems, target_nvfp4_mask.ffn_w4a4)) {
                 uint32_t* amax_ptr = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, H);
                 CUDA_CHECK(cudaMemsetAsync(amax_ptr, 0, sizeof(uint32_t), stream));
                 launch_post_norm_res_pre_norm(
@@ -800,15 +844,15 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 launch_post_norm_res_pre_norm(
                     d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_h,
                     T, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream);
-                launch_nvfp4_linear(L.mlp_gate_up, d_h, d_gate_up, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                launch_nvfp4_linear(L.mlp_gate_up, d_h, d_gate_up, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream, target_nvfp4_mask.ffn_w4a4);
             }
 
             if (!trace_on && launch_swiglu_nvfp4_linear(
                     L.mlp_down, d_gate_up, d_mlp_out, T, inter, d_dequant_scratch,
-                    dequant_scratch_elems, cublas, stream)) {
+                    dequant_scratch_elems, cublas, stream, target_nvfp4_mask.ffn_w4a4)) {
             } else {
                 launch_swiglu(d_gate_up, d_mlp_mid, T, inter, stream);
-                launch_nvfp4_linear(L.mlp_down, d_mlp_mid, d_mlp_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                launch_nvfp4_linear(L.mlp_down, d_mlp_mid, d_mlp_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream, target_nvfp4_mask.ffn_w4a4);
             }
             if (shard.tp_size == 2) {
                 launch_allreduce_bf16_2gpu(*comm, shard.rank, d_mlp_out, d_mlp_out, T * H, stream);
@@ -819,7 +863,9 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 const Nvfp4Matrix& next_qkvg = (sparse_last_layer && i + 1 == last_layer_idx)
                     ? kv_last_slice
                     : weights.layers[i + 1].qkvg_proj;
-                const bool pre_next = nvfp4_can_cublaslt_preamax(next_qkvg, T, dequant_scratch_elems);
+                const bool next_allow_w4a4 = (sparse_last_layer && i + 1 == last_layer_idx)
+                    ? target_nvfp4_mask.kv_w4a4 : target_nvfp4_mask.qg_w4a4;
+                const bool pre_next = nvfp4_can_cublaslt_preamax(next_qkvg, T, dequant_scratch_elems, next_allow_w4a4);
                 uint32_t* next_amax = nullptr;
                 if (pre_next) {
                     next_amax = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, H);
@@ -870,7 +916,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         }
 
         // 4. LM head + softcap argmax / stochastic sampling
-        launch_nvfp4_linear(weights.lm_head, d_final_h, d_logits, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+        launch_nvfp4_linear(weights.lm_head, d_final_h, d_logits, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream, target_nvfp4_mask.lm_head_w4a4);
 
         if (sample_mode == 0) {
             launch_logit_softcap_argmax(
@@ -1037,6 +1083,10 @@ GlimmerEngine::~GlimmerEngine() {
 
 void GlimmerEngine::init(const EngineOptions& opts) {
     opts_ = opts;
+    const auto target_policy = resolve_nvfp4_policy(opts.target_nvfp4_policy, "NVBLINK_NVFP4_POLICY");
+    const auto draft_policy = resolve_nvfp4_policy(opts.draft_nvfp4_policy, "NVBLINK_DRAFT_NVFP4_POLICY", true);
+    if (opts.verbose) std::fprintf(stderr, "[nvfp4] target=%s draft=%s\n",
+                                   nvfp4_policy_name(target_policy), nvfp4_policy_name(draft_policy));
     if (opts_.devices.empty() || opts_.devices.size() > 2) {
         throw std::invalid_argument("GlimmerEngine supports 1 or 2 devices per replica");
     }
@@ -1098,7 +1148,7 @@ void GlimmerEngine::init(const EngineOptions& opts) {
     if (tp_size_ == 1) {
         RankShard s = make_rank_shard(cfg_, 1, 0, 1.0f);
         workers_[0]->init(cfg_, s, opts_.model_dir, opts_.draft_model_dir, opts_.devices[0], opts_.max_batch, max_context_,
-                          opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose);
+                          opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, target_policy, draft_policy);
         num_global_blocks_ = workers_[0]->num_global_blocks;
     } else {
         // Probe uniform global block count across both TP2 ranks (min of both cards' capacity)
@@ -1109,13 +1159,13 @@ void GlimmerEngine::init(const EngineOptions& opts) {
         std::thread t0([&] {
             try {
                 workers_[0]->init(cfg_, s0, opts_.model_dir, opts_.draft_model_dir, opts_.devices[0], opts_.max_batch, max_context_,
-                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose);
+                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, target_policy, draft_policy);
             } catch (...) { e0 = std::current_exception(); }
         });
         std::thread t1([&] {
             try {
                 workers_[1]->init(cfg_, s1, opts_.model_dir, opts_.draft_model_dir, opts_.devices[1], opts_.max_batch, max_context_,
-                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose);
+                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, target_policy, draft_policy);
             } catch (...) { e1 = std::current_exception(); }
         });
         t0.join();

@@ -5,6 +5,7 @@
 
 namespace nvb {
 struct ServeConfig {
+    std::string target_nvfp4_policy, draft_nvfp4_policy;
     std::string socket_path;
     std::string model_dir;
     std::string draft_model_dir;

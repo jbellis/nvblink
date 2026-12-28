@@ -228,6 +228,7 @@ void print_usage(const char* argv0) {
                  "          [--verify-ref bench/reference_outputs.json] [--trace-layers] [--bench]\n"
                  "          [--serve --socket <path> [--cpu-kv-gb F] [--cpu-tail-slots N]\n"
                  "           [--disk-kv-dir P --disk-kv-gb F --disk-tail-slots N]\n"
+                 "           [--nvfp4-policy NAME] [--draft-nvfp4-policy NAME]\n"
                  "           [--draft-model-dir D] [--speculative none|dflash2] [--dflash-n-draft N] [--dflash-max-verify-rows N]]\n",
                  argv0);
 }
@@ -254,6 +255,10 @@ int main(int argc, char** argv) {
         if (a == "--model-dir") {
             opts.model_dir = next_arg();
             serve_cfg.model_dir = opts.model_dir;
+        } else if (a == "--nvfp4-policy") {
+            serve_cfg.target_nvfp4_policy = opts.target_nvfp4_policy = next_arg();
+        } else if (a == "--draft-nvfp4-policy") {
+            serve_cfg.draft_nvfp4_policy = opts.draft_nvfp4_policy = next_arg();
         } else if (a == "--draft-model-dir") {
             opts.draft_model_dir = next_arg();
             serve_cfg.draft_model_dir = opts.draft_model_dir;

@@ -29,7 +29,13 @@ int main(){
     assert(ServerIpc::json_escape("a\"\\\n\r\t\x01")=="a\\\"\\\\\\n\\r\\t\\u0001");
     IpcReadyInfo ri;ri.model="m\"x";assert(ServerIpc::format_ready(ri).find("\"model\":\"m\\\"x\"")!=std::string::npos);
     IpcStatsPayload st;st.prefix_hits=3;assert(ServerIpc::format_stats(st).find("\"prefix_hits\":3")!=std::string::npos);
-    for(const char* key:{"disk_blocks_cached","disk_blocks_max","disk_tails_cached","disk_tails_max","disk_block_restores","disk_tail_restores","disk_evictions"}) assert(ServerIpc::format_stats(st).find(std::string("\"")+key+"\":0")!=std::string::npos);
+    st.target_nvfp4_policy = "w4a16_kv";
+    st.verify_tokens_total = 12345678901ULL;
+    const auto stats = ServerIpc::format_stats(st);
+    assert(stats.find("\"target_nvfp4_policy\":\"w4a16_kv\"") != std::string::npos);
+    assert(stats.find("\"draft_nvfp4_policy\":\"baseline\"") != std::string::npos);
+    assert(stats.find("\"verify_tokens_total\":12345678901") != std::string::npos);
+    for(const char* key:{"verify_steps_total","verify_accepted_draft_tokens","vram_used_bytes","vram_total_bytes","disk_blocks_cached","disk_blocks_max","disk_tails_cached","disk_tails_max","disk_block_restores","disk_tail_restores","disk_evictions"}) assert(ServerIpc::format_stats(st).find(std::string("\"")+key+"\":0")!=std::string::npos);
     const char* tmpdir=std::getenv("TMPDIR"); std::string sock_path=std::string(tmpdir&&*tmpdir?tmpdir:"/tmp")+"/server-ipc-"+std::to_string(getpid())+".sock"; const char* path=sock_path.c_str(); ServerIpc ipc;try{ipc.start(path,ri);}catch(const std::runtime_error& ex){std::cerr<<"live Unix socket test skipped: "<<ex.what()<<"\n";return 0;}int fd=connect_to(path);assert(line(fd).find("\"type\":\"ready\"")!=std::string::npos);
     sendline(fd,"{\"cmd\":\"submit\",\"id\":11,\"tokens\":[1]}");sendline(fd,"{\"cmd\":\"stats\"}");sendline(fd,"{\"cmd\":\"cancel\",\"id\":11}");
     std::vector<IpcCommand> cmds;for(int i=0;i<100&&cmds.size()<3;++i){ipc.wait_for_commands(cmds,20);}assert(cmds.size()>=3);assert(cmds[0].type==IpcCommandType::Submit&&cmds[1].type==IpcCommandType::Stats&&cmds[2].type==IpcCommandType::Cancel);

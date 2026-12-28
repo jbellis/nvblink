@@ -220,25 +220,31 @@ struct CublasLtRunner {
         plan.valid = true;
 
         // Autotune hot A=8 decode/tree M shapes (including K=5 M=40) + explicit split-K variants
-        const bool hot_m = enable_autotune && allow_tune && (M == 4096 || M == 2048 || M == 1024 || M == 512 || M == 256 || M == 176 || M == 128 || M == 64 || M == 32 || M == 24 || M == 16 || M == 8);
+        const bool hot_m = enable_autotune && allow_tune && (M == 4096 || M == 2048 || M == 1024 || M == 512 || M == 256 || M == 192 || M == 176 || M == 128 || M == 64 || M == 32 || M == 24 || M == 16 || M == 8);
         if (cap == cudaStreamCaptureStatusNone && beta == 0.0f && hot_m) {
+            const double tune_start = now_ms();
+            const int limit = M > 64 ? std::min(returned, 16) : returned;
             std::vector<cublasLtMatmulAlgo_t> candidates;
             candidates.reserve(returned + 12);
-            for (int i = 0; i < returned; ++i) {
+            for (int i = 0; i < limit; ++i) {
                 if (results[i].state == CUBLAS_STATUS_SUCCESS && results[i].workspaceSize <= workspace_size) {
                     candidates.push_back(results[i].algo);
                 }
             }
             // Add explicit split-K variants for top heuristics that support split-K
             const int split_vals[7] = {2, 3, 4, 6, 8, 12, 16};
-            int n_base = std::min(returned, 12);
+            const int n_base = M > 64 ? limit : std::min(returned, 12);
+            int split_bases = 0;
             for (int i = 0; i < n_base; ++i) {
+                if (M > 64 && split_bases == 6) break;
                 int split_sup = 0;
                 size_t sz = 0;
                 if (cublasLtMatmulAlgoCapGetAttribute(&results[i].algo, CUBLASLT_ALGO_CAP_SPLITK_SUPPORT,
                                                       &split_sup, sizeof(split_sup), &sz) == CUBLAS_STATUS_SUCCESS &&
                     split_sup != 0) {
+                    ++split_bases;
                     for (int sk : split_vals) {
+                        if (M > 64 && sk != 2 && sk != 4 && sk != 8) continue;
                         cublasLtMatmulAlgo_t a_sk = results[i].algo;
                         if (cublasLtMatmulAlgoConfigSetAttribute(&a_sk, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
                                                                  &sk, sizeof(sk)) == CUBLAS_STATUS_SUCCESS) {
@@ -259,13 +265,13 @@ struct CublasLtRunner {
             float best_ms = 1e30f;
             const float one = 1.0f, zero = 0.0f;
             for (const auto& cand : candidates) {
-                // 1 warmup + 8 timed calls
+                // One warmup before timing.
                 cublasStatus_t st = cublasLtMatmul(
                     lt_handle, plan.op_desc, &one, B, plan.a_desc, A, plan.b_desc,
                     &zero, C, plan.c_desc, C, plan.c_desc, &cand, workspace, workspace_size, stream);
                 if (st != CUBLAS_STATUS_SUCCESS) continue;
                 CUDA_CHECK(cudaEventRecord(ev0, stream));
-                for (int r = 0; r < 8; ++r) {
+                for (int r = 0; r < (M > 64 ? 3 : 8); ++r) {
                     st = cublasLtMatmul(
                         lt_handle, plan.op_desc, &one, B, plan.a_desc, A, plan.b_desc,
                         &zero, C, plan.c_desc, C, plan.c_desc, &cand, workspace, workspace_size, stream);
@@ -281,6 +287,8 @@ struct CublasLtRunner {
                     plan.algo = cand;
                 }
             }
+            nvfp4_tune_s += (now_ms() - tune_start) * 1e-3;
+            ++nvfp4_tune_calls;
         }
 
         auto [ins_it, _] = plan_cache.emplace(key, plan);

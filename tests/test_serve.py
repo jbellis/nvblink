@@ -103,3 +103,14 @@ async def test_router_pull_queue_and_cancel():
     with pytest.raises(asyncio.CancelledError):
         await task4
     assert len(router._cold_queue) == 0
+
+
+def test_nvfp4_policy_args():
+    from nvblink.serve import EngineSubprocessManager
+
+    default = EngineSubprocessManager()
+    assert '--nvfp4-policy' not in default.args
+    assert '--draft-nvfp4-policy' not in default.args
+    manager = EngineSubprocessManager(nvfp4_policy='w4a16_kv', draft_nvfp4_policy='w4a16_all')
+    assert manager.args[manager.args.index('--nvfp4-policy') + 1] == 'w4a16_kv'
+    assert manager.args[manager.args.index('--draft-nvfp4-policy') + 1] == 'w4a16_all'

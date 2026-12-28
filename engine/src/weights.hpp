@@ -19,6 +19,7 @@ struct Nvfp4Matrix {
     uint8_t* scale = nullptr;   // [N, K/16] FP8 or [N, K/256] raw FP16
     __half* offset = nullptr;   // [N, K/256] FP16 for INT4_G256
     uint8_t* scale_swizzled = nullptr; // [pad128(N), pad4(K/16)] 128x4 swizzled UE4M3 scales for sm_120 cuBLASLt NVFP4
+    const __nv_bfloat16* bf16_cache = nullptr; // [N,K], before scale_2
     WeightQuant quant = WeightQuant::NVFP4;
     int N = 0;
     int K = 0;

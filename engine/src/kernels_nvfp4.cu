@@ -10,6 +10,77 @@
 
 namespace nvb {
 
+// Zero-copy view of the contiguous [K, V] rows [qd .. qd + 2*kd) inside fused qkvg_proj.
+Nvfp4Matrix slice_qkvg_to_kv(const Nvfp4Matrix& qkvg, int qd, int kd) {
+    Nvfp4Matrix kv{};
+    kv.quant = qkvg.quant;
+    kv.N = 2 * kd;
+    kv.bf16_cache = qkvg.bf16_cache ? qkvg.bf16_cache + size_t(qd) * qkvg.K : nullptr;
+    kv.K = qkvg.K;
+    kv.weight = qkvg.weight + size_t(qd) * (size_t(qkvg.K) >> 1);
+    kv.num_segments = 2;
+    kv.seg_ends[0] = kd;
+    kv.seg_ends[1] = 2 * kd;
+    if (qkvg.quant == WeightQuant::INT4_G256) {
+        const size_t s_row = size_t(qkvg.K) / 256;
+        kv.scale = qkvg.scale + size_t(qd) * s_row * sizeof(__half);
+        kv.offset = qkvg.offset + size_t(qd) * s_row;
+    } else {
+        kv.scale = qkvg.scale + size_t(qd) * (size_t(qkvg.K) >> 4);
+        if (qkvg.scale_swizzled && (qd % 128 == 0) && ((2 * kd) % 128 == 0)) {
+            const size_t k_tiles = ((size_t(qkvg.K) >> 4) + 3) >> 2;
+            kv.scale_swizzled = qkvg.scale_swizzled + (size_t(qd) >> 7) * k_tiles * 512;
+        }
+        kv.seg_scale2[0] = qkvg.seg_scale2[1];
+        kv.seg_scale2[1] = qkvg.seg_scale2[2];
+        kv.input_scale = qkvg.input_scale;
+    }
+    return kv;
+}
+
+namespace {
+struct PolicySpec {
+    const char* name;
+    bool draft;
+    Nvfp4ProjectionMask mask;
+};
+
+constexpr PolicySpec policies[] = {
+    {"baseline", true, {}},
+    {"w4a16_lm_head", true, {.lm_head_w4a4 = false}},
+    {"w4a16_kv", false, {.kv_w4a4 = false}},
+    {"w4a16_kv_lm_head", false, {.kv_w4a4 = false, .lm_head_w4a4 = false}},
+    {"w4a16_kv_o_lm_head", false, {.kv_w4a4 = false, .o_w4a4 = false, .lm_head_w4a4 = false}},
+    {"w4a16_qkvg_lm_head", false, {.qg_w4a4 = false, .kv_w4a4 = false, .lm_head_w4a4 = false}},
+    {"w4a16_attn_lm_head", true, {.qg_w4a4 = false, .kv_w4a4 = false, .o_w4a4 = false, .lm_head_w4a4 = false}},
+    {"w4a16_all", true, {.qg_w4a4 = false, .kv_w4a4 = false, .o_w4a4 = false, .ffn_w4a4 = false, .lm_head_w4a4 = false, .fc_w4a4 = false}},
+};
+
+const PolicySpec& spec(Nvfp4Policy policy) {
+    const auto i = static_cast<size_t>(policy);
+    if (i >= std::size(policies)) throw std::invalid_argument("Invalid NVFP4 policy");
+    return policies[i];
+}
+} // namespace
+
+Nvfp4Policy parse_nvfp4_policy(const std::string& name, bool is_draft) {
+    for (size_t i = 0; i < std::size(policies); ++i) {
+        if (name == policies[i].name && (!is_draft || policies[i].draft))
+            return static_cast<Nvfp4Policy>(i);
+    }
+    throw std::invalid_argument(std::string(is_draft ? "Invalid draft" : "Invalid target") + " NVFP4 policy: " + name);
+}
+
+const char* nvfp4_policy_name(Nvfp4Policy policy) { return spec(policy).name; }
+Nvfp4ProjectionMask nvfp4_policy_mask(Nvfp4Policy policy) { return spec(policy).mask; }
+
+Nvfp4Policy resolve_nvfp4_policy(const std::string& cli_value, const char* env_var, bool is_draft) {
+    const char* env = std::getenv(env_var);
+    auto policy = env && *env ? parse_nvfp4_policy(env, is_draft) : Nvfp4Policy::Baseline;
+    return cli_value.empty() ? policy : parse_nvfp4_policy(cli_value, is_draft);
+}
+
+
 namespace {
 
 __device__ __forceinline__ uint32_t h2_bits(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
@@ -1373,6 +1444,16 @@ void launch_nvfp4_embed(const Nvfp4Matrix& embed, const int32_t* token_ids, __nv
     CUDA_CHECK(cudaGetLastError());
 }
 
+bool nvfp4_has_uniform_scale2(const Nvfp4Matrix& w) {
+    return w.quant == WeightQuant::NVFP4 && has_uniform_scale2(w);
+}
+
+void launch_nvfp4_dequant_rows_bf16_unscaled(const Nvfp4Matrix& w, int row_start, int row_count,
+                                              __nv_bfloat16* out, cudaStream_t stream) {
+    if (w.quant != WeightQuant::NVFP4) throw std::invalid_argument("Expected NVFP4 weights");
+    dequant_rows_impl(w, row_start, row_count, out, false, stream);
+}
+
 void launch_nvfp4_dequant_rows_bf16(const Nvfp4Matrix& w, int row_start, int row_count, __nv_bfloat16* out_bf16,
                                     cudaStream_t stream) {
     if (w.quant == WeightQuant::INT4_G256) {
@@ -1382,8 +1463,8 @@ void launch_nvfp4_dequant_rows_bf16(const Nvfp4Matrix& w, int row_start, int row
     dequant_rows_impl(w, row_start, row_count, out_bf16, /*apply_s2=*/true, stream);
 }
 
-bool nvfp4_can_cublaslt_preamax(const Nvfp4Matrix& w, int M, size_t scratch_elems) {
-    if (fused_nvfp4_disabled() || cublaslt_fp4_disabled() || M <= 64 ||
+bool nvfp4_can_cublaslt_preamax(const Nvfp4Matrix& w, int M, size_t scratch_elems, bool allow_w4a4) {
+    if (!allow_w4a4 || w4a4_disabled() || fused_nvfp4_disabled() || cublaslt_fp4_disabled() || M <= 64 ||
         w.quant != WeightQuant::NVFP4 || w.scale_swizzled == nullptr ||
         w.K % 128 != 0 || w.N % 128 != 0 || !has_uniform_scale2(w) ||
         cublaslt_nvfp4_scratch_bytes(M, w.K) > scratch_elems * sizeof(__nv_bfloat16)) {
@@ -1431,8 +1512,8 @@ void launch_cublaslt_nvfp4_preamax(const Nvfp4Matrix& w, const __nv_bfloat16* x,
 bool launch_swiglu_nvfp4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* gate_up,
                                 __nv_bfloat16* y, int M, int I,
                                 __nv_bfloat16* dequant_scratch, size_t scratch_elems,
-                                CublasLtRunner& cublas, cudaStream_t stream) {
-    if (!nvfp4_can_cublaslt_preamax(w, M, scratch_elems) || static_input_scale_disabled() ||
+                                CublasLtRunner& cublas, cudaStream_t stream, bool allow_w4a4) {
+    if (!nvfp4_can_cublaslt_preamax(w, M, scratch_elems, allow_w4a4) || static_input_scale_disabled() ||
         w.input_scale <= 0.0f || I != w.K || I % 16 != 0 ||
         (reinterpret_cast<uintptr_t>(gate_up) & 15) != 0) {
         return false;
@@ -1460,8 +1541,8 @@ bool launch_post_norm_res_pre_norm_nvfp4_linear(
     const Nvfp4Matrix& w, __nv_bfloat16* x, const __nv_bfloat16* y_in,
     const __nv_bfloat16* post_w, const __nv_bfloat16* pre_w, __nv_bfloat16* out,
     int M, int H, float eps_post, float eps_pre, __nv_bfloat16* dequant_scratch,
-    size_t scratch_elems, CublasLtRunner& cublas, cudaStream_t stream) {
-    if (!nvfp4_can_cublaslt_preamax(w, M, scratch_elems) || static_input_scale_disabled() ||
+    size_t scratch_elems, CublasLtRunner& cublas, cudaStream_t stream, bool allow_w4a4) {
+    if (!nvfp4_can_cublaslt_preamax(w, M, scratch_elems, allow_w4a4) || static_input_scale_disabled() ||
         w.input_scale <= 0.0f || H != w.K || H % 16 != 0 || H > 8192 ||
         ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y_in) |
           reinterpret_cast<uintptr_t>(post_w) | reinterpret_cast<uintptr_t>(pre_w)) & 15) != 0) {
@@ -1487,37 +1568,40 @@ bool launch_post_norm_res_pre_norm_nvfp4_linear(
     return true;
 }
 
-void launch_nvfp4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bfloat16* y, int M,
+bool launch_nvfp4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bfloat16* y, int M,
                          __nv_bfloat16* dequant_scratch, size_t scratch_elems, CublasLtRunner& cublas,
-                         cudaStream_t stream) {
+                         cudaStream_t stream, bool allow_w4a4, int y_ld) {
+    const int ldc = y_ld > 0 ? y_ld : w.N;
+    if (ldc < w.N || (ldc != w.N && (allow_w4a4 || w.quant != WeightQuant::NVFP4)))
+        throw std::invalid_argument("Invalid NVFP4 output stride");
     if (w.quant == WeightQuant::INT4_G256) {
         launch_int4_linear(w, x, y, M, dequant_scratch, scratch_elems, cublas, stream);
-        return;
+        return false;
     }
-    if (M <= 0) return;
+    if (M <= 0) return false;
     const int N = w.N;
     const int K = w.K;
 
-    if (K % 128 == 0) {
+    if (ldc == N && K % 128 == 0) {
         if (M == 1) {
             launch_gemv_cfg<1, 1, 4, 8>(w, x, y, M, stream);
-            return;
+            return false;
         }
         if (M <= 8) {
             launch_gemv_cfg<1, 2, 2, 8>(w, x, y, M, stream);
-            return;
+            return false;
         }
         if (M <= 16) {
             launch_gemv_cfg<2, 4, 1, 8>(w, x, y, M, stream);
-            return;
+            return false;
         }
         if (M <= 32) {
             launch_gemv_cfg<4, 2, 1, 8>(w, x, y, M, stream);
-            return;
+            return false;
         }
         if (M <= 64) {
             launch_gemv_m64(w, x, y, M, stream);
-            return;
+            return false;
         }
         const size_t fp4_bytes = static_cast<size_t>(M) * (K >> 1);
         const size_t sf_offset = align_up(fp4_bytes);
@@ -1531,7 +1615,7 @@ void launch_nvfp4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bflo
         }
         int dev = 0;
         CUDA_CHECK(cudaGetDevice(&dev));
-        if (device_is_sm120(dev) && !w4a4_disabled() && !cublaslt_fp4_disabled() &&
+        if (allow_w4a4 && device_is_sm120(dev) && !w4a4_disabled() && !cublaslt_fp4_disabled() &&
             w.scale_swizzled != nullptr && uniform_s2 && (w.K % 64 == 0) && (w.N % 16 == 0) &&
             dequant_scratch && cublaslt_required_bytes <= scratch_elems * sizeof(__nv_bfloat16)) {
             if (cublas.stream != stream) {
@@ -1539,14 +1623,14 @@ void launch_nvfp4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bflo
                 cublas.stream = stream;
             }
             launch_cublaslt_nvfp4(w, x, y, M, dequant_scratch, scratch_elems, cublas, stream);
-            return;
+            return true;
         }
-        if (device_is_sm120(dev) && !w4a4_disabled() && dequant_scratch &&
+        if (allow_w4a4 && device_is_sm120(dev) && !w4a4_disabled() && dequant_scratch &&
             required <= scratch_elems * sizeof(__nv_bfloat16)) {
             launch_sm120_w4a4(w, x, y, M, dequant_scratch, scratch_elems, stream);
-            return;
+            return true;
         }
-        if (M <= 96) {
+        if (!w.bf16_cache && M <= 96) {
             launch_gemv_m64(w, x, y, 64, stream);
             const int rem = M - 64;
             const __nv_bfloat16* xr = x + static_cast<size_t>(64) * K;
@@ -1554,13 +1638,20 @@ void launch_nvfp4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bflo
             if (rem <= 8) launch_gemv_cfg<1, 2, 2, 8>(w, xr, yr, rem, stream);
             else if (rem <= 16) launch_gemv_cfg<2, 4, 1, 8>(w, xr, yr, rem, stream);
             else launch_gemv_cfg<4, 2, 1, 8>(w, xr, yr, rem, stream);
-            return;
+            return false;
         }
+    }
+
+    if (w.bf16_cache && has_uniform_scale2(w)) {
+        set_cublas_stream(cublas, stream);
+        cublas.gemm_bf16_nt(M, N, K, x, K, w.bf16_cache, K, y, ldc, w.seg_scale2[0], 0.0f);
+        return false;
     }
 
     // Large M: chunked dequant to exact BF16 (scale_2 not folded in) + cuBLASLt with alpha = scale_2.
     if (K % 32 != 0) throw std::runtime_error("nvfp4 linear: K must be a multiple of 32");
-    const size_t max_chunk_rows = (scratch_elems / static_cast<size_t>(K)) & ~static_cast<size_t>(15);
+    const size_t capacity = scratch_elems / K;
+    const size_t max_chunk_rows = capacity & ~size_t(capacity >= 128 ? 127 : 15);
     if (max_chunk_rows < 16) throw std::runtime_error("nvfp4 linear: dequant scratch too small for K=" + std::to_string(K));
     if (cublas.stream != stream) {
         CUBLAS_CHECK(cublasSetStream(cublas.handle, stream));
@@ -1568,17 +1659,22 @@ void launch_nvfp4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bflo
     }
     int seg_begin = 0;
     for (int s = 0; s < w.num_segments; ++s) {
-        const int seg_end = (s == w.num_segments - 1) ? N : std::min(N, w.seg_ends[s]);
         const float alpha = w.seg_scale2[s];
+        // Keep wide, short GEMMs segmented to avoid evicting weights from L2.
+        if (M >= 512 || N <= 4096) {
+            while (s + 1 < w.num_segments && w.seg_scale2[s + 1] == alpha) ++s;
+        }
+        const int seg_end = (s == w.num_segments - 1) ? N : std::min(N, w.seg_ends[s]);
         for (int n0 = seg_begin; n0 < seg_end;) {
             const int rows = static_cast<int>(std::min<size_t>(max_chunk_rows, static_cast<size_t>(seg_end - n0)));
             dequant_rows_impl(w, n0, rows, dequant_scratch, /*apply_s2=*/false, stream);
-            // Row-major Y[M, N] viewed column-major is Y^T[N, M] with ld = N; rows n0.. of Y^T start at y + n0.
-            cublas.gemm_bf16_nt(M, rows, K, x, K, dequant_scratch, K, y + n0, N, alpha, 0.0f);
+            // Row-major Y[M, N] viewed column-major is Y^T[N, M] with ld = ldc; rows n0.. of Y^T start at y + n0.
+            cublas.gemm_bf16_nt(M, rows, K, x, K, dequant_scratch, K, y + n0, ldc, alpha, 0.0f);
             n0 += rows;
         }
         seg_begin = std::max(seg_begin, seg_end);
     }
+    return false;
 }
 
 } // namespace nvb
