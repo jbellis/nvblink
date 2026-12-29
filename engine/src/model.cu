@@ -785,30 +785,36 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 launch_allreduce_bf16_2gpu(*comm, shard.rank, d_o_out, d_o_out, T * H, stream);
             }
 
-            if (!trace_on && launch_post_norm_res_pre_norm_nvfp4_linear(
-                    L.mlp_gate_up, d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_gate_up,
-                    T, H, cfg.post_norm_eps, cfg.rms_norm_eps, d_dequant_scratch,
-                    dequant_scratch_elems, cublas, stream)) {
-            } else if (!trace_on && nvfp4_can_cublaslt_preamax(L.mlp_gate_up, T, dequant_scratch_elems)) {
-                uint32_t* amax_ptr = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, H);
-                CUDA_CHECK(cudaMemsetAsync(amax_ptr, 0, sizeof(uint32_t), stream));
-                launch_post_norm_res_pre_norm(
-                    d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_h,
-                    T, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream, amax_ptr);
-                launch_cublaslt_nvfp4_preamax(L.mlp_gate_up, d_h, d_gate_up, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+            if (!trace_on && launch_l2_sliced_mlp_nvfp4(
+                    L.mlp_gate_up, L.mlp_down, d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm,
+                    d_gate_up, d_mlp_out, T, H, inter, cfg.post_norm_eps, cfg.rms_norm_eps,
+                    d_dequant_scratch, dequant_scratch_elems, cublas, stream)) {
             } else {
-                launch_post_norm_res_pre_norm(
-                    d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_h,
-                    T, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream);
-                launch_nvfp4_linear(L.mlp_gate_up, d_h, d_gate_up, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
-            }
+                if (!trace_on && launch_post_norm_res_pre_norm_nvfp4_linear(
+                        L.mlp_gate_up, d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_gate_up,
+                        T, H, cfg.post_norm_eps, cfg.rms_norm_eps, d_dequant_scratch,
+                        dequant_scratch_elems, cublas, stream)) {
+                } else if (!trace_on && nvfp4_can_cublaslt_preamax(L.mlp_gate_up, T, dequant_scratch_elems)) {
+                    uint32_t* amax_ptr = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, H);
+                    CUDA_CHECK(cudaMemsetAsync(amax_ptr, 0, sizeof(uint32_t), stream));
+                    launch_post_norm_res_pre_norm(
+                        d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_h,
+                        T, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream, amax_ptr);
+                    launch_cublaslt_nvfp4_preamax(L.mlp_gate_up, d_h, d_gate_up, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                } else {
+                    launch_post_norm_res_pre_norm(
+                        d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_h,
+                        T, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream);
+                    launch_nvfp4_linear(L.mlp_gate_up, d_h, d_gate_up, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                }
 
-            if (!trace_on && launch_swiglu_nvfp4_linear(
-                    L.mlp_down, d_gate_up, d_mlp_out, T, inter, d_dequant_scratch,
-                    dequant_scratch_elems, cublas, stream)) {
-            } else {
-                launch_swiglu(d_gate_up, d_mlp_mid, T, inter, stream);
-                launch_nvfp4_linear(L.mlp_down, d_mlp_mid, d_mlp_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                if (!trace_on && launch_swiglu_nvfp4_linear(
+                        L.mlp_down, d_gate_up, d_mlp_out, T, inter, d_dequant_scratch,
+                        dequant_scratch_elems, cublas, stream)) {
+                } else {
+                    launch_swiglu(d_gate_up, d_mlp_mid, T, inter, stream);
+                    launch_nvfp4_linear(L.mlp_down, d_mlp_mid, d_mlp_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                }
             }
             if (shard.tp_size == 2) {
                 launch_allreduce_bf16_2gpu(*comm, shard.rank, d_mlp_out, d_mlp_out, T * H, stream);

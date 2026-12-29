@@ -71,5 +71,13 @@ bool launch_post_norm_res_pre_norm_nvfp4_linear(
     const __nv_bfloat16* post_w, const __nv_bfloat16* pre_w, __nv_bfloat16* out,
     int M, int H, float eps_post, float eps_pre, __nv_bfloat16* dequant_scratch,
     size_t scratch_elems, CublasLtRunner& cublas, cudaStream_t stream);
+bool launch_l2_sliced_mlp_nvfp4(
+    const Nvfp4Matrix& w_gu, const Nvfp4Matrix& w_down,
+    __nv_bfloat16* x, const __nv_bfloat16* y_in,
+    const __nv_bfloat16* post_w, const __nv_bfloat16* pre_w,
+    __nv_bfloat16* gate_up_scratch, __nv_bfloat16* out,
+    int M, int H, int I, float eps_post, float eps_pre,
+    __nv_bfloat16* dequant_scratch, size_t scratch_elems,
+    CublasLtRunner& cublas, cudaStream_t stream);
 
 } // namespace nvb
