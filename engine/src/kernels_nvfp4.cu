@@ -84,6 +84,8 @@ constexpr PolicySpec policies[] = {
     {"w4a16_qkvg_lm_head", false, {.qg_w4a4 = false, .kv_w4a4 = false, .lm_head_w4a4 = false}},
     {"w4a16_attn_lm_head", true, {.qg_w4a4 = false, .kv_w4a4 = false, .o_w4a4 = false, .lm_head_w4a4 = false}},
     {"w4a16_all", true, {.qg_w4a4 = false, .kv_w4a4 = false, .o_w4a4 = false, .ffn_w4a4 = false, .lm_head_w4a4 = false, .fc_w4a4 = false}},
+    {"w4a16_o", false, {.o_w4a4 = false}},
+    {"w4a16_o_lm_head", false, {.o_w4a4 = false, .lm_head_w4a4 = false}},
 };
 
 const PolicySpec& spec(Nvfp4Policy policy) {

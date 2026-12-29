@@ -36,14 +36,15 @@ void cpu_tests() {
         unsetenv(key);
     }
     const char* names[] = {"baseline", "w4a16_lm_head", "w4a16_kv", "w4a16_kv_lm_head",
-        "w4a16_kv_o_lm_head", "w4a16_qkvg_lm_head", "w4a16_attn_lm_head", "w4a16_all"};
+        "w4a16_kv_o_lm_head", "w4a16_qkvg_lm_head", "w4a16_attn_lm_head", "w4a16_all",
+        "w4a16_o", "w4a16_o_lm_head"};
     // QG, KV, O, FFN, LM head, FC
-    const char* masks[] = {"111111","111101","101111","101101","100101","001101","000101","000000"};
-    for (int i = 0; i < 8; ++i) {
+    const char* masks[] = {"111111","111101","101111","101101","100101","001101","000101","000000","110111","110101"};
+    for (int i = 0; i < 10; ++i) {
         auto policy = static_cast<Nvfp4Policy>(i);
         assert(parse_nvfp4_policy(names[i]) == policy);
         assert(std::string(nvfp4_policy_name(policy)) == names[i]);
-        if (i < 2 || i >= 6) assert(parse_nvfp4_policy(names[i], true) == policy);
+        if (i < 2 || i == 6 || i == 7) assert(parse_nvfp4_policy(names[i], true) == policy);
         else rejects([&]{ parse_nvfp4_policy(names[i], true); });
         auto m = nvfp4_policy_mask(policy);
         std::string bits;

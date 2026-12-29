@@ -19,6 +19,8 @@ enum class Nvfp4Policy : uint8_t {
     W4A16QkvgLmHead = 5,
     W4A16AttnLmHead = 6,
     W4A16All = 7,
+    W4A16O = 8,
+    W4A16OLmHead = 9,
 };
 
 struct Nvfp4ProjectionMask {
