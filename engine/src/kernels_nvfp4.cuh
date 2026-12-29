@@ -36,10 +36,11 @@ void launch_nvfp4_swizzle_scales(const uint8_t* linear_scale, uint8_t* swizzled_
                                  int N, int K, cudaStream_t stream);
 
 // y[M, N] = x[M, K] * W^T  (row-major, BF16 in/out, FP32 accumulate).
-//  * M <= 32: tensor-core NVFP4 GEMV (weights streamed once from HBM, no scratch). Needs K % 128 == 0.
-//  * M <= 64: single-pass tensor-core NVFP4 GEMM with the same weight-streaming scheme.
-//  * M  > 64 on SM120: dynamically quantized W4A4 block-scaled FP4 tensor-core GEMM when scratch fits.
-//    cuBLASLt is used when swizzled weight scales and uniform segment scales are available.
+//  * M <= 16: tensor-core NVFP4 GEMV (weights streamed once from HBM, no scratch). Needs K % 128 == 0.
+//  * M  > 16 on SM120: cuBLASLt dynamically quantized W4A4 block-scaled FP4 GEMM when swizzled
+//    weight scales, uniform segment scales, and scratch are available.
+//  * M <= 64 fallback (non-SM120, W4A4/cuBLASLt disabled, or ineligible): weight-streaming GEMV/GEMM.
+//  * M  > 64 SM120 fallback without cuBLASLt: custom SM120 W4A4 kernel when scratch fits.
 //    Set NVBLINK_DISABLE_CUBLASLT_FP4=1 to select the custom kernel, or NVBLINK_DISABLE_W4A4=1
 //    to disable both dynamic W4A4 paths.
 //  * Other large M: rows of W are dequantised in chunks into `dequant_scratch` and multiplied with

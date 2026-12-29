@@ -1383,7 +1383,7 @@ void launch_nvfp4_dequant_rows_bf16(const Nvfp4Matrix& w, int row_start, int row
 }
 
 bool nvfp4_can_cublaslt_preamax(const Nvfp4Matrix& w, int M, size_t scratch_elems) {
-    if (fused_nvfp4_disabled() || cublaslt_fp4_disabled() || M <= 64 ||
+    if (fused_nvfp4_disabled() || w4a4_disabled() || cublaslt_fp4_disabled() || M <= 16 ||
         w.quant != WeightQuant::NVFP4 || w.scale_swizzled == nullptr ||
         w.K % 128 != 0 || w.N % 128 != 0 || !has_uniform_scale2(w) ||
         cublaslt_nvfp4_scratch_bytes(M, w.K) > scratch_elems * sizeof(__nv_bfloat16)) {
@@ -1511,19 +1511,6 @@ void launch_nvfp4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bflo
             launch_gemv_cfg<2, 4, 1, 8>(w, x, y, M, stream);
             return;
         }
-        if (M <= 32) {
-            launch_gemv_cfg<4, 2, 1, 8>(w, x, y, M, stream);
-            return;
-        }
-        if (M <= 64) {
-            launch_gemv_m64(w, x, y, M, stream);
-            return;
-        }
-        const size_t fp4_bytes = static_cast<size_t>(M) * (K >> 1);
-        const size_t sf_offset = align_up(fp4_bytes);
-        const size_t sf_bytes = static_cast<size_t>(M) * (K >> 4);
-        const size_t row_scale_offset = align_up(sf_offset + sf_bytes);
-        const size_t required = row_scale_offset + static_cast<size_t>(M) * sizeof(float);
         const size_t cublaslt_required_bytes = cublaslt_nvfp4_scratch_bytes(M, K);
         bool uniform_s2 = true;
         for (int s = 1; s < w.num_segments; ++s) {
@@ -1541,6 +1528,19 @@ void launch_nvfp4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bflo
             launch_cublaslt_nvfp4(w, x, y, M, dequant_scratch, scratch_elems, cublas, stream);
             return;
         }
+        if (M <= 32) {
+            launch_gemv_cfg<4, 2, 1, 8>(w, x, y, M, stream);
+            return;
+        }
+        if (M <= 64) {
+            launch_gemv_m64(w, x, y, M, stream);
+            return;
+        }
+        const size_t fp4_bytes = static_cast<size_t>(M) * (K >> 1);
+        const size_t sf_offset = align_up(fp4_bytes);
+        const size_t sf_bytes = static_cast<size_t>(M) * (K >> 4);
+        const size_t row_scale_offset = align_up(sf_offset + sf_bytes);
+        const size_t required = row_scale_offset + static_cast<size_t>(M) * sizeof(float);
         if (device_is_sm120(dev) && !w4a4_disabled() && dequant_scratch &&
             required <= scratch_elems * sizeof(__nv_bfloat16)) {
             launch_sm120_w4a4(w, x, y, M, dequant_scratch, scratch_elems, stream);
