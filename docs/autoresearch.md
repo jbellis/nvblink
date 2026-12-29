@@ -1,10 +1,11 @@
 # Autoresearch Experiment Record
 
-This document records all **51 experiments** across three optimization campaigns on `nvblink` serving **Muse 1.5 Glimmer 30B + DFlash-2** across a heterogeneous 4-GPU workstation, including detailed postmortems of every unkept experiment and why it didn't work out:
+This document records all **60 experiments** across four optimization campaigns on `nvblink` serving **Muse 1.5 Glimmer 30B + DFlash-2**, including detailed postmortems of every unkept experiment and why it didn't work out:
 
-- **Campaign 1 (25 experiments: 12 kept, 12 discarded, 1 crashed)** — kernel, quantization, KV, router, and lossless Zero Entropy Speculative Decoding optimization (`19.34 → 117.21 turns/min`).
-- **Campaign 2 (13 experiments: 5 kept incl. baseline, 8 discarded)** — systematic evaluation of serving, caching, and scheduling ideas audited from Meta's `muse-inference` (`100.35` baseline → `134.24` peak / `127.70` 4-run median `turns/min`, median TTFT `6.64s → 2.12s`).
+- **Campaign 1 (25 experiments: 12 kept, 12 discarded, 1 crashed)** — kernel, quantization, KV, router, and lossless Zero Entropy Speculative Decoding optimization (`19.34 → 117.21 turns/min` on 4 GPUs).
+- **Campaign 2 (13 experiments: 5 kept incl. baseline, 8 discarded)** — systematic evaluation of serving, caching, and scheduling ideas audited from Meta's `muse-inference` (`100.35` baseline → `134.24` peak / `127.70` 4-run median `turns/min`, median TTFT `6.64s → 2.12s` on 4 GPUs).
 - **Campaign 3 (13 experiments: 7 kept incl. baseline, 5 discarded, 1 crashed)** — phase-accounted, oracle-guided systems & kernel optimization (`125.98` 3-run median baseline → **`137.46` 3-run confirmation median / `135.00` 6-run median / `143.81` peak `turns/min` (`56.3s` wall)**, warm Turn-1+ p90 TTFT **`10.59s → 2.61–4.38s`**, single-Blackwell **`65.10 → 71.09 turns/min`**).
+- **Campaign 4 (9 experiments: 3 shipped wins incl. baseline + 6 evaluated/discarded)** — single-Blackwell (`1× B5000`) dual-workload optimization informed by an architectural audit of `Infernix` (**45-agent saturated:** `70.13 → 72.62` 3-run median / **`73.84`** peak `turns/min`, decode `-25.0%`; **12-agent interactive:** `55.59 → 61.87` 3-run median `turns/min` [`+11.3%`], decode `-28.2%`, warm TTFT p50 `0.70s → 0.52s`, ITL `11.01 → 8.75 ms`; **29K needle prefill:** `11,028 → 11,613 tok/s`).
 
 ---
 
@@ -207,18 +208,50 @@ After Campaign 2 concluded at `127.70` 4-run median (`134.24` peak), we consulte
 
 ---
 
-## Permanent Multi-GPU Topology Comparison (`6896c92`)
+## Campaign 4 — Single-Blackwell (`1× B5000`) Audit of `Infernix` Ideas (9 Runs, `bab5334` → `1f9f753`)
+
+After benchmarking `Infernix` (`main @ 7fcd14346`) head-to-head against `nvblink` on a single RTX PRO 5000 Blackwell (`PCI 3`, 48.9 GiB, 110 SMs), `nvblink` already led `Infernix` by **+43%** on 45-agent saturated throughput (`70.9 vs 49.5 turns/min`) and **+16%** on 12-agent interactive (`55.8 vs 48.3 turns/min`), yet `Infernix` was **26% faster on the 12-agent decode phase** (`9.20s vs 12.42s`) and had fused SwiGLU-to-FP4 MLP ideas worth evaluating. Campaign 4 ran on a single B5000 with a dual-workload objective: **45-agent × 3-turn saturated** (`--think-pause-ms 100 --stagger-ms 20`) and **12-agent × 3-turn interactive** (`--think-pause-ms 2000 --stagger-ms 500`).
+
+### E0 Microbenchmark & Profiling Discoveries (Before Editing Code)
+1. **The `M = 17..64` SM120 GEMV Cliff (`4.1×` slower verify, `3.3×` slower draft!)**: Sweeping CUDA-graphed verify latency across `T = 16..192` exposed why `Infernix` led 12-agent decode: `nvblink` routed `M <= 64` to its custom register-dequant `mma_f16_m16n8k16` GEMV (`launch_gemv_m64`), causing verify latency to spike to **`25.3 / 60.2 / 72.7 ms`** at `T = 32 / 48 / 64` (`B = 2..4`, the exact operating point of 12-agent interactive!) vs **`17.8 ms`** at `T = 80` (`B = 5`) on SM120 cuBLASLt NVFP4 (`4.1×` cliff!). DFlash-2 hit a matching `3.3×` cliff (`10.72 ms` at `B = 4` vs `3.26 ms` at `B = 6`).
+2. **Flat `T = 32..128` Verify Plateau**: Once `M > 16` used cuBLASLt NVFP4, 52-layer verify latency stayed nearly flat from `T = 32` (`17.0 ms`) through `T = 128` (`19.3 ms`), with a compute knee at `T = 128 → 144` (`+4.0 ms` to `23.3 ms`).
+3. **L2-Overflowing `gate_up` Intermediate in Prefill**: At `M = 4096`, `gate_up` wrote a `327 MiB` BF16 intermediate that spilled Blackwell's `96 MiB` L2 cache before `swiglu_to_nvfp4`. Slicing `gate_up` along `I` (`S = 12` slices of `1664` cols = `26 MiB` at `M = 4096`; `S = 6` slices of `3328` cols = `26 MiB` at `M = 2048`) kept the intermediate L2-resident and passed an 8-layer ABBA microbenchmark at **`-0.124 ms/layer`** (`-6.4 ms / 52L`, bit-exact `err = 0.0000`).
+
+### Campaign 4 Complete 9-Run Ledger (Single PCI 3 B5000)
+
+| # | Status | Research / Ship Commit | 45a `turns/min` | 45a Wall | 45a `pre` / `dec` | 12a `turns/min` | 12a Wall | 12a `pre` / `dec` | 12a ITL p50 | Summary |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 | **KEEP** | `bab5334` | **70.13** | 115.5s | 98.4 / 16.0s | **55.59** | 38.9s | 26.3 / 12.2s | 11.01 ms | Single-B5000 Campaign 4 baseline (`master bab5334`) |
+| 2 | **SHIP** | `e39e3e9` / `156a853` | **72.10** (+2.8%) | 112.3s | 98.4 / 12.9s | **63.44** (+14.1%) | 34.1s | 26.3 / 7.5s | 8.30 ms | **E0 discovery:** lower SM120 cuBLASLt NVFP4 threshold `M > 64 → M > 16` across generic & fused paths (eliminated `4.1×` verify / `3.3×` draft cliff) |
+| 3 | **SHIP** | `8155dbe` / `36bab16` | **73.69** (+5.1%) | 109.9s | 96.9 / 12.0s | **61.77** (+11.1%) | 35.0s | 26.0 / 8.7s | 8.66 ms | **Infernix MLP inspiration:** bit-exact L2-sliced `gate_up → SwiGLU → NVFP4` for prefill (`M >= 1536`, `26 MiB` L2 working set) |
+| 4 | eval *(unshipped)* | `edd23d8` | 73.12 | 110.8s | 97.0 / 12.6s | 63.15 | 34.2s | 25.9 / 7.4s | 8.20 ms | **Infernix Idea #1a:** host-only lossless N-gram copy speculation grafted into `<=16`-node ZE trees & greedy chains (`0.10–0.47%` copy-only token acceptance) |
+| 5 | eval *(unshipped)* | `4b7dabd` | 74.04 *(low-tok draw)* | 109.4s | 96.5 / 11.7s | 63.17 | 34.2s | 25.8 / 8.0s | 8.86 ms | **Infernix Idea #2:** adaptive `32/24`-node ZE + N-gram trees (`B <= 5`, `T <= 128`, `0` spills, `16/16` GPU parity) — regressed 12a ITL `+10%` |
+| 6 | discard | `68f7e1e` | 72.76 | 111.3s | 97.3 / 12.9s | 62.95 | 34.3s | 26.0 / 7.7s | 8.83 ms | Verify-shape cuBLASLt NVFP4 autotune (`M = 32..192`) + `AlgoCheck` tail-prefill reuse (`+0.3s` tune cost, `0%` verify gain) |
+| 7 | discard | `43c49d2` | 73.29 | 110.5s | 97.2 / 12.1s | 62.74 | 34.4s | 25.9 / 8.2s | 9.03 ms | Parallelized DFlash-2 `selector_kernel` on top of `W = 32` — record-low `draft_s` (`1.81s` / `1.10s`), masked by `W = 32` verify penalty |
+| 8–9 | eval *(research tip)* | `d802fd6` | 72.68 *(3-run med)* | 111.5s | 97.7 / 12.5s | 63.38 *(3-run med)* | 34.1s | 25.9 / 7.5s | 8.07 ms | Parallel `selector_kernel` + `wide_tree_budget=0` (`W <= 16` default) with N-gram graft (`[72.90, 72.65, 72.68]` 45a; `[64.76, 63.33, 63.38]` 12a) |
+| **Ship** | **SHIP (`#2+#3+#7`)** | **`1f9f753`** | **72.62 med** *(peak **73.84**)* | **111.6s** *(**109.7s**)* | **98.4 / 12.0s** | **61.87 med** *(**+11.3%**)* | **34.9s** | **25.8 / 8.8s** | **8.75 ms** | **Clean shipped branch (`M > 16` cuBLASLt + L2-sliced MLP + parallel `selector_kernel`, omitting N-gram & `W = 32`):** 3-run `[73.84, 72.22, 72.62]` 45a, `[61.87, 61.67, 61.92]` 12a; **29K needle `11,613 tok/s` prefill / `325.8 tok/s` decode (`2.90s`)** |
+
+### Why Unshipped Campaign 4 Experiments Were Left Out
+
+1. **Run #4 — N-gram Copy Speculation Graft (`edd23d8`)**: Although Infernix accepted `47.5–49.9%` of copy tokens on the same traces, its drafter only emits linear chains (up to 8–12 tokens) whereas `nvblink`'s DFlash-2 + Zero Entropy 16-node tree already predicts nearly all short verbatim copies inside depth `1..15`. Diagnostic counters showed only `21/157` (`0.10%` of output) on 45-agent and `27/118` (`0.47%`) on 12-agent came from copy-only grafted nodes — too little lift on general coding traces to justify permanent index/cooldown complexity (copy speculation mainly pays off on heavy verbatim-refactoring edits with long `>15`-token literal repeats).
+2. **Run #5 — Wide `32/24`-Node Adaptive Trees (`4b7dabd`)**: Expanding `attn_tensor_fp8_kv` and `selector_kernel` to 32 nodes compiled with zero register spills and exact `16/16` GPU parity on nodes `[16..31]`, and Run #5 initially recorded `74.04 turns/min` only because that trial happened to draw `21,078` completion tokens (`-603` fewer than normal). Because DFlash-2's draft depth stays capped at `15`, nodes `17..32` added only low-probability side branches (`<2%` extra accepted tokens) while inflating 12-agent verify `ms/step` by `+10%` (`ITL 8.20 → 8.86–9.03 ms`). Dropping back to `W <= 16` immediately recovered ITL and beat `W = 32` on interactive throughput.
+3. **Run #6 — Verify-Shape cuBLASLt Autotune (`68f7e1e`)**: Standalone cuBLASLt microbenchmarks suggested `4–11%` GEMM speedups at `M = 48..192`, but end-to-end 52-layer verify runs cold-weight HBM-bandwidth bound across 260 projections (`~15 GB` streamed per step), so tuning added `0.27–0.31s` startup overhead for `0%` steady-state verify speedup; reusing `M = 4096` algos on smaller non-1024 prefill tail chunks also regressed `pre_fwd_s` slightly.
+4. **Prefill Micro-Analysis (Why Prefill Is Near Silicon Ceiling)**: Per-op breakdown of `M = 4096` prefill after Run #3 showed cuBLASLt NVFP4 GEMMs (`72%`, ~1,040–1,064 TFLOPS = 99% of silicon peak) and FP8 FlashAttention-2 (`20%`) account for `92%` of prefill GPU time; remaining custom elementwise/norm/quant kernels take `<8%`, and prior S50 blind coding evals established that out-of-domain static attention scales degrade tool-call fidelity, so we deliberately left dynamic attention scaling untouched.
+
+---
+
+## Permanent Multi-GPU Topology Comparison (`6896c92` / `1f9f753`)
 
 Apples-to-apples comparison on the exact same 45-agent × 3-turn = 135-turn mixed TB2.1 workload (all runs: `0` failed requests, `100.0%` valid tool calls, `0` CPU/disk block restores):
 
 | Topology | GPUs Used | `turns/min` | Wall | Uncached Prefill | Out Tok/s | TTFT p50 / p99 | Cache Hit | Accept | Scaling vs 1× B5000 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`muse-inference 0.1.0rc5` 1× B5000** *(DFlash)* | 1× B5000 | 13.23 | 612.4s | 4,935/s | 37.3/s | — | 6.1% | — | 0.19× |
-| **`muse-inference 0.1.0rc5` 2× B5000** *(sticky proxy)* | 2× B5000 | 26.05 | 310.9s | 9,704/s | 74.7/s | 85.4s / 108.4s | 6.1% | — | 0.37× |
-| **`nvblink` 1× Blackwell TP1** (`--replicas 1`) | 1× B5000 | **71.09** | 113.9s | 9,469/s | 195.3/s | **2.76s** / 102.1s | 66.2% | 5.00 | 1.00× |
-| **`nvblink` Blackwell TP2 + Ada/A4000 TP2** (`1,3\|0,2`, `71ce634`) | 4 GPUs (2 replicas) | **73.26** | 110.6s | 10,389/s | 204.4/s | 15.0s / 88.4s | 63.9% | 6.04 | 1.03× |
-| **`nvblink` 2× Blackwell DP** (`--replicas "1\|3"`) | 2× B5000 | **121.94** | 66.4s | 16,350/s | 345.1/s | **1.52s** / 48.7s | 66.0% | 4.54 | 1.72× |
-| **`nvblink` 4-GPU Hetero Auto** (`1\|3\|0,2`) | **All 4 GPUs (3 replicas)** | **135.00 med** *(peak **143.81**)* | **60.0s** *(peak **56.3s**)* | **18,300/s** *(peak **19,470**)* | **371.6/s** *(peak **387.0**)* | **1.55s** / 46.8s | **65.6%** | **5.42** | **1.90×** *(peak **2.02×**)* |
+| **`muse-inference 0.1.0rc5` 1× B5000** *(DFlash)* | 1× B5000 | 13.23 | 612.4s | 4,935/s | 37.3/s | — | 6.1% | — | 0.18× |
+| **`muse-inference 0.1.0rc5` 2× B5000** *(sticky proxy)* | 2× B5000 | 26.05 | 310.9s | 9,704/s | 74.7/s | 85.4s / 108.4s | 6.1% | — | 0.36× |
+| **`nvblink` 1× Blackwell TP1** (`1f9f753`, 3-run med) | 1× B5000 | **72.62 med** *(peak **73.84**)* | **111.6s** *(**109.7s**)* | **9,656/s** *(**9,818/s**)* | **195.5/s** *(**196.8/s**)* | **3.07s** / 99.2s | **66.2%** | **5.05** | 1.00× |
+| **`nvblink` Blackwell TP2 + Ada/A4000 TP2** (`1,3\|0,2`, `71ce634`) | 4 GPUs (2 replicas) | **73.26** | 110.6s | 10,389/s | 204.4/s | 15.0s / 88.4s | 63.9% | 6.04 | 1.01× |
+| **`nvblink` 2× Blackwell DP** (`--replicas "1\|3"`, `6896c92`) | 2× B5000 | **121.94** | 66.4s | 16,350/s | 345.1/s | **1.52s** / 48.7s | 66.0% | 4.54 | 1.68× |
+| **`nvblink` 4-GPU Hetero Auto** (`1\|3\|0,2`, `6896c92`) | **All 4 GPUs (3 replicas)** | **135.00 med** *(peak **143.81**)* | **60.0s** *(peak **56.3s**)* | **18,300/s** *(peak **19,470**)* | **371.6/s** *(peak **387.0**)* | **1.55s** / 46.8s | **65.6%** | **5.42** | **1.86×** *(peak **1.98×**)* |
 
 ### Key Takeaways
 1. **Independent DP beats PCIe TP2 for concurrent coding agents (+66%)**: `1|3` (`121.94 turns/min`) vastly outperforms `1,3|0,2` (`73.26 turns/min`) because speculative verification behaves like a narrow prefill whose 104 AllReduces per step add communication tax without doubling aggregate throughput.
@@ -226,3 +259,4 @@ Apples-to-apples comparison on the exact same 45-agent × 3-turn = 135-turn mixe
 3. **Measure wall-clock phases before declaring a silicon ceiling**: Campaign 2 appeared to be at 92–95% of peak until Phase X-Ray exposed `1.7–3.5s` of synchronous `cudaHostAlloc` tail allocations, `0.35–0.54s` of one-off remainder autotuning, and `2–5s` of Turn-0 push-routing imbalance — unlocking another **+7.2% median (+14.2% peak)** on 4 GPUs and **+9.2%** on 1× Blackwell (`65.10 → 71.09 turns/min`).
 4. **Lossless Zero Entropy Speculative Decoding (`arXiv:2612.25280`) + vectorized `topk64` + sparse `L=51` are pure exact wins**: Zero Entropy lifted stochastic `mean_accept_len` `+17.1%` with zero extra drafter passes; vectorized zero-`tanhf` pigeonhole `topk64` hit `108 µs/launch` on Blackwell (`0` exact mismatches across `sm_86/89/120`, lifting 29K decode to `322–324 tok/s`); and zero-copy `[K, V]` slicing + logit-row-only `L=51` eliminated nearly all dead final-layer compute across both intermediate and packed/finishing prefill chunks.
 5. **Packed prefill + shared system-prompt checkpoints + late-binding pull dispatch dominate serving latency**: Together they lifted `nvblink` from `100.35 → 135.00` 6-run median (`143.81` peak) `turns/min`, cut median TTFT **4.3×** (`6.64s → 1.55s`), and slashed warm Turn-1+ p90 TTFT **2.5–4×** (`10.59s → 2.61–4.38s`) — whereas mixed prefill+tree-verify (`C2 #6`, `C3 #7`) consistently lost on Blackwell because standalone `T=192` verify is already compute-saturated, CUDA-graphed, and 1024-aligned with `L=51` skipping intact on pure prefill.
+6. **Eliminate mid-batch dispatch cliffs and L2 spills before adding speculation complexity (Campaign 4)**: Profiling `T = 16..192` exposed a `4.1×` SM120 verify cliff at `M = 17..64` (`launch_gemv_m64` vs cuBLASLt NVFP4), while slicing `gate_up → SwiGLU → NVFP4` into `26 MiB` L2-resident chunks and parallelizing DFlash-2 `selector_kernel` delivered clean, bit-exact gains (`+3.6%` median / `+5.3%` peak 45-agent saturated, **`+11.3%`** 12-agent interactive, `11,613 tok/s` 29K prefill) without the verify-latency tax of 32-node trees or the complexity of n-gram copy indices (which only added `0.10–0.47%` extra accepted tokens on top of DFlash-2 + ZE).
