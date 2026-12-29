@@ -677,11 +677,12 @@ __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* su
                                 const float* vals, const int32_t* ids,
                                 const DFlash2DraftRequest* req, DFlash2DraftResult* out, int stride_s) {
     const int b = blockIdx.x, t = threadIdx.x;
-    __shared__ float sums[16][256], scores[16];
+    const int warp = t >> 5, lane = t & 31;
+    __shared__ float warp_sums[16][8], scores[16];
     __shared__ int chosen;
     if (req[b].use_tree && req[b].temperature > 0.0f) {
-        __shared__ float f_score[256], t_logp[16];
-        __shared__ int32_t f_tok[256], t_tok[16];
+        __shared__ float f_score[256], t_logp[16], r_vals[8];
+        __shared__ int32_t f_tok[256], t_tok[16], r_ids[8];
         __shared__ int8_t f_parent[256], f_depth[256], t_par[16], t_dep[16];
         __shared__ uint8_t f_used[256];
         __shared__ uint16_t t_mask[16];
@@ -704,77 +705,107 @@ __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* su
             if (parent >= 0 && exp_depth < K_prop) {
                 const int exp_tok = t_tok[parent];
                 const int row = b * stride_s + exp_depth;
+                const float ph = __bfloat162float(pred[size_t(exp_tok) * 256 + t]) *
+                                 __bfloat162float(hp[row * 256 + t]);
+                #pragma unroll 4
                 for (int c = 0; c < 16; ++c) {
-                    const int id = ids[row * 64 + c];
-                    sums[c][t] = __bfloat162float(pred[size_t(exp_tok) * 256 + t]) *
-                                 __bfloat162float(hp[row * 256 + t]) *
-                                 __bfloat162float(succ[size_t(id) * 256 + t]);
+                    const int id = __ldg(&ids[row * 64 + c]);
+                    float s = id >= 0 ? ph * __bfloat162float(succ[size_t(id) * 256 + t]) : 0.0f;
+                    #pragma unroll
+                    for (int d = 16; d > 0; d >>= 1) s += __shfl_down_sync(0xffffffffu, s, d);
+                    if (lane == 0) warp_sums[c][warp] = s;
                 }
                 __syncthreads();
-                for (int z = 128; z; z >>= 1) {
-                    if (t < z) {
-                        for (int c = 0; c < 16; ++c) sums[c][t] += sums[c][t + z];
-                    }
-                    __syncthreads();
-                }
-                if (t < 16) scores[t] = vals[row * 64 + t] + sums[t][0];
-                __syncthreads();
-                if (t == 0) {
-                    float mx = -CUDART_INF_F;
-                    for (int c = 0; c < 16; ++c) mx = fmaxf(mx, scores[c] / req[b].temperature);
-                    float z = 0.0f;
-                    for (int c = 0; c < 16; ++c) {
-                        scores[c] = expf(scores[c] / req[b].temperature - mx);
-                        z += scores[c];
-                    }
-                    double a[16];
-                    double amax = -1e300;
-                    const double beta = double(req[b].ze_beta);
+                if (t < 16) {
+                    const int c = t;
+                    float tot = vals[row * 64 + c];
+                    #pragma unroll
+                    for (int w = 0; w < 8; ++w) tot += warp_sums[c][w];
+                    const float scaled = tot / req[b].temperature;
+                    float mx = scaled;
+                    #pragma unroll
+                    for (int d = 8; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffu, mx, d));
+                    const float ex = expf(scaled - mx);
+                    float z = ex;
+                    #pragma unroll
+                    for (int d = 8; d > 0; d >>= 1) z += __shfl_xor_sync(0xffffu, z, d);
+                    const int cid = ids[row * 64 + c];
+                    const double q = double(ex / z);
                     const uint64_t pos = uint64_t(req[b].start_pos + exp_depth + 1);
-                    for (int c = 0; c < 16; ++c) {
-                        const int cid = ids[row * 64 + c];
-                        const double q = double(scores[c] / z);
-                        if (cid >= 0 && q > 1e-8) {
-                            a[c] = beta * log(rng_u01(req[b].seed, pos, uint64_t(cid) + 1ULL)) / q;
-                            amax = fmax(amax, a[c]);
-                        } else {
-                            a[c] = -1e300;
-                        }
-                    }
-                    double z_phi = 0.0;
-                    for (int c = 0; c < 16; ++c) {
-                        if (a[c] > -1e299) z_phi += exp(a[c] - amax);
-                    }
-                    const double log_z = amax + log(z_phi);
-                    for (int c = 0; c < 16; ++c) {
-                        if (a[c] > -1e299 && f_count < 256) {
-                            const int f = f_count++;
-                            f_score[f] = float(double(t_logp[parent]) + a[c] - log_z);
-                            f_tok[f] = ids[row * 64 + c];
+                    const bool valid = (cid >= 0 && q > 1e-8);
+                    const double a = valid ? double(req[b].ze_beta) * log(rng_u01(req[b].seed, pos, uint64_t(cid) + 1ULL)) / q : -1e300;
+                    double amax = a;
+                    #pragma unroll
+                    for (int d = 8; d > 0; d >>= 1) amax = fmax(amax, __shfl_xor_sync(0xffffu, amax, d));
+                    const double phi = valid ? exp(a - amax) : 0.0;
+                    double z_phi = phi;
+                    #pragma unroll
+                    for (int d = 8; d > 0; d >>= 1) z_phi += __shfl_xor_sync(0xffffu, z_phi, d);
+                    const int base_f = f_count;
+                    const int f = base_f + c;
+                    if (f < 256) {
+                        if (valid && z_phi > 0.0) {
+                            const double log_z = amax + log(z_phi);
+                            f_score[f] = float(double(t_logp[parent]) + a - log_z);
+                            f_tok[f] = cid;
                             f_parent[f] = int8_t(parent);
                             f_depth[f] = int8_t(exp_depth + 1);
                             f_used[f] = 0;
+                        } else {
+                            f_used[f] = 1;
                         }
                     }
+                    __syncwarp(0xffffu);
+                    if (c == 0) f_count = min(256, base_f + 16);
                 }
             }
             __syncthreads();
-            if (t == 0) {
-                int pick = -1;
-                for (int f = 0; f < f_count; ++f) {
-                    if (!f_used[f] && (pick < 0 || f_score[f] > f_score[pick])) pick = f;
+            float best_v = -CUDART_INF_F;
+            int best_i = -1;
+            const int fc = f_count;
+            if (t < fc && !f_used[t]) {
+                best_v = f_score[t];
+                best_i = t;
+            }
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                const float ov = __shfl_down_sync(0xffffffffu, best_v, d);
+                const int oi = __shfl_down_sync(0xffffffffu, best_i, d);
+                if (oi >= 0 && (best_i < 0 || ov > best_v || (ov == best_v && oi < best_i))) {
+                    best_v = ov;
+                    best_i = oi;
                 }
-                if (pick >= 0) {
-                    f_used[pick] = 1;
-                    const int nn = num_nodes++;
-                    t_logp[nn] = f_score[pick];
-                    t_tok[nn] = f_tok[pick];
-                    t_par[nn] = f_parent[pick];
-                    t_dep[nn] = f_depth[pick];
-                    t_mask[nn] = uint16_t(t_mask[t_par[nn]] | (1u << nn));
-                    exp_node = (t_dep[nn] < K_prop && step + 1 < K_prop) ? nn : -1;
-                } else {
-                    exp_node = -1;
+            }
+            if (lane == 0) {
+                r_vals[warp] = best_v;
+                r_ids[warp] = best_i;
+            }
+            __syncthreads();
+            if (warp == 0) {
+                float gv = lane < 8 ? r_vals[lane] : -CUDART_INF_F;
+                int gi = lane < 8 ? r_ids[lane] : -1;
+                #pragma unroll
+                for (int d = 4; d > 0; d >>= 1) {
+                    const float ov = __shfl_down_sync(0xffffffffu, gv, d);
+                    const int oi = __shfl_down_sync(0xffffffffu, gi, d);
+                    if (oi >= 0 && (gi < 0 || ov > gv || (ov == gv && oi < gi))) {
+                        gv = ov;
+                        gi = oi;
+                    }
+                }
+                if (lane == 0) {
+                    if (gi >= 0) {
+                        f_used[gi] = 1;
+                        const int nn = num_nodes++;
+                        t_logp[nn] = f_score[gi];
+                        t_tok[nn] = f_tok[gi];
+                        t_par[nn] = f_parent[gi];
+                        t_dep[nn] = f_depth[gi];
+                        t_mask[nn] = uint16_t(t_mask[t_par[nn]] | (1u << nn));
+                        exp_node = (t_dep[nn] < K_prop && step + 1 < K_prop) ? nn : -1;
+                    } else {
+                        exp_node = -1;
+                    }
                 }
             }
             __syncthreads();
@@ -783,12 +814,12 @@ __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* su
             out[b].is_tree = true;
             out[b].num_nodes = num_nodes;
             out[b].n_draft = num_nodes - 1;
-            for (int n = 0; n < num_nodes; ++n) {
-                out[b].node_tokens[n] = t_tok[n];
-                out[b].node_parent[n] = t_par[n];
-                out[b].node_depth[n] = t_dep[n];
-                out[b].node_mask[n] = t_mask[n];
-            }
+        }
+        if (t < num_nodes) {
+            out[b].node_tokens[t] = t_tok[t];
+            out[b].node_parent[t] = t_par[t];
+            out[b].node_depth[t] = t_dep[t];
+            out[b].node_mask[t] = t_mask[t];
         }
         return;
     }
@@ -800,20 +831,23 @@ __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* su
     __syncthreads();
     for (int e = 0; e < req[b].n_draft; ++e) {
         const int row = b * stride_s + e;
+        const float ph = __bfloat162float(pred[size_t(chosen) * 256 + t]) *
+                         __bfloat162float(hp[row * 256 + t]);
+        #pragma unroll 4
         for (int c = 0; c < 16; ++c) {
-            const int id = ids[row * 64 + c];
-            sums[c][t] = __bfloat162float(pred[size_t(chosen) * 256 + t]) *
-                         __bfloat162float(hp[row * 256 + t]) *
-                         __bfloat162float(succ[size_t(id) * 256 + t]);
+            const int id = __ldg(&ids[row * 64 + c]);
+            float s = id >= 0 ? ph * __bfloat162float(succ[size_t(id) * 256 + t]) : 0.0f;
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) s += __shfl_down_sync(0xffffffffu, s, d);
+            if (lane == 0) warp_sums[c][warp] = s;
         }
         __syncthreads();
-        for (int z = 128; z; z >>= 1) {
-            if (t < z) {
-                for (int c = 0; c < 16; ++c) sums[c][t] += sums[c][t + z];
-            }
-            __syncthreads();
+        if (t < 16) {
+            float tot = vals[row * 64 + t];
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) tot += warp_sums[t][w];
+            scores[t] = tot;
         }
-        if (t < 16) scores[t] = vals[row * 64 + t] + sums[t][0];
         __syncthreads();
         if (!t) {
             int pick = 0;
