@@ -92,9 +92,32 @@ std::vector<Node> build_ze_tree(const std::array<float, kVocab>& q, uint64_t see
     return nodes;
 }
 
+// Truncates a ZE tree to its first `keep` nodes, as the mixed 16/8 verify shaping does. Nodes are appended
+// parent-before-child, so the prefix is a valid subtree; masks of kept nodes only ever reference kept nodes.
+void truncate_tree(std::vector<Node>& nodes, int keep) {
+    if (int(nodes.size()) <= keep) return;
+    nodes.resize(keep);
+    for (int n = 0; n < keep; ++n) nodes[n].mask &= 0xFFu;
+}
+
+void check_tree_invariants(const std::vector<Node>& nodes) {
+    assert(!nodes.empty() && nodes[0].parent == -1 && nodes[0].mask == 1);
+    for (int n = 1; n < int(nodes.size()); ++n) {
+        assert(nodes[n].parent >= 0 && nodes[n].parent < n);                 // parent before child
+        assert(nodes[n].depth == nodes[nodes[n].parent].depth + 1);
+        assert(nodes[n].mask == (nodes[nodes[n].parent].mask | (1u << n)));  // ancestors + self only
+        assert(nodes[n].mask < (1u << (n + 1)));
+        assert(std::isfinite(nodes[n].log_score) && nodes[n].log_score <= 0.0f);
+        for (int m = 0; m < n; ++m)
+            assert(!(nodes[m].parent == nodes[n].parent && nodes[m].token == nodes[n].token)); // distinct children
+    }
+}
+
 int ze_verify(const std::array<float, kVocab>& p, const std::array<float, kVocab>& q,
-              uint64_t seed, uint64_t start_pos, std::vector<int>& emitted) {
-    const auto nodes = build_ze_tree(q, seed, start_pos, 0.25f);
+              uint64_t seed, uint64_t start_pos, std::vector<int>& emitted, int keep_nodes = kTreeNodes) {
+    auto nodes = build_ze_tree(q, seed, start_pos, 0.25f);
+    truncate_tree(nodes, keep_nodes);
+    check_tree_invariants(nodes);
     int u = 0;
     int accepted = 0;
     while (true) {
@@ -141,6 +164,21 @@ int main() {
         if(i) assert(float_to_ordered_u32(vals[i-1])<float_to_ordered_u32(vals[i]));
     }
 
+    {
+        // Host Gumbel-max sampler used for stochastic finishing prefill rows of a mixed forward.
+        const float v[4] = {5.0f, 4.0f, 1.0f, -3.0f};
+        const int32_t id[4] = {70, 12, 5, 9};
+        assert(sample_topk_gumbel_host(v, id, 4, 0.0f, 1.0f, 0, 1, 2) == 70);   // greedy
+        assert(sample_topk_gumbel_host(v, id, 4, 1.0f, 1.0f, 1, 1, 2) == 70);   // top_k = 1
+        int hist[4] = {};
+        for (uint64_t pos = 0; pos < 20000; ++pos) {
+            const int32_t t = sample_topk_gumbel_host(v, id, 4, 1.0f, 1.0f, 0, 7, pos);
+            assert(t == sample_topk_gumbel_host(v, id, 4, 1.0f, 1.0f, 0, 7, pos));
+            for (int i = 0; i < 4; ++i) hist[i] += t == id[i];
+        }
+        double z = 0.0; for (float x : v) z += std::exp(double(x - v[0]));
+        for (int i = 0; i < 4; ++i) assert(std::fabs(hist[i] / 20000.0 - std::exp(double(v[i] - v[0])) / z) < 0.02);
+    }
     const std::array<float, kVocab> p = {0.34f, 0.23f, 0.16f, 0.11f, 0.07f, 0.05f, 0.025f, 0.015f};
     const std::array<int32_t, kVocab> ids = {0, 1, 2, 3, 4, 5, 6, 7};
     std::array<int, kVocab> counts{};
@@ -179,6 +217,37 @@ int main() {
             pos += ze_advance;
         }
         assert(std::equal(reference.begin(), reference.end(), actual.begin()));
+    }
+    // Mixed 16/8 verify shaping: a tree cut to its first 8 nodes must stay lossless (every emitted token is
+    // still the target's exponential-race sample) and, with fewer nodes, can only accept fewer tokens.
+    {
+        double trunc_total = 0.0;
+        int trunc_verifies = 0;
+        for (int rollout = 0; rollout < 500; ++rollout) {
+            const uint64_t seed = 0xabcdef01ULL + uint64_t(rollout) * 0x9e3779b9ULL;
+            std::vector<int> reference;
+            for (int pos = 1; pos <= 24; ++pos) reference.push_back(race(p, seed, pos));
+            std::vector<int> actual;
+            uint64_t pos = 0;
+            while (actual.size() < reference.size()) {
+                const int advance = ze_verify(p, q, seed, pos, actual, 8);
+                assert(advance >= 1 && advance <= 8);
+                trunc_total += advance;
+                ++trunc_verifies;
+                pos += advance;
+            }
+            assert(std::equal(reference.begin(), reference.end(), actual.begin()));
+        }
+        const double trunc_mean = trunc_total / trunc_verifies;
+        std::fprintf(stderr, "ZE 8-node mean_accept_len=%.3f\n", trunc_mean);
+        assert(trunc_mean > 1.0);
+        // The log-prob ranking used to pick which lanes keep 16 nodes: values are finite, <= 0, and the
+        // expected extra accepted mass of nodes [8,16) is non-negative and bounded by the node count.
+        const auto nodes = build_ze_tree(q, 99, 0, 0.25f);
+        check_tree_invariants(nodes);
+        float extra = 0.0f;
+        for (int k = 8; k < int(nodes.size()); ++k) extra += std::exp(nodes[k].log_score);
+        assert(extra >= 0.0f && extra <= float(kTreeNodes - 8));
     }
     const double ze_mean = ze_total / verifies;
     const double linear_mean = linear_total / verifies;
