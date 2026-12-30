@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,7 @@ struct Nvfp4Matrix {
     uint8_t* scale = nullptr;   // [N, K/16] FP8 or [N, K/256] raw FP16
     __half* offset = nullptr;   // [N, K/256] FP16 for INT4_G256
     bool int4_glu_packed = false; // Each tile pairs eight gate rows with matching up rows.
+    bool host_resident = false;   // INT4 rows live in mapped pinned host RAM (read over PCIe by the embed kernel only)
     uint2* int4_so = nullptr; // QEngine [N/16,K/256,8] paired half2(scale, offset)
     uint8_t* scale_swizzled = nullptr; // [pad128(N), pad4(K/16)] 128x4 swizzled UE4M3 scales for sm_120 cuBLASLt NVFP4
     WeightQuant quant = WeightQuant::NVFP4;
@@ -71,6 +73,25 @@ struct LayerWeights {
     Nvfp4Matrix mlp_down;     // [hidden, local_inter] (row-parallel along K on TP2)
 };
 
+// One INT4-g256 `embed_tokens` table in mapped, portable pinned host RAM, shared by every rank of a
+// replica (693 MB of host RAM instead of 693 MB of VRAM per card). Raw row-major layout:
+// weight [N, K/2], scale [N, K/256] FP16, offset [N, K/256] FP16.
+struct HostEmbedTable {
+    uint8_t* base = nullptr;
+    size_t bytes = 0;
+    uint8_t* weight = nullptr;
+    uint8_t* scale = nullptr;
+    uint8_t* offset = nullptr;
+    int N = 0, K = 0;
+
+    HostEmbedTable() = default;
+    HostEmbedTable(const HostEmbedTable&) = delete;
+    HostEmbedTable& operator=(const HostEmbedTable&) = delete;
+    ~HostEmbedTable();
+    // Returns null when the checkpoint is not INT4-g256 or NVBLINK_DISABLE_HOST_EMBED is set.
+    static std::unique_ptr<HostEmbedTable> create(const std::string& model_dir, const GlimmerConfig& cfg, int dev, bool verbose);
+};
+
 struct GlimmerWeights {
     int device_id = 0;
     DeviceArena arena;
@@ -80,7 +101,8 @@ struct GlimmerWeights {
     std::vector<LayerWeights> layers;    // size 52
     size_t total_bytes = 0;
 
-    void load(const std::string& model_dir, const GlimmerConfig& cfg, const RankShard& shard, int dev);
+    void load(const std::string& model_dir, const GlimmerConfig& cfg, const RankShard& shard, int dev,
+              const HostEmbedTable* host_embed = nullptr);
     void destroy();
 };
 

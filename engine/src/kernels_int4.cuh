@@ -59,6 +59,32 @@ void launch_int4_dequant_rows_bf16(
     __nv_bfloat16* out_bf16,
     cudaStream_t stream);
 
+// ---- Tier 2B (INT4-g256 only) ----
+// RTN quantisation of BF16 rows [N, K] to INT4-g256 (QEngine Int4Rows::put): raw row-major
+// weight [N, K/2], scale [N, K/256] FP16, offset [N, K/256] FP16.
+void launch_int4_quantize_bf16_rows(const __nv_bfloat16* src, int N, int K, uint8_t* weight, __half* scale,
+                                    __half* offset, cudaStream_t stream);
+// dst[c][dst_col0 + r] = src[r][c] for a [rows, cols] BF16 slab.
+void launch_transpose_slab_bf16(const __nv_bfloat16* src, int rows, int cols, __nv_bfloat16* dst, int dst_ld,
+                                int dst_col0, cudaStream_t stream);
+
+// Screened draft head: scores [S, lv] BF16 (rank-768 screen product) -> candidate list -> exact INT4 logits of
+// the candidates -> the best 16 per row in the [S, 64] vals/ids layout (ids offset by vstart; 16..63 = -inf/-1).
+constexpr int kInt4ScreenMaxGroups = 3157;  // 202048 / 64 tokens
+constexpr int kInt4ScreenList = 512;        // largest candidate list of a place
+struct Int4ScreenBuffers {
+    uint4* q = nullptr;        // quantised slots rows, QE layout (pad * K bytes)
+    float* sums = nullptr;     // [K/256, pad]
+    float* scales = nullptr;   // [pad]
+    float* gmx = nullptr;      // [S, kInt4ScreenMaxGroups]
+    int* list = nullptr;       // [S, kInt4ScreenList]
+    int* count = nullptr;      // [S]
+};
+bool int4_screen_supported(const Nvfp4Matrix& lm);
+void launch_int4_screen_head(const Nvfp4Matrix& lm, const __nv_bfloat16* slots, const __nv_bfloat16* scores,
+                             int S, int vstart, int want, const Int4ScreenBuffers& buffers, float* vals,
+                             int32_t* ids, cudaStream_t stream);
+
 void launch_int4_linear(
     const Nvfp4Matrix& w,
     const __nv_bfloat16* x,

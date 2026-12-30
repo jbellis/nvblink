@@ -2,6 +2,8 @@
 
 #include "fp4_fp8_ptx.cuh"
 
+#include <math_constants.h>
+
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -119,6 +121,69 @@ int4_embed_kernel(const Nvfp4Matrix w, const int32_t* __restrict__ token_ids,
     }
     for (int c = threadIdx.x; c < chunks; c += 256) {
         reinterpret_cast<uint4*>(dst)[c] = decode_int4x8(wrow, srow, orow, c, inv);
+    }
+}
+
+// Host-resident INT4 embed (weight/scale/offset live in mapped pinned host RAM, read over PCIe).
+// Single pass: each row (K/2 code bytes + K/256 scales + K/256 offsets = 3,432 B at K=6656) is read exactly
+// once, 16 B per thread with all loads independent, and held in registers for the RMS pass and the decode.
+// Arithmetic per element is identical to int4_embed_kernel: ((nibble + offset) * scale) * inv.
+constexpr int kHostEmbedMaxVec = 256;  // 16-byte code vectors per row (K <= 8192)
+__global__ void __launch_bounds__(256)
+int4_embed_host_kernel(const Nvfp4Matrix w, const int32_t* __restrict__ token_ids,
+                       __nv_bfloat16* __restrict__ out, bool rms, float eps) {
+    __shared__ float warp_sums[8];
+    const int token = blockIdx.x;
+    const int id = token_ids[token];
+    const int K = w.K, nvec = K >> 5, t = threadIdx.x;
+    uint4* dst = reinterpret_cast<uint4*>(out + static_cast<size_t>(token) * K);
+    if (id < 0 || id >= w.N) {
+        for (int c = t; c < (K >> 3); c += 256) dst[c] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+    float val[32];
+    float ss = 0.0f;
+    if (t < nvec) {
+        const uint4 packed = __ldcs(reinterpret_cast<const uint4*>(w.weight + static_cast<size_t>(id) * (K >> 1)) + t);
+        const int group = t >> 3;
+        const float scale = __half2float(__ldg(reinterpret_cast<const __half*>(w.scale) + static_cast<size_t>(id) * (K >> 8) + group));
+        const float offset = __half2float(__ldg(w.offset + static_cast<size_t>(id) * (K >> 8) + group));
+        const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t byte = (words[c] >> (j * 8)) & 0xffu;
+                const float even = (float(byte & 0x0fu) + offset) * scale;
+                const float odd = (float(byte >> 4) + offset) * scale;
+                val[c * 8 + j * 2] = even;
+                val[c * 8 + j * 2 + 1] = odd;
+                ss += even * even + odd * odd;
+            }
+        }
+    }
+    float inv = 1.0f;
+    if (rms) {
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, d);
+        if ((t & 31) == 0) warp_sums[t >> 5] = ss;
+        __syncthreads();
+        float total = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) total += warp_sums[i];
+        inv = rsqrtf(total / static_cast<float>(K) + eps);
+    }
+    if (t < nvec) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            uint32_t o[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const __nv_bfloat162 pair = __floats2bfloat162_rn(val[c * 8 + j * 2] * inv, val[c * 8 + j * 2 + 1] * inv);
+                o[j] = *reinterpret_cast<const uint32_t*>(&pair);
+            }
+            dst[t * 4 + c] = make_uint4(o[0], o[1], o[2], o[3]);
+        }
     }
 }
 
@@ -1504,7 +1569,12 @@ void launch_int4_embed(const Nvfp4Matrix& embed, const int32_t* token_ids, __nv_
     if (embed.quant != WeightQuant::INT4_G256 || embed.K % 256 != 0) {
         throw std::runtime_error("int4 embed: expected INT4-g256 with K a multiple of 256");
     }
-    int4_embed_kernel<<<T, 256, 0, stream>>>(embed, token_ids, out, apply_rms_norm, rms_eps);
+    if (embed.host_resident) {
+        if (embed.K > kHostEmbedMaxVec * 32) throw std::runtime_error("int4 host embed: K too large");
+        int4_embed_host_kernel<<<T, 256, 0, stream>>>(embed, token_ids, out, apply_rms_norm, rms_eps);
+    } else {
+        int4_embed_kernel<<<T, 256, 0, stream>>>(embed, token_ids, out, apply_rms_norm, rms_eps);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1574,6 +1644,343 @@ void launch_int4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bfloa
         }
         CUDA_CHECK(cudaGetLastError());
     }
+}
+
+// =====================================================================================================
+// Tier 2B (INT4-g256 replicas only): INT4 drafter conv_proj quantiser and the screened draft head.
+//
+// The screen / pick / exact structure below is derived from QEngine v2.7.3 (f5d940a):
+//   src/models/glimmer/kernels/drafter_head.cuh  (k_pick, k_exact),
+//   src/models/glimmer/kernels/drafter_pick.cuh  (k_pick_max, k_pick_list, reach_all),
+//   src/models/glimmer/format.h                  (Int4Rows::put quantiser).
+// Copyright (c) 2026 Krzysztof Jagus, MIT License (see engine/src/third_party/QENGINE_LICENSE).
+// Adapted here to nvblink's BF16 score rows, 64-wide top-16 exchange layout and QE weight layout.
+// =====================================================================================================
+namespace {
+
+// ---- RTN INT4-g256 quantiser (QEngine Int4Rows::put): one warp per (row, 256-column group) ----
+__global__ void __launch_bounds__(256)
+int4_quantize_rows_bf16_kernel(const __nv_bfloat16* __restrict__ src, int K, int total_groups,
+                               uint8_t* __restrict__ w, __half* __restrict__ s, __half* __restrict__ o) {
+    const int gid = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (gid >= total_groups) return;
+    const int G = K >> 8, row = gid / G, g = gid - row * G;
+    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src + static_cast<size_t>(row) * K + g * 256) + lane);
+    float x[8];
+    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        x[j * 2] = __uint_as_float(words[j] << 16);
+        x[j * 2 + 1] = __uint_as_float(words[j] & 0xffff0000u);
+    }
+    float lo = x[0], hi = x[0];
+#pragma unroll
+    for (int j = 1; j < 8; ++j) { lo = fminf(lo, x[j]); hi = fmaxf(hi, x[j]); }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        lo = fminf(lo, __shfl_xor_sync(0xffffffffu, lo, d));
+        hi = fmaxf(hi, __shfl_xor_sync(0xffffffffu, hi, d));
+    }
+    const __half scale_h = __float2half_rn(fmaxf(__fdiv_rn(hi - lo, 15.f), 0x1p-14f));
+    const float sf = __half2float(scale_h);
+    const __half off_h = __float2half_rn(__fdiv_rn(lo, sf));
+    const float of = __half2float(off_h), inv = __frcp_rn(sf);
+    auto code = [&](float v) { return min(15, max(0, static_cast<int>(rintf(fmaf(v, inv, -of))))); };
+    uint32_t packed = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) packed |= static_cast<uint32_t>(code(x[j * 2]) | (code(x[j * 2 + 1]) << 4)) << (j * 8);
+    reinterpret_cast<uint32_t*>(w + (static_cast<size_t>(row) * K + g * 256) / 2)[lane] = packed;
+    if (lane == 0) { s[gid] = scale_h; o[gid] = off_h; }
+}
+
+// dst[c][dst_col0 + r] = src[r][c] for a [rows, cols] BF16 slab (dst row stride dst_ld)
+__global__ void transpose_slab_bf16_kernel(const __nv_bfloat16* __restrict__ src, int rows, int cols,
+                                           __nv_bfloat16* __restrict__ dst, int dst_ld, int dst_col0) {
+    __shared__ __nv_bfloat16 tile[32][33];
+    const int c0 = blockIdx.x * 32, r0 = blockIdx.y * 32;
+    for (int i = threadIdx.y; i < 32; i += 8) {
+        const int r = r0 + i, c = c0 + threadIdx.x;
+        if (r < rows && c < cols) tile[i][threadIdx.x] = src[static_cast<size_t>(r) * cols + c];
+    }
+    __syncthreads();
+    for (int i = threadIdx.y; i < 32; i += 8) {
+        const int c = c0 + i, r = r0 + threadIdx.x;
+        if (r < rows && c < cols) dst[static_cast<size_t>(c) * dst_ld + dst_col0 + r] = tile[threadIdx.x][i];
+    }
+}
+
+// ---- Screened draft head ----
+constexpr int kScrGrp = 64;                       // tokens per maximum
+constexpr int kScrTh = 512;                       // threads of the pick-list block
+constexpr int kScrBins = 256;
+constexpr int kScrCands = 16;
+constexpr int kScrExactWarps = 8;
+
+__device__ __forceinline__ float bf16lo(uint32_t w) { return __uint_as_float(w << 16); }
+__device__ __forceinline__ float bf16hi(uint32_t w) { return __uint_as_float(w & 0xffff0000u); }
+
+// Largest score of every 64 tokens of a row; `parts` blocks per row so that every SM reads.
+__global__ void __launch_bounds__(256)
+screen_pick_max_kernel(const __nv_bfloat16* __restrict__ z, int lv, int parts, float* __restrict__ gmx) {
+    const int q = blockIdx.x / parts, part = blockIdx.x - q * parts, ng = lv / kScrGrp;
+    const int g0 = static_cast<int>(static_cast<long long>(ng) * part / parts);
+    const int g1 = static_cast<int>(static_cast<long long>(ng) * (part + 1) / parts);
+    const uint4* r = reinterpret_cast<const uint4*>(z + static_cast<size_t>(q) * lv);
+    float* o = gmx + static_cast<size_t>(q) * kInt4ScreenMaxGroups;
+    for (int g = g0 + threadIdx.x; g < g1; g += 256) {
+        uint4 v[kScrGrp / 8];
+#pragma unroll
+        for (int i = 0; i < kScrGrp / 8; ++i) v[i] = __ldg(r + static_cast<size_t>(g) * (kScrGrp / 8) + i);
+        float x = -1e38f;
+#pragma unroll
+        for (int i = 0; i < kScrGrp / 8; ++i) {
+            const uint32_t w[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) x = fmaxf(x, fmaxf(bf16lo(w[j]), bf16hi(w[j])));
+        }
+        o[g] = x;
+    }
+}
+
+__device__ __forceinline__ float block_max_512(float v, float* sv) {
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if ((threadIdx.x & 31) == 0) sv[threadIdx.x >> 5] = v;
+    __syncthreads();
+    v = -1e38f;
+    for (int k = 0; k < kScrTh / 32; ++k) v = fmaxf(v, sv[k]);
+    __syncthreads();
+    return v;
+}
+
+// The first bin at which `want` entries are counted (or one more bin would exceed `most`), for all bins
+// at once: every thread owns a bin; a block prefix sum gives the counts up to it (QEngine reach_all).
+__device__ __forceinline__ int screen_reach_all(const int* bins, int want, int most, int* wsum, int* wmin) {
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    int c = tid < kScrBins ? bins[tid] : 0;
+    const int nx = tid + 1 < kScrBins ? bins[tid + 1] : 0;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) { const int v = __shfl_up_sync(0xffffffffu, c, o); if (lane >= o) c += v; }
+    if (lane == 31) wsum[w] = c;
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < kScrTh / 32; ++i) if (i < w) c += wsum[i];
+    int b = tid < kScrBins - 1 && c < want && (c < kScrCands || c + nx <= most) ? 1 << 30 : tid;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) b = min(b, __shfl_xor_sync(0xffffffffu, b, o));
+    if (lane == 0) wmin[w] = b;
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < kScrTh / 32; ++i) b = min(b, wmin[i]);
+    __syncthreads();
+    return b;
+}
+
+// Candidate list of a place from the group maxima: at least `want` tokens whose score is within a distance
+// of the best one (fewer, but 16 at least, when the next bin would overflow the list).
+__global__ void __launch_bounds__(kScrTh)
+screen_pick_list_kernel(const __nv_bfloat16* __restrict__ z, const float* __restrict__ gmx, int lv, int want,
+                        int* __restrict__ list, int* __restrict__ count) {
+    __shared__ float gm[kInt4ScreenMaxGroups], sv[kScrTh / 32];
+    __shared__ int bins[kScrBins], si[kScrTh / 32], sj[kScrTh / 32], near[kInt4ScreenMaxGroups], ci[kInt4ScreenMaxGroups], ln, n, kept;
+    const int tid = threadIdx.x, q = blockIdx.x, ng = lv / kScrGrp;
+    const __nv_bfloat16* r = z + static_cast<size_t>(q) * lv;
+    list += static_cast<size_t>(q) * kInt4ScreenList;
+    float top = -1e38f, low = 1e38f;
+    for (int g = tid; g < ng; g += kScrTh) {
+        const float x = gmx[static_cast<size_t>(q) * kInt4ScreenMaxGroups + g];
+        gm[g] = x, top = fmaxf(top, x), low = fminf(low, x);
+    }
+    if (tid < kScrBins) bins[tid] = 0;
+    if (tid == 0) ln = n = kept = 0;
+    top = block_max_512(top, sv);
+    low = -block_max_512(-low, sv);
+    if (!(top - low < 1e30f)) { if (tid == 0) count[q] = 0; return; }   // not finite: the exact stage scores tokens 0..15
+    const float s1 = fmaxf((top - low) * (1.f / kScrBins), 1e-6f);
+    for (int g = tid; g < ng; g += kScrTh) atomicAdd(bins + min(kScrBins - 1, static_cast<int>((top - gm[g]) / s1)), 1);
+    __syncthreads();
+    const float D = (screen_reach_all(bins, want, ng, si, sj) + 1.01f) * s1, s2 = D * (1.f / kScrBins);
+    __syncthreads();
+    if (tid < kScrBins) bins[tid] = 0;
+    for (int g = tid; g < ng; g += kScrTh) if (top - gm[g] < D) near[atomicAdd(&ln, 1)] = g;
+    __syncthreads();
+    // The near groups in pieces of 8 tokens, two 16-byte loads in flight a thread.
+    auto each = [&](const auto& f) {
+        const int n8 = ln * (kScrGrp / 8);
+        for (int e = tid; e < n8; e += kScrTh * 2) {
+            uint4 v[2];
+            int at[2];
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int k = e + u * kScrTh;
+                at[u] = k < n8 ? near[k / (kScrGrp / 8)] * kScrGrp + (k % (kScrGrp / 8)) * 8 : -1;
+                if (at[u] >= 0) v[u] = *reinterpret_cast<const uint4*>(r + at[u]);
+            }
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                if (at[u] < 0) continue;
+                const uint32_t w[4] = {v[u].x, v[u].y, v[u].z, v[u].w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float x0 = bf16lo(w[j]), x1 = bf16hi(w[j]);
+                    float d = top - x0;
+                    if (d < D) f(min(kScrBins - 1, static_cast<int>(d / s2)), at[u] + j * 2, d);
+                    d = top - x1;
+                    if (d < D) f(min(kScrBins - 1, static_cast<int>(d / s2)), at[u] + j * 2 + 1, d);
+                }
+            }
+        }
+    };
+    each([&](int b, int i, float d) {                        // (gm is free: the near groups are known)
+        atomicAdd(bins + b, 1);
+        const int k = atomicAdd(&kept, 1);
+        if (k < kInt4ScreenMaxGroups) gm[k] = d, ci[k] = i;
+    });
+    __syncthreads();
+    const int last = screen_reach_all(bins, want, kInt4ScreenList, si, sj);
+    auto take = [&](int b, int i) { if (b <= last) { const int k = atomicAdd(&n, 1); if (k < kInt4ScreenList) list[k] = i; } };
+    if (kept <= kInt4ScreenMaxGroups) { for (int e = tid; e < kept; e += kScrTh) take(min(kScrBins - 1, static_cast<int>(gm[e] / s2)), ci[e]); }
+    else each([&](int b, int i, float) { take(b, i); });
+    __syncthreads();
+    if (tid == 0) count[q] = min(n, kInt4ScreenList);
+}
+
+__device__ __forceinline__ int screen_dp4a(uint32_t a, uint32_t b, int c) {
+    int r;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+}
+
+// Exact logits of a place's candidates from the target's QE-layout INT4 lm_head slice, bit-for-bit the
+// arithmetic of int4_qe_dp4a_gemv_kernel (integer group dots; fp32 terms summed in group order; BF16 round),
+// then the best 16 by (value desc, id asc) into the [S, 64] local top-16 layout with -inf/-1 padding.
+// A block = a place; a warp = a candidate: lane = 8 groups x 4 columns-of-16-bytes.
+__global__ void __launch_bounds__(kScrExactWarps * 32)
+screen_exact_kernel(const Nvfp4Matrix lm, const uint4* __restrict__ q, const float* __restrict__ sums,
+                    const float* __restrict__ scales, int pad, const int* __restrict__ list,
+                    const int* __restrict__ count, int vstart, float* __restrict__ vals, int32_t* __restrict__ ids) {
+    __shared__ float zs[kInt4ScreenList], term[kScrExactWarps][32];
+    __shared__ int zi[kInt4ScreenList];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, c = lane & 3, gg = lane >> 2;
+    const int s = blockIdx.x, G = lm.K >> 8;                  // G <= 32
+    const int cnt = count[s];
+    const bool listed = cnt > 0;
+    const int n = listed ? min(cnt, kInt4ScreenList) : kScrCands;
+    const int* cand = list + static_cast<size_t>(s) * kInt4ScreenList;
+    const float scale_m = scales[s];
+    constexpr int U = 4;                                      // groups per lane: g = gg + 8 * i
+    uint4 xr[U][4];
+    float xs[U];
+#pragma unroll
+    for (int i = 0; i < U; ++i) {
+        const int g = gg + 8 * i;
+        xs[i] = 0.f;
+        if (g < G) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) xr[i][k] = q[((static_cast<size_t>(g) * (pad / 8) + (s >> 3)) * 4 + k) * 32 + (s & 7) * 4 + c];
+            xs[i] = sums[static_cast<size_t>(g) * pad + s];
+        }
+    }
+    for (int e = warp; e < n; e += kScrExactWarps) {
+        const int t = listed ? cand[e] : e;
+        const size_t tile = static_cast<size_t>(t >> 4);
+        const int r = t & 7, h = (t >> 3) & 1;
+        const uint32_t mask = h ? 0xf0f0f0f0u : 0x0f0f0f0fu;
+        uint4 wv[U][4];
+        uint2 so[U];
+#pragma unroll
+        for (int i = 0; i < U; ++i) {
+            const int g = gg + 8 * i;
+            if (g < G) {
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+                    wv[i][k] = __ldcs(reinterpret_cast<const uint4*>(lm.weight) + ((tile * G + g) * 4 + k) * 32 + r * 4 + c);
+                so[i] = lm.int4_so[(tile * G + g) * 8 + r];
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < U; ++i) {
+            const int g = gg + 8 * i;
+            int d = 0;
+            if (g < G) {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    d = screen_dp4a(wv[i][k].x & mask, xr[i][k].x, d);
+                    d = screen_dp4a(wv[i][k].y & mask, xr[i][k].y, d);
+                    d = screen_dp4a(wv[i][k].z & mask, xr[i][k].z, d);
+                    d = screen_dp4a(wv[i][k].w & mask, xr[i][k].w, d);
+                }
+            }
+            d += __shfl_xor_sync(0xffffffffu, d, 1);
+            d += __shfl_xor_sync(0xffffffffu, d, 2);
+            if (g < G && c == 0) {
+                float2 f = qe_pair(h ? so[i].y : so[i].x);
+                if (h) f = make_float2(f.x / 16, f.y * 16 + 128);
+                term[warp][g] = (qe_dot(d) + f.y * xs[i]) * f.x;
+            }
+        }
+        __syncwarp();
+        if (lane == 0) {
+            float acc = 0.f;
+            for (int g = 0; g < G; ++g) acc += term[warp][g];
+            zs[e] = __bfloat162float(__float2bfloat16_rn(acc * scale_m));
+            zi[e] = vstart + t;
+        }
+        __syncwarp();
+    }
+    __syncthreads();
+    float* ov = vals + static_cast<size_t>(s) * 64;
+    int32_t* oi = ids + static_cast<size_t>(s) * 64;
+    for (int e = tid; e < n; e += kScrExactWarps * 32) {
+        int rank = 0;
+        const float ze = zs[e];
+        const int ie = zi[e];
+        for (int j = 0; j < n; ++j) rank += zs[j] > ze || (zs[j] == ze && zi[j] < ie);
+        if (rank < kScrCands) { ov[rank] = ze; oi[rank] = ie; }
+    }
+    for (int k = min(n, kScrCands) + tid; k < 64; k += kScrExactWarps * 32) { ov[k] = -CUDART_INF_F; oi[k] = -1; }
+}
+
+} // namespace
+
+void launch_int4_quantize_bf16_rows(const __nv_bfloat16* src, int N, int K, uint8_t* weight, __half* scale,
+                                    __half* offset, cudaStream_t stream) {
+    if (N <= 0) return;
+    if (K <= 0 || K % 256) throw std::runtime_error("int4 quantize: K must be a multiple of 256");
+    const int groups = N * (K / 256);
+    int4_quantize_rows_bf16_kernel<<<(groups + 7) / 8, 256, 0, stream>>>(src, K, groups, weight, scale, offset);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_transpose_slab_bf16(const __nv_bfloat16* src, int rows, int cols, __nv_bfloat16* dst, int dst_ld,
+                                int dst_col0, cudaStream_t stream) {
+    transpose_slab_bf16_kernel<<<dim3((cols + 31) / 32, (rows + 31) / 32), dim3(32, 8), 0, stream>>>(
+        src, rows, cols, dst, dst_ld, dst_col0);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool int4_screen_supported(const Nvfp4Matrix& lm) {
+    return lm.quant == WeightQuant::INT4_G256 && lm.int4_so && !lm.int4_glu_packed && lm.K % 256 == 0 &&
+           lm.K <= 8192 && lm.N % 64 == 0 && lm.N / 64 <= kInt4ScreenMaxGroups && lm.N >= 64 * 16;
+}
+
+void launch_int4_screen_head(const Nvfp4Matrix& lm, const __nv_bfloat16* slots, const __nv_bfloat16* scores,
+                             int S, int vstart, int want, const Int4ScreenBuffers& b, float* vals, int32_t* ids,
+                             cudaStream_t stream) {
+    if (S <= 0) return;
+    if (!int4_screen_supported(lm) || want < kScrCands || want > kInt4ScreenList)
+        throw std::runtime_error("screened head: unsupported lm_head slice or candidate count");
+    const int pad = (S + 7) & ~7, lv = lm.N;
+    quantize_bf16_to_int8_qe_kernel<true><<<pad, 256, 0, stream>>>(slots, b.q, b.sums, b.scales, S, lm.K);
+    CUDA_CHECK(cudaGetLastError());
+    const int parts = 8;
+    screen_pick_max_kernel<<<S * parts, 256, 0, stream>>>(scores, lv, parts, b.gmx);
+    CUDA_CHECK(cudaGetLastError());
+    screen_pick_list_kernel<<<S, kScrTh, 0, stream>>>(scores, b.gmx, lv, want, b.list, b.count);
+    CUDA_CHECK(cudaGetLastError());
+    screen_exact_kernel<<<S, kScrExactWarps * 32, 0, stream>>>(lm, b.q, b.sums, b.scales, pad, b.list, b.count,
+                                                              vstart, vals, ids);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace nvb

@@ -91,7 +91,8 @@ void GlimmerWorker::init(
     bool enable_fp8_kv,
     bool enable_cuda_graphs,
     bool verbose,
-    bool enable_dflash_fp8_kv) {
+    bool enable_dflash_fp8_kv,
+    const HostEmbedTable* host_embed) {
     use_fp8_kv = enable_fp8_kv;
     cfg = config;
     shard = rank_shard;
@@ -116,7 +117,7 @@ void GlimmerWorker::init(
     cublas.init(dev, stream);
 
     // Load weights first
-    weights.load(model_dir, cfg, shard, dev);
+    weights.load(model_dir, cfg, shard, dev, host_embed);
 
     // Size scratch buffers (smaller dequant scratch on <=20GB cards to preserve KV headroom)
     size_t total_mem = 0, free_mem = 0;
@@ -245,6 +246,7 @@ void GlimmerWorker::init(
     if (!draft_model_dir.empty()) {
         dflash = std::make_unique<DFlash2Worker>();
         dflash->init(draft_model_dir, cfg, shard, dev, max_batch, stream, &cublas, verbose, enable_dflash_fp8_kv);
+        dflash->prepare_screen(weights.lm_head, d_dequant_scratch, dequant_scratch_elems, verbose);
     }
 
     // Size global paged KV pool from remaining free VRAM
@@ -1458,6 +1460,9 @@ void GlimmerEngine::init(const EngineOptions& opts) {
         comm_->init(opts_.devices[0], opts_.devices[1], max_ar_bytes, /*enable_ce=*/false);
     }
 
+    // INT4 replicas: ONE mapped pinned host copy of embed_tokens shared by both ranks (before the init threads start).
+    host_embed_ = HostEmbedTable::create(opts_.model_dir, cfg_, opts_.devices[0], opts_.verbose);
+
     workers_.resize(tp_size_);
     for (int r = 0; r < tp_size_; ++r) {
         workers_[r] = std::make_unique<GlimmerWorker>();
@@ -1466,7 +1471,7 @@ void GlimmerEngine::init(const EngineOptions& opts) {
     if (tp_size_ == 1) {
         RankShard s = make_rank_shard(cfg_, 1, 0, 1.0f);
         workers_[0]->init(cfg_, s, opts_.model_dir, opts_.draft_model_dir, opts_.devices[0], opts_.max_batch, max_context_,
-                          opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, enable_dflash_fp8_kv);
+                          opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, enable_dflash_fp8_kv, host_embed_.get());
         num_global_blocks_ = workers_[0]->num_global_blocks;
     } else {
         // Probe uniform global block count across both TP2 ranks (min of both cards' capacity)
@@ -1477,13 +1482,13 @@ void GlimmerEngine::init(const EngineOptions& opts) {
         std::thread t0([&] {
             try {
                 workers_[0]->init(cfg_, s0, opts_.model_dir, opts_.draft_model_dir, opts_.devices[0], opts_.max_batch, max_context_,
-                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, enable_dflash_fp8_kv);
+                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, enable_dflash_fp8_kv, host_embed_.get());
             } catch (...) { e0 = std::current_exception(); }
         });
         std::thread t1([&] {
             try {
                 workers_[1]->init(cfg_, s1, opts_.model_dir, opts_.draft_model_dir, opts_.devices[1], opts_.max_batch, max_context_,
-                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, enable_dflash_fp8_kv);
+                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, enable_dflash_fp8_kv, host_embed_.get());
             } catch (...) { e1 = std::current_exception(); }
         });
         t0.join();
@@ -1559,6 +1564,7 @@ void GlimmerEngine::destroy() {
         if (w) w->destroy();
     }
     workers_.clear();
+    host_embed_.reset();
     if (comm_) {
         comm_->destroy();
         comm_.reset();

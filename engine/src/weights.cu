@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <thread>
@@ -332,7 +333,64 @@ __nv_bfloat16* load_bf16_vector(Uploader& up, DeviceArena& arena, const ShardedS
 
 } // namespace
 
-void GlimmerWeights::load(const std::string& model_dir, const GlimmerConfig& cfg, const RankShard& shard, int dev) {
+HostEmbedTable::~HostEmbedTable() {
+    if (base) cudaFreeHost(base);
+}
+
+std::unique_ptr<HostEmbedTable> HostEmbedTable::create(const std::string& model_dir, const GlimmerConfig& cfg,
+                                                       int dev, bool verbose) {
+    if (std::getenv("NVBLINK_DISABLE_HOST_EMBED")) return nullptr;
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
+    ShardedSafetensors st(model_dir);
+    // INT4-g256 only: the NVFP4 (Blackwell) embed table stays in VRAM, byte-for-byte as before.
+    if (!st.has("lm_head.weight_packed")) return nullptr;
+    const std::string name = "model.language_model.embed_tokens";
+    const TensorInfo& w = st.info(name + ".weight_packed");
+    const TensorInfo& s = st.info(name + ".weight_scale");
+    const TensorInfo& o = st.info(name + ".weight_offset");
+    const int N = cfg.vocab_size, K = cfg.hidden_size;
+    if (w.dtype != "U8" || w.shape.size() != 2 || w.shape[0] != N || w.shape[1] != K / 2 || K % 256 ||
+        s.dtype != "F16" || s.shape.size() != 2 || s.shape[0] != N || s.shape[1] != K / 256 ||
+        o.dtype != "F16" || o.shape.size() != 2 || o.shape[0] != N || o.shape[1] != K / 256)
+        throw std::runtime_error("host embed: embed_tokens is not an INT4-g256 [vocab, hidden] table");
+
+    auto t = std::make_unique<HostEmbedTable>();
+    t->N = N;
+    t->K = K;
+    const size_t wb = size_t(N) * (K / 2), sb = size_t(N) * (K / 256) * sizeof(__half);
+    t->bytes = align_up(wb) + 2 * align_up(sb);
+    int prev = 0;
+    CUDA_CHECK(cudaGetDevice(&prev));
+    CUDA_CHECK(cudaSetDevice(dev));  // do not create a stray context on another card
+    const cudaError_t alloc_err = cudaHostAlloc(reinterpret_cast<void**>(&t->base), t->bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+    CUDA_CHECK(cudaSetDevice(prev));  // restore the caller's device even when the allocation failed
+    CUDA_CHECK(alloc_err);
+    t->weight = t->base;
+    t->scale = t->base + align_up(wb);
+    t->offset = t->scale + align_up(sb);
+    struct Job { uint8_t* dst; const uint8_t* src; size_t n; };
+    const Job jobs[3] = {{t->weight, w.ptr, wb}, {t->scale, s.ptr, sb}, {t->offset, o.ptr, sb}};
+    constexpr int kThreads = 8;
+    std::vector<std::thread> pool;
+    for (int i = 0; i < kThreads; ++i) {
+        pool.emplace_back([&, i] {
+            for (const Job& j : jobs) {
+                const size_t lo = j.n * i / kThreads, hi = j.n * (i + 1) / kThreads;
+                std::memcpy(j.dst + lo, j.src + lo, hi - lo);
+            }
+        });
+    }
+    for (auto& th : pool) th.join();
+    if (verbose) {
+        std::fprintf(stderr, "[weights] embed_tokens: %.1f MB INT4-g256 in mapped pinned host RAM (shared by all ranks), copied in %.2f s\n",
+                     t->bytes / 1e6, std::chrono::duration<double>(clock::now() - t0).count());
+    }
+    return t;
+}
+
+void GlimmerWeights::load(const std::string& model_dir, const GlimmerConfig& cfg, const RankShard& shard, int dev,
+                          const HostEmbedTable* host_embed) {
     using clock = std::chrono::steady_clock;
     const auto t_start = clock::now();
     device_id = dev;
@@ -356,7 +414,8 @@ void GlimmerWeights::load(const std::string& model_dir, const GlimmerConfig& cfg
 
     // Exact arena size: every allocation is 256-byte aligned, so add per-allocation slack.
     size_t need = 0;
-    need += bytes_for(cfg.vocab_size, H) + bytes_for(shard.local_vocab, H) + swizzled_bytes(shard.local_vocab, H);
+    if (!host_embed) need += bytes_for(cfg.vocab_size, H);
+    need += bytes_for(shard.local_vocab, H) + swizzled_bytes(shard.local_vocab, H);
     need += align_up(static_cast<size_t>(H) * 2);
     const size_t per_layer = 4 * align_up(static_cast<size_t>(H) * 2) + bytes_for(2 * lq + 2 * lkv, H) +
                              bytes_for(H, lq) + bytes_for(2 * li, H) + bytes_for(H, li) +
@@ -374,7 +433,23 @@ void GlimmerWeights::load(const std::string& model_dir, const GlimmerConfig& cfg
                                     want_swizzle && swizzle_nvfp4);
     };
 
-    embed_tokens = load_matrix({{lm + "embed_tokens", 0, -1}}, 0, -1, false, false);
+    if (host_embed) {
+        // Mapped pinned host table (INT4 only): this rank reads it over PCIe; the pointers are plain kernel arguments.
+        void* dev_ptr = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&dev_ptr, host_embed->base, 0));
+        uint8_t* b = static_cast<uint8_t*>(dev_ptr);
+        embed_tokens = Nvfp4Matrix{};
+        embed_tokens.quant = WeightQuant::INT4_G256;
+        embed_tokens.N = host_embed->N;
+        embed_tokens.K = host_embed->K;
+        embed_tokens.weight = b + (host_embed->weight - host_embed->base);
+        embed_tokens.scale = b + (host_embed->scale - host_embed->base);
+        embed_tokens.offset = reinterpret_cast<__half*>(b + (host_embed->offset - host_embed->base));
+        embed_tokens.host_resident = true;
+        embed_tokens.seg_ends[0] = host_embed->N;
+    } else {
+        embed_tokens = load_matrix({{lm + "embed_tokens", 0, -1}}, 0, -1, false, false);
+    }
     if (embed_tokens.K != H || embed_tokens.N != cfg.vocab_size) {
         throw std::runtime_error("embed_tokens shape does not match config");
     }

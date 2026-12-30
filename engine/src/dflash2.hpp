@@ -79,6 +79,9 @@ public:
                      const Nvfp4Matrix& target_embed, const Nvfp4Matrix& target_lm_head,
                      bf16* d_dequant_scratch, size_t scratch_elems, DualGpuComm* comm,
                      std::vector<DFlash2DraftResult>& out_results);
+    // Tier 2B (INT4-g256 targets only): builds this rank's rank-768 screened draft head from the target's
+    // `lm_head` slice. A no-op (full-vocabulary head) on NVFP4 or when NVBLINK_DISABLE_SCREENED_DRAFT=1.
+    void prepare_screen(const Nvfp4Matrix& lm_head, bf16* d_dequant_scratch, size_t scratch_elems, bool verbose);
     size_t total_bytes() const;
 private:
     struct Impl;
