@@ -88,6 +88,11 @@ struct ForwardRequest {
     // Return [num_logits * 64] global softcapped top-64 (vals, ids) for lossless stochastic DFlash-2 verify
     bool return_topk64 = false;
     bool is_tree = false;
+    // Mixed prefill + tree verify: rows [0, mixed_prefill_T) are packed prefill chunks (described by
+    // `chunks`); rows [mixed_prefill_T, T) are tree verify nodes. Tree metadata arrays and
+    // tree_group_base are tree-local (index 0 == row mixed_prefill_T) and hold T - mixed_prefill_T
+    // entries. logit_indices must list the prefill logit rows first, then every verify row in order.
+    int mixed_prefill_T = 0;
     const int32_t* tree_prefix_len = nullptr;
     const int32_t* tree_group_base = nullptr;
     const int32_t* tree_group_len = nullptr;

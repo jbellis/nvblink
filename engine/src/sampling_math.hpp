@@ -42,6 +42,32 @@ NVB_HD inline float rng_u01_f32_from_base(uint64_t base_mix, uint64_t key) {
     float u = (float(uint32_t(x >> 41)) + 0.5f) * 0x1p-23f;
     return u < 1.0f ? u : 0x1.fffffep-1f;
 }
+// Host mirror of sample_top_kernel (kernels_core.cu): Gumbel-max over a sorted softcapped top-K row,
+// honoring top_k and top_p. Used for stochastic prefill-final tokens sampled on the host in mixed
+// prefill/verify forwards. Differs from the device kernel only by expf/logf rounding (device uses fast-math).
+inline int32_t sample_topk_gumbel_host(const float* vals, const int32_t* ids, int K, float temp, float top_p,
+                                       int top_k, uint64_t seed, uint64_t pos) {
+    int n = K;
+    if (top_k > 0) n = n < top_k ? n : top_k;
+    if (n <= 0) return -1;
+    if (temp <= 0.0f) return ids[0];
+    const float mx = vals[0];
+    float total = 0.0f;
+    for (int i = 0; i < n; ++i) if (ids[i] >= 0) total += expf((vals[i] - mx) / temp);
+    float cumulative = 0.0f, best = -INFINITY;
+    int bi = -1;
+    const uint64_t base = seed ^ splitmix64(pos);
+    for (int i = 0; i < n; ++i) {
+        if (ids[i] < 0) continue;
+        if (i > 0 && top_p < 1.0f && cumulative >= top_p * total) break;
+        const float z = (vals[i] - mx) / temp;
+        cumulative += expf(z);
+        const float u = rng_u01_f32_from_base(base, uint64_t(ids[i]) + 1);
+        const float score = z - logf(-logf(u));
+        if (bi < 0 || score > best || (score == best && ids[i] < bi)) { best = score; bi = ids[i]; }
+    }
+    return bi;
+}
 NVB_HD inline uint32_t float_to_ordered_u32(float x) {
     union {float f; uint32_t u;} bits; bits.f=x;
     return bits.u ^ (uint32_t(-int32_t(bits.u >> 31)) | 0x80000000u);

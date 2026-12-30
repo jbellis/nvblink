@@ -125,7 +125,7 @@ void GlimmerWorker::init(
     max_batch = max_b;
     max_context = max_ctx;
     max_T = std::max(prefill_chunk, max_b * 16);
-    max_logits = std::max(64, max_b * 16);
+    max_logits = std::max(64, max_b * 16 + kMaxChunkSegs); // + prefill logit rows of a mixed prefill/verify forward
     max_tree_T = max_batch * 16;
     max_prop_tasks = std::max(max_T * 2, 2048);
     max_blocks_per_slot = (max_context + kGlobalBlockTokens - 1) / kGlobalBlockTokens + 2;
@@ -401,6 +401,14 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     if (T <= 0 || T > max_T) {
         throw std::invalid_argument("ForwardRequest T out of range: " + std::to_string(T));
     }
+    // Mixed forward: rows [0, T_pre) are packed prefill chunks, rows [T_pre, T) are tree verify nodes.
+    if (req.mixed_prefill_T < 0 || req.mixed_prefill_T >= T) {
+        throw std::invalid_argument("invalid mixed forward request");
+    }
+    const bool is_mixed = req.mixed_prefill_T > 0;
+    const int T_pre = is_mixed ? req.mixed_prefill_T : T;
+    const int T_dec = is_mixed ? (T - T_pre) : (req.is_tree ? T : 0);
+    const bool tree_main = req.is_tree && !is_mixed; // whole request is one tree verify batch
     if (req.num_capture_rows < 0 || req.num_capture_rows > max_capture_T)
         throw std::invalid_argument("ForwardRequest num_capture_rows out of range");
     const bool indexed_capture = req.capture_dflash_feats && req.capture_indices && req.num_capture_rows > 0;
@@ -409,9 +417,13 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             if (req.capture_indices[i] < 0 || req.capture_indices[i] >= T)
                 throw std::invalid_argument("ForwardRequest capture index out of range");
     }
-    if (req.num_chunks < 0 || req.num_chunks > kMaxChunkSegs || (req.num_chunks && !req.chunks) || (req.is_tree && req.num_chunks))
+    if (req.num_chunks < 0 || req.num_chunks > kMaxChunkSegs || (req.num_chunks && !req.chunks) || (req.is_tree && req.num_chunks && !is_mixed))
         throw std::invalid_argument("invalid prefill chunks");
-    if (req.is_tree && (T > max_tree_T || !req.tree_prefix_len || !req.tree_group_base ||
+    if (is_mixed && (!req.is_tree || req.num_chunks <= 0 || req.use_sliding_chunk || T_dec > max_tree_T ||
+                     req.logit_indices == nullptr || req.num_logits < T_dec)) {
+        throw std::invalid_argument("invalid mixed forward request");
+    }
+    if (req.is_tree && (T_dec > max_tree_T || !req.tree_prefix_len || !req.tree_group_base ||
                         !req.tree_group_len || !req.tree_mask || req.use_sliding_chunk)) {
         throw std::invalid_argument("invalid tree forward request");
     }
@@ -438,9 +450,24 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     std::memcpy(p_slt, req.slots, size_t(T) * sizeof(int32_t));
     std::memcpy(p_pos, req.positions, size_t(T) * sizeof(int32_t));
     int max_pos = 0;
-    for (int t = 0; t < T; ++t) max_pos = std::max(max_pos, req.positions[t]);
+    for (int t = 0; t < T_pre; ++t) max_pos = std::max(max_pos, req.positions[t]);
 
-    int max_logit_pos = 0;
+    // Mixed layout: [pre_logits prefill logit rows in [0, T_pre)] ++ [T_dec verify rows, T_pre + k].
+    const int pre_logits = is_mixed ? num_logits - T_dec : num_logits;
+    if (is_mixed) {
+        for (int i = 0; i < pre_logits; ++i)
+            if (req.logit_indices[i] < 0 || req.logit_indices[i] >= T_pre)
+                throw std::invalid_argument("mixed forward prefill logit index out of range");
+        for (int k = 0; k < T_dec; ++k)
+            if (req.logit_indices[pre_logits + k] != T_pre + k)
+                throw std::invalid_argument("mixed forward verify logit indices must be T_pre + k");
+        for (int s = 0; s < req.num_chunks; ++s)
+            for (int k = 0; k < T_dec; ++k)
+                if (req.chunks[s].slot == req.slots[T_pre + k])
+                    throw std::invalid_argument("mixed forward prefill and verify slots overlap");
+    }
+
+    int max_logit_pos = 0; // over the prefill logit rows only (sparse final layer splits)
     if (num_logits > 0) {
         if (req.logit_indices != nullptr) {
             std::memcpy(p_lidx, req.logit_indices, size_t(num_logits) * sizeof(int32_t));
@@ -454,7 +481,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             if (idx < 0 || idx >= T) throw std::invalid_argument("ForwardRequest logit index out of range");
             p_lslt[i] = req.slots[idx];
             p_lpos[i] = req.positions[idx];
-            max_logit_pos = std::max(max_logit_pos, p_lpos[i]);
+            if (i < pre_logits) max_logit_pos = std::max(max_logit_pos, p_lpos[i]);
         }
     }
 
@@ -470,15 +497,15 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     if (req.is_tree) {
         int32_t* h_base = h_pinned_tree_i32 + max_tree_T;
         int32_t* h_len = h_base + max_tree_T;
-        std::memcpy(h_pinned_tree_i32, req.tree_prefix_len, size_t(T) * sizeof(int32_t));
-        std::memcpy(h_base, req.tree_group_base, size_t(T) * sizeof(int32_t));
-        std::memcpy(h_len, req.tree_group_len, size_t(T) * sizeof(int32_t));
-        std::memcpy(h_pinned_tree_u16, req.tree_mask, size_t(T) * sizeof(uint16_t));
-        for (int t = 0; t < T; ++t) max_tree_prefix = std::max(max_tree_prefix, req.tree_prefix_len[t]);
-        CUDA_CHECK(cudaMemcpyAsync(d_tree_prefix_len, h_pinned_tree_i32, size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_tree_group_base, h_base, size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_tree_group_len, h_len, size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_tree_mask, h_pinned_tree_u16, size_t(T) * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+        std::memcpy(h_pinned_tree_i32, req.tree_prefix_len, size_t(T_dec) * sizeof(int32_t));
+        std::memcpy(h_base, req.tree_group_base, size_t(T_dec) * sizeof(int32_t));
+        std::memcpy(h_len, req.tree_group_len, size_t(T_dec) * sizeof(int32_t));
+        std::memcpy(h_pinned_tree_u16, req.tree_mask, size_t(T_dec) * sizeof(uint16_t));
+        for (int t = 0; t < T_dec; ++t) max_tree_prefix = std::max(max_tree_prefix, req.tree_prefix_len[t]);
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_prefix_len, h_pinned_tree_i32, size_t(T_dec) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_group_base, h_base, size_t(T_dec) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_group_len, h_len, size_t(T_dec) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_mask, h_pinned_tree_u16, size_t(T_dec) * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
     }
 
     const int H = cfg.hidden_size;
@@ -488,34 +515,38 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     const int kd = shard.local_kv_dim();
     const int inter = shard.local_inter;
 
+    // Row grouping for the decode/verify rows: all T rows normally, or the T_dec tree rows after the prefill rows.
+    const int dec_rows = is_mixed ? T_dec : T;
+    const int dec_row0 = is_mixed ? T_pre : 0;
     auto can_group_bq = [&](int bq) {
-        if (T < bq || (req.is_tree && T % bq != 0)) return false;
-        for (int f = 0; f < T; f += bq) {
-            const int e = std::min(f + bq, T);
+        if (dec_rows < bq || (req.is_tree && dec_rows % bq != 0)) return false;
+        for (int f = 0; f < dec_rows; f += bq) {
+            const int e = std::min(f + bq, dec_rows);
             for (int t = f + 1; t < e; ++t) {
-                if (req.slots[t] != req.slots[f]) return false;
+                if (req.slots[dec_row0 + t] != req.slots[dec_row0 + f]) return false;
                 if (req.is_tree) {
                     if (req.tree_group_base[t] != req.tree_group_base[f] ||
                         req.tree_group_len[t] != req.tree_group_len[f] ||
                         req.tree_prefix_len[t] != req.tree_prefix_len[f]) return false;
-                } else if (req.positions[t] != req.positions[f] + (t - f)) {
+                } else if (req.positions[dec_row0 + t] != req.positions[dec_row0 + f] + (t - f)) {
                     return false;
                 }
             }
         }
         return true;
     };
-    int attn_bq = can_group_bq(8) ? 8 : (can_group_bq(4) ? 4 : 1);
+    const int attn_bq_dec = can_group_bq(8) ? 8 : (can_group_bq(4) ? 4 : 1);
+    int attn_bq = attn_bq_dec;
     const AttnGroup* groups_ptr = nullptr;
     int num_attn_groups = 0;
     if (req.num_chunks) {
         // Group boundaries must never cross a segment, even if slots happen to match.
         int seg_for_row = -1;
-        for (int t = 0; t < T;) {
+        for (int t = 0; t < T_pre;) {
             seg_for_row = -1;
             for (int s = 0; s < req.num_chunks; ++s) {
                 const auto& c = req.chunks[s];
-                if (c.row0 < 0 || c.len <= 0 || c.row0 > T - c.len || c.start_pos < 0)
+                if (c.row0 < 0 || c.len <= 0 || c.row0 > T_pre - c.len || c.start_pos < 0)
                     throw std::invalid_argument("invalid prefill chunk range");
                 if (t >= c.row0 && t < c.row0 + c.len) {
                     if (seg_for_row >= 0) throw std::invalid_argument("overlapping prefill chunks");
@@ -523,7 +554,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 }
             }
             int e = t + 1;
-            while (e < T && e < t + 8 && req.slots[e] == req.slots[t] && req.positions[e] == req.positions[t] + e - t) {
+            while (e < T_pre && e < t + 8 && req.slots[e] == req.slots[t] && req.positions[e] == req.positions[t] + e - t) {
                 int next_seg = -1;
                 for (int s = 0; s < req.num_chunks; ++s) if (e >= req.chunks[s].row0 && e < req.chunks[s].row0 + req.chunks[s].len) {
                     if (next_seg >= 0) throw std::invalid_argument("overlapping prefill chunks");
@@ -573,9 +604,27 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         CUDA_CHECK(cudaMemcpyAsync(d_global_attn_groups, h_pinned_global_attn_groups, size_t(num_global_groups) * sizeof(AttnGroup), cudaMemcpyHostToDevice, stream));
         global_groups_ptr = d_global_attn_groups;
     }
-    const int max_kv_len = req.is_tree ? max_tree_prefix + 16 : max_pos + 1;
-    const int splits_sliding = choose_attn_splits(T, max_kv_len, true, attn_bq);
-    const int splits_global = choose_attn_splits(T, max_kv_len, false, attn_bq);
+    // Mixed verify rows: tree-sorted global groups stored right after the prefill groups
+    // (num_attn_groups + dec groups <= T_pre + T_dec <= max_T).
+    const AttnGroup* dec_global_groups_ptr = nullptr;
+    int num_dec_global_groups = 0;
+    if (is_mixed && T_dec > attn_bq_dec) {
+        AttnGroup* h_dec = h_pinned_global_attn_groups + num_attn_groups;
+        for (int f = 0; f < T_dec; f += attn_bq_dec)
+            h_dec[num_dec_global_groups++] = {f, std::min(attn_bq_dec, T_dec - f)};
+        std::stable_sort(h_dec, h_dec + num_dec_global_groups,
+            [&](const AttnGroup& a, const AttnGroup& b) { return req.tree_prefix_len[a.row0] > req.tree_prefix_len[b.row0]; });
+        CUDA_CHECK(cudaMemcpyAsync(d_global_attn_groups + num_attn_groups, h_dec,
+            size_t(num_dec_global_groups) * sizeof(AttnGroup), cudaMemcpyHostToDevice, stream));
+        dec_global_groups_ptr = d_global_attn_groups + num_attn_groups;
+    }
+    // For a mixed request the main attention state below describes the prefill rows [0, T_pre);
+    // the verify rows get their own bq / splits.
+    const int max_kv_len = tree_main ? max_tree_prefix + 16 : max_pos + 1;
+    const int splits_sliding = choose_attn_splits(T_pre, max_kv_len, true, attn_bq);
+    const int splits_global = choose_attn_splits(T_pre, max_kv_len, false, attn_bq);
+    const int splits_dec_sliding = is_mixed ? choose_attn_splits(T_dec, max_tree_prefix + 16, true, attn_bq_dec) : 1;
+    const int splits_dec_global = is_mixed ? choose_attn_splits(T_dec, max_tree_prefix + 16, false, attn_bq_dec) : 1;
 
     AttentionCache cache{};
     cache.global_pool = d_global_pool;
@@ -659,7 +708,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     const bool trace_on_req = (req.trace && req.trace->enabled);
     const int last_layer_idx = cfg.num_hidden_layers - 1;
     const bool sparse_last_layer =
-        !sparse_last_disabled && !trace_on_req && !req.is_tree &&
+        !sparse_last_disabled && !trace_on_req && (!req.is_tree || is_mixed) &&
         !cfg.is_sliding[last_layer_idx] &&
         last_layer_idx > kDFlashCaptureLayers[kDFlashNumCaptureLayers - 1] &&
         weights.layers[last_layer_idx].qkvg_proj.num_segments == 4 &&
@@ -667,8 +716,8 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     const Nvfp4Matrix kv_last_slice = sparse_last_layer
         ? slice_qkvg_to_kv(weights.layers[last_layer_idx].qkvg_proj, qd, kd)
         : Nvfp4Matrix{};
-    const int splits_last = (sparse_last_layer && num_logits > 0)
-        ? choose_attn_splits(num_logits, max_logit_pos + 1, false, 1)
+    const int splits_last = (sparse_last_layer && pre_logits > 0)
+        ? choose_attn_splits(pre_logits, max_logit_pos + 1, false, 1)
         : 1;
 
     const bool graph_eligible = use_cuda_graphs && num_logits > 0 && !req.use_sliding_chunk && !req.num_chunks && !indexed_capture &&
@@ -694,7 +743,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         int shortest = INT_MAX;
         for (int i = 0; i < ng; ++i) {
             const AttnGroup& g = h_pinned_global_attn_groups[i];
-            const int end_i = req.is_tree ? req.tree_prefix_len[g.row0] : (req.positions[g.row0 + g.count - 1] + 1);
+            const int end_i = tree_main ? req.tree_prefix_len[g.row0] : (req.positions[g.row0 + g.count - 1] + 1);
             const int tiles_i = std::max(1, (end_i + tile_k - 1) / tile_k);
             group_tiles[i] = tiles_i;
             longest = std::max(longest, tiles_i);
@@ -858,14 +907,16 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             // Final global layer with fewer logit rows than T: project & store K/V for all T tokens,
             // then run Q/G, global attention, o_proj, and MLP ONLY on the num_logits output rows.
             if (sparse_last_layer && i == last_layer_idx) {
+                // K/V of the T_pre prefill rows (T_pre == T unless mixed). Mixed verify rows are all logit
+                // rows, so their K/V come from the full qkvg projection on the gathered rows below.
                 if (next_qkvg_has_amax) {
-                    launch_cublaslt_nvfp4_preamax(kv_last_slice, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                    launch_cublaslt_nvfp4_preamax(kv_last_slice, d_h, d_qkvg, T_pre, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
                 } else {
-                    launch_nvfp4_linear(kv_last_slice, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                    launch_nvfp4_linear(kv_last_slice, d_h, d_qkvg, T_pre, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
                 }
                 TreeVerifySpec empty_tree{};
                 launch_qk_norm_rope_kv_store(
-                    d_qkvg, nullptr, d_slots, d_positions, T, /*q_heads=*/0, kv_heads, kv_layer,
+                    d_qkvg, nullptr, d_slots, d_positions, T_pre, /*q_heads=*/0, kv_heads, kv_layer,
                     false, 0.0f, cfg.rms_norm_eps, cfg.qk_scale_factor,
                     cache, SlidingChunkBuffer{}, stream, empty_tree);
                 if (num_logits == 0) {
@@ -876,14 +927,42 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 CUDA_CHECK(cudaMemcpyAsync(d_x, d_final_h, size_t(num_logits) * H * sizeof(bf16), cudaMemcpyDeviceToDevice, stream));
 
                 launch_nvfp4_linear(L.qkvg_proj, d_o_out, d_qkvg, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
-                launch_qk_norm_rope_kv_store(
-                    d_qkvg, d_q, d_logit_slots, d_logit_positions, num_logits, q_heads, kv_heads, kv_layer,
-                    false, 0.0f, cfg.rms_norm_eps, cfg.qk_scale_factor,
-                    cache, SlidingChunkBuffer{}, stream, empty_tree);
-                launch_attention_gqa16(
-                    d_q, d_attn_out, d_logit_slots, d_logit_positions, num_logits, q_heads, kv_layer,
-                    false, cache, SlidingChunkBuffer{}, splits_last,
-                    d_attn_scratch, stream, 1, empty_tree, nullptr, 0);
+                if (!is_mixed) {
+                    launch_qk_norm_rope_kv_store(
+                        d_qkvg, d_q, d_logit_slots, d_logit_positions, num_logits, q_heads, kv_heads, kv_layer,
+                        false, 0.0f, cfg.rms_norm_eps, cfg.qk_scale_factor,
+                        cache, SlidingChunkBuffer{}, stream, empty_tree);
+                    launch_attention_gqa16(
+                        d_q, d_attn_out, d_logit_slots, d_logit_positions, num_logits, q_heads, kv_layer,
+                        false, cache, SlidingChunkBuffer{}, splits_last,
+                        d_attn_scratch, stream, 1, empty_tree, nullptr, 0);
+                } else {
+                    if (pre_logits > 0) {
+                        launch_qk_norm_rope_kv_store(
+                            d_qkvg, d_q, d_logit_slots, d_logit_positions, pre_logits, q_heads, kv_heads, kv_layer,
+                            false, 0.0f, cfg.rms_norm_eps, cfg.qk_scale_factor,
+                            cache, SlidingChunkBuffer{}, stream, empty_tree);
+                        launch_attention_gqa16(
+                            d_q, d_attn_out, d_logit_slots, d_logit_positions, pre_logits, q_heads, kv_layer,
+                            false, cache, SlidingChunkBuffer{}, splits_last,
+                            d_attn_scratch, stream, 1, empty_tree, nullptr, 0);
+                    }
+                    TreeVerifySpec last_tree = tree;
+                    last_tree.tree_layer = i;
+                    const size_t qrow = size_t(q_heads) * kHeadDim;
+                    const bf16* qkvg_dec = d_qkvg + size_t(pre_logits) * (2 * qd + 2 * kd);
+                    __half* q_dec = use_fp8_kv ? reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(d_q) + size_t(pre_logits) * qrow)
+                                               : d_q + size_t(pre_logits) * qrow;
+                    bf16* attn_out_dec = d_attn_out + size_t(pre_logits) * qrow;
+                    launch_qk_norm_rope_kv_store(
+                        qkvg_dec, q_dec, d_slots + T_pre, d_positions + T_pre, T_dec, q_heads, kv_heads, kv_layer,
+                        false, 0.0f, cfg.rms_norm_eps, cfg.qk_scale_factor,
+                        cache, SlidingChunkBuffer{}, stream, last_tree);
+                    launch_attention_gqa16(
+                        q_dec, attn_out_dec, d_slots + T_pre, d_positions + T_pre, T_dec, q_heads, kv_layer,
+                        false, cache, SlidingChunkBuffer{}, splits_dec_global,
+                        d_attn_scratch, stream, attn_bq_dec, last_tree, dec_global_groups_ptr, num_dec_global_groups);
+                }
                 launch_attention_gate(d_qkvg, d_attn_out, d_gated, num_logits, qd, kd, stream);
                 launch_nvfp4_linear(L.o_proj, d_gated, d_o_out, num_logits, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
                 if (shard.tp_size == 2) {
@@ -912,10 +991,13 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             SlidingChunkBuffer layer_chunk = sliding ? chunk : SlidingChunkBuffer{};
             TreeVerifySpec layer_tree = tree;
             layer_tree.tree_layer = i;
+            // Attention over the first T_pre rows (all T rows unless mixed). For a mixed request this is
+            // the packed prefill part and carries no tree spec.
+            const TreeVerifySpec pre_tree = is_mixed ? TreeVerifySpec{} : layer_tree;
             launch_qk_norm_rope_kv_store(
-                d_qkvg, d_q, d_slots, d_positions, T, q_heads, kv_heads, kv_layer,
+                d_qkvg, d_q, d_slots, d_positions, T_pre, q_heads, kv_heads, kv_layer,
                 sliding, cfg.layer_rope_theta[i], cfg.rms_norm_eps, cfg.qk_scale_factor,
-                cache, layer_chunk, stream, layer_tree);
+                cache, layer_chunk, stream, pre_tree);
             // Final global layer with no logits/trace/capture: K/V are now stored, remaining ops are dead.
             if (num_logits == 0 && !trace_on && !sliding &&
                 i == cfg.num_hidden_layers - 1 &&
@@ -924,10 +1006,10 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             }
 
             launch_attention_gqa16(
-                d_q, d_attn_out, d_slots, d_positions, T, q_heads, kv_layer,
+                d_q, d_attn_out, d_slots, d_positions, T_pre, q_heads, kv_layer,
                 sliding, cache, layer_chunk,
                 sliding ? splits_sliding : (use_prop_global ? 1 : splits_global),
-                d_attn_scratch, stream, attn_bq, layer_tree,
+                d_attn_scratch, stream, attn_bq, pre_tree,
                 sliding ? groups_ptr : global_groups_ptr,
                 sliding ? num_attn_groups : num_global_groups,
                 (!sliding && use_prop_global) ? d_global_prop_tasks : nullptr,
@@ -948,6 +1030,24 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                     launch_commit_sliding_chunk_to_ring(layer_chunk.k, layer_chunk.v, d_local_ring, req.chunk_slot, kv_layer,
                         kv_heads, req.chunk_start_pos, T, stream, use_fp8_kv);
                 }
+            }
+
+            if (is_mixed) {
+                // Verify tree rows [T_pre, T): tree-local metadata, K/V into tree scratch, own bq/splits.
+                const size_t qrow = size_t(q_heads) * kHeadDim;
+                const bf16* qkvg_dec = d_qkvg + size_t(T_pre) * (2 * qd + 2 * kd);
+                __half* q_dec = use_fp8_kv ? reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(d_q) + size_t(T_pre) * qrow)
+                                           : d_q + size_t(T_pre) * qrow;
+                bf16* attn_out_dec = d_attn_out + size_t(T_pre) * qrow;
+                launch_qk_norm_rope_kv_store(
+                    qkvg_dec, q_dec, d_slots + T_pre, d_positions + T_pre, T_dec, q_heads, kv_heads, kv_layer,
+                    sliding, cfg.layer_rope_theta[i], cfg.rms_norm_eps, cfg.qk_scale_factor,
+                    cache, SlidingChunkBuffer{}, stream, layer_tree);
+                launch_attention_gqa16(
+                    q_dec, attn_out_dec, d_slots + T_pre, d_positions + T_pre, T_dec, q_heads, kv_layer,
+                    sliding, cache, SlidingChunkBuffer{}, sliding ? splits_dec_sliding : splits_dec_global,
+                    d_attn_scratch, stream, attn_bq_dec, layer_tree,
+                    sliding ? nullptr : dec_global_groups_ptr, sliding ? 0 : num_dec_global_groups);
             }
 
             if (!trace_on && nvfp4_can_cublaslt_preamax(L.o_proj, T, dequant_scratch_elems)) {
@@ -1003,7 +1103,9 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 const Nvfp4Matrix& next_qkvg = (sparse_last_layer && i + 1 == last_layer_idx)
                     ? kv_last_slice
                     : weights.layers[i + 1].qkvg_proj;
-                const bool pre_next = nvfp4_can_cublaslt_preamax(next_qkvg, T, dequant_scratch_elems);
+                // A mixed sparse-final-layer slice projects only T_pre rows, so its amax cannot be fused here.
+                const bool mixed_sparse_next = is_mixed && sparse_last_layer && i + 1 == last_layer_idx;
+                const bool pre_next = !mixed_sparse_next && nvfp4_can_cublaslt_preamax(next_qkvg, T, dequant_scratch_elems);
                 uint32_t* next_amax = nullptr;
                 if (pre_next) {
                     next_amax = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, H);

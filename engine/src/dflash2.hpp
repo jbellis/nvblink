@@ -50,6 +50,8 @@ struct DFlash2DraftResult {
     int8_t node_parent[16] = {};
     int8_t node_depth[16] = {};
     uint16_t node_mask[16] = {};
+    // Joint log-probability of reaching each node (node 0 = anchor = 0.0); ZE tree only.
+    float node_logp[16] = {};
 };
 
 class DFlash2Worker {

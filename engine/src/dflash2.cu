@@ -934,6 +934,7 @@ __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* su
             out[b].node_parent[t] = t_par[t];
             out[b].node_depth[t] = t_dep[t];
             out[b].node_mask[t] = t_mask[t];
+            out[b].node_logp[t] = t_logp[t];
         }
         return;
     }
@@ -1339,11 +1340,6 @@ void DFlash2Worker::ingest_context_batch(const std::vector<DFlash2IngestItem>& i
         total += std::min(x.count, WINDOW);
     }
     if (total && !feats) throw std::invalid_argument("DFlash2Worker: missing features");
-    if (total > WINDOW) {
-        for (const auto& x : items)
-            ingest_context(x.slot, feats + size_t(x.src_row_offset) * 5 * H, x.start_pos, x.count, scratch, scratch_n);
-        return;
-    }
     if (total > 16 && (!scratch || scratch_n < size_t(16) * 5 * H))
         throw std::invalid_argument("DFlash2Worker: insufficient ingestion dequant scratch");
     std::vector<int32_t> src, slots, pos;
