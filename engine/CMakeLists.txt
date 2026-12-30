@@ -73,6 +73,10 @@ add_executable(test_sampling_math tests/test_sampling_math.cpp)
 target_include_directories(test_sampling_math PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_options(test_sampling_math PRIVATE -UNDEBUG)
 
+add_executable(test_verify_plan tests/test_verify_plan.cpp)
+target_include_directories(test_verify_plan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(test_verify_plan PRIVATE -UNDEBUG)
+
 add_executable(test_server_ipc tests/test_server_ipc.cpp src/server_ipc.cpp)
 target_include_directories(test_server_ipc PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_options(test_server_ipc PRIVATE -UNDEBUG)

@@ -5,6 +5,7 @@
 #include "sampling_math.hpp"
 #include "server_ipc.hpp"
 #include "target_kv_layout.hpp"
+#include "verify_plan.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -477,19 +478,24 @@ int run_serve_daemon(const ServeConfig& sc) {
     opts.devices=sc.devices; opts.tp_split=sc.tp_split; opts.max_batch=sc.max_batch; opts.max_context=sc.max_context; opts.prefill_chunk=sc.prefill_chunk; opts.gpu_mem_util=sc.gpu_mem_util; opts.gpu_reserve_gb=sc.gpu_reserve_gb; opts.ar_blocks=sc.ar_blocks;
     GlimmerEngine engine; engine.init(opts);
     if(row_budget<=0) row_budget = sc.dflash_max_verify_rows>0 ? sc.dflash_max_verify_rows : (engine.all_sm120() ? 256 : 64);
-    // Standalone/mixed verify batches of 9..15 lanes are shaped to exactly this many rows (lanes of 16 and 8 nodes)
-    // to stay on the single M-tile T=128 graph; >=16 lanes step at width=8 up to row_budget (256 = 32x8). 0 disables.
-    int mixed_cap = engine.all_sm120() ? 128 : 0;
-    bool mixed_cap_explicit = false;
+    // Resolve the single hard verify-row budget and optional 16/8 shaping target:
+    // - Unset NVBLINK_DFLASH_MIXED_WIDTH_CAP: SM120 defaults to shaping 9..15 lanes to 128 rows while stepping
+    //   >=20 lanes (or mixed >=16 lanes) up to row_budget (256 = 32x8).
+    // - Explicit 0: disables 16/8 shaping and standalone cliff avoidance, keeping row_budget.
+    // - Explicit positive v: narrows the hard verify row_budget = min(row_budget, v) and sets mix_target = row_budget.
+    bool has_mix_override = false;
+    int mix_override = 0;
     if (const char* mc_env = std::getenv("NVBLINK_DFLASH_MIXED_WIDTH_CAP")) {
         char* end = nullptr;
         const long v = std::strtol(mc_env, &end, 10);
         if (end != mc_env && *end == '\0' && v >= 0 && v <= 1000000) {
-            mixed_cap = int(v);
-            mixed_cap_explicit = true;
+            has_mix_override = true;
+            mix_override = int(v);
         }
     }
-    mixed_cap = std::min(mixed_cap, row_budget);
+    const VerifyBudget verify_budget = resolve_verify_budget(row_budget, engine.all_sm120(), has_mix_override, mix_override);
+    row_budget = verify_budget.row_budget;
+    const int mix_target = verify_budget.mix_target;
     struct PinnedSlabPool {
         struct Bucket {
             size_t slab_bytes = 0;
@@ -929,10 +935,9 @@ int run_serve_daemon(const ServeConfig& sc) {
         const int bounded=std::min(cfg.max_context,need_toks);
         if(!capacity(r,bounded)){ipc.send_error(r->cmd.id,"insufficient KV capacity");release(r,false);remove(r);}
     };
-    // Classifies decoding requests, selects the DFlash-2 verify group (uniform {16,8,4} width against row_budget, or
-    // the standalone-verify 16/8 mix that lands exactly on mixed_cap rows) and optionally reserves KV capacity.
-    // Requests in `skip` already stepped this iteration.
-    auto plan_decode=[&](bool want_df,bool want_plain,bool mix_width,bool do_reserve,const std::vector<Req>& skip,bool avoid_cliff=false)->DecodePlan {
+    // Classifies decoding requests, selects the DFlash-2 verify group via plan_verify_shape (invariant: rows <= row_budget),
+    // and optionally reserves KV capacity. Requests in `skip` already stepped this iteration.
+    auto plan_decode=[&](bool want_df,bool want_plain,bool do_reserve,const std::vector<Req>& skip,bool standalone=false)->DecodePlan {
         DecodePlan dp;
         std::vector<Req> candidates; for(auto& r:active) if(r->decoding) candidates.push_back(r);
         std::vector<Req> df_eligible, plain_only;
@@ -940,7 +945,7 @@ int run_serve_daemon(const ServeConfig& sc) {
             if(r->slot<0) continue;
             if(!skip.empty() && std::find(skip.begin(),skip.end(),r)!=skip.end()) continue;
             if(int(r->committed.size())>=cfg.max_context){release(r,true);done(r,"length");remove(r);continue;}
-            const bool can_df = engine.has_dflash2() && r->draft_ready &&
+            const bool can_df = engine.has_dflash2() && row_budget >= 2 && r->draft_ready &&
                           (r->cmd.temperature <= 0.0f || (r->cmd.top_k > 0 && r->cmd.top_k <= 64)) &&
                           (r->cmd.max_tokens - r->emitted >= 2) &&
                           (cfg.max_context - int(r->committed.size()) >= 5);
@@ -950,47 +955,20 @@ int run_serve_daemon(const ServeConfig& sc) {
         std::vector<Req> df_selected;
         if(!df_eligible.empty()){
             const int N = int(df_eligible.size());
-            if(mix_width && mixed_cap>=16 && mixed_cap%8==0 && max_nd>=15 && N*16>mixed_cap && N*8<mixed_cap) {
-                // 9..15 lanes: a mix of 16- and 8-node lanes totalling exactly mixed_cap rows (one T=128 graph).
-                dp.step_nd = 15; dp.mix_cap = mixed_cap;
+            const VerifyShape shape = plan_verify_shape(N, max_nd, row_budget, mix_target, standalone);
+            dp.step_nd = shape.step_nd;
+            dp.mix_cap = shape.mix_rows;
+            if(shape.mix_rows > 0) {
                 df_selected = df_eligible;
-            } else if(mix_width && mixed_cap>=16 && mixed_cap%8==0 && max_nd>=7 && N*8>=mixed_cap) {
-                // >=16 lanes: if NVBLINK_DFLASH_MIXED_WIDTH_CAP was explicitly set, honor it as the row cap;
-                // otherwise step at width=8 up to row_budget (256 = 32x8 graphed), keeping standalone 17..19 lanes
-                // on T=128 (16x8) so we don't cross the M=128 tile cliff for 1-3 extra lanes.
-                const int width = 8;
-                dp.step_nd = 7;
-                const int cap_lanes = mixed_cap_explicit
-                    ? std::max(1, mixed_cap / width)
-                    : ((avoid_cliff && mixed_cap == 128 && N > 16 && N < 20) ? 16 : std::max(1, row_budget / width));
-                const int max_in_step = std::max(1, cap_lanes);
-                const int take = std::min(N, max_in_step);
-                const size_t start = df_rr_cursor % size_t(N);
-                for(int i=0;i<N;++i){
-                    Req& r = df_eligible[(start + size_t(i)) % size_t(N)];
-                    if(i < take) df_selected.push_back(r);
-                    else if(plain_overflow) plain_only.push_back(r);
-                }
-                if(N > max_in_step) df_rr_cursor = (start + size_t(max_in_step)) % size_t(N);
             } else {
-                // Uniform quantized draft width {16,8,4} chosen against the shared verify-row budget
-                // (or explicit mixed_cap when configured).
-                const int eff_budget = (mix_width && mixed_cap_explicit && mixed_cap > 0) ? mixed_cap : row_budget;
-                int width = (eff_budget >= 128 && max_nd >= 7) ? 8 : std::min(4, max_nd + 1);
-                for(const int cand : {16, 8, 4}){
-                    if(cand < width) break;
-                    if(cand <= max_nd + 1 && N * cand <= eff_budget){ width = cand; break; }
-                }
-                dp.step_nd = std::max(1, width - 1);
-                const int max_in_step = std::max(1, eff_budget / width);
-                const int take = std::min(N, max_in_step);
+                const int take = shape.lanes;
                 const size_t start = df_rr_cursor % size_t(N);
                 for(int i=0;i<N;++i){
                     Req& r = df_eligible[(start + size_t(i)) % size_t(N)];
                     if(i < take) df_selected.push_back(r);
                     else if(plain_overflow) plain_only.push_back(r);
                 }
-                if(N > max_in_step) df_rr_cursor = (start + size_t(max_in_step)) % size_t(N);
+                if(take < N) df_rr_cursor = (start + size_t(take)) % size_t(N);
             }
         }
         if(do_reserve){
@@ -1097,6 +1075,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                 }
             }
         }
+        if(int(vb.tokens.size()) > row_budget) throw std::logic_error("verify rows exceeded row_budget");
         return vb;
     };
     auto set_tree_request=[&](ForwardRequest& fr,const VerifyBatch& vb) {
@@ -1336,7 +1315,7 @@ int run_serve_daemon(const ServeConfig& sc) {
         if(mixed_disabled || packed_disabled || !engine.has_dflash2() || cap_budget<=kSlidingWindow) return false;
         const size_t saved_cursor=df_rr_cursor; const int saved_streak=warm_full_streak;
         auto fallback=[&]()->bool { df_rr_cursor=saved_cursor; warm_full_streak=saved_streak; return false; };
-        DecodePlan dp=plan_decode(true,false,true,false,{});
+        DecodePlan dp=plan_decode(true,false,false,{},false);
         if(dp.df_group.empty()) return fallback();
         if(ze_disabled && std::any_of(dp.df_group.begin(),dp.df_group.end(),[](const Req& r){return r->cmd.temperature>0.0f;})) return fallback();
         const int T_est=dp.mix_cap>0 ? dp.mix_cap : int(dp.df_group.size())*(dp.step_nd+1);
@@ -1516,7 +1495,7 @@ int run_serve_daemon(const ServeConfig& sc) {
         // Try one forward over prefill chunks + tree-verify rows before the separate paths.
         std::vector<Req> mixed_verified;
         if(prefill && !packed_disabled && try_mixed(mixed_verified)) {
-            DecodePlan dp=plan_decode(false,true,false,true,mixed_verified);
+            DecodePlan dp=plan_decode(false,true,true,mixed_verified,false);
             run_plain(dp.plain_group);
             continue;
         }
@@ -1586,7 +1565,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                 }
             }
         }
-        DecodePlan dp=plan_decode(true,true,true,true,{},true);
+        DecodePlan dp=plan_decode(true,true,true,{},true);
         // DFlash-2 speculative batched draft + verify (lossless greedy & stochastic!)
         if(!dp.df_group.empty()){
             VerifyBatch vb=draft_batch(dp.df_group,dp.step_nd,false,dp.mix_cap);
