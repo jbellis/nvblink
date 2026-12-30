@@ -616,6 +616,7 @@ int run_serve_daemon(const ServeConfig& sc) {
             });
         };
         op.blocks_disk_to_gpu_batch=[&](const std::vector<std::pair<int,int>>& jobs){
+            if(!x.async_disabled) throw std::logic_error("synchronous disk restore in async KV mode");
             Transfers::Sources sources;
             std::vector<std::pair<int,void*>> reads;
             for(auto [gpu,id]:jobs) {
@@ -628,6 +629,7 @@ int run_serve_daemon(const ServeConfig& sc) {
             return ok;
         };
         op.tail_disk_to_gpu=[&](int slot,int id,int partial,int n,int len){
+            if(!x.async_disabled) throw std::logic_error("synchronous disk restore in async KV mode");
             auto tail=host_pool.alloc(total_tail);
             auto part=partial>=0?host_pool.alloc(total_block):nullptr;
             bool ok=disk->read_tail(id,tail,part);
@@ -668,14 +670,15 @@ int run_serve_daemon(const ServeConfig& sc) {
         for(auto [b,p]:rr.staged) host_pool.free(const_cast<void*>(p));
         host_pool.free(rr.tail); host_pool.free(rr.part);
     };
+    auto cancel_restore=[&](RestoringReq& rr) {
+        if(rr.blocks_h) rr.blocks_h->wait();
+        if(rr.tail_h) rr.tail_h->wait();
+        if(rr.transferring) x.wait_restore_h2d(rr.job.slot);
+        free_staged(rr);
+        kv.cancel_acquire_slot(rr.job);
+    };
     auto drain_restores=[&] {
-        for(auto& rr:restoring) {
-            if(rr.blocks_h) rr.blocks_h->wait();
-            if(rr.tail_h) rr.tail_h->wait();
-            if(rr.transferring) x.wait_restore_h2d(rr.job.slot);
-            free_staged(rr);
-            kv.cancel_acquire_slot(rr.job);
-        }
+        for(auto& rr:restoring) cancel_restore(rr);
         restoring.clear();
         x.sync_xfer();
     };
@@ -692,10 +695,61 @@ int run_serve_daemon(const ServeConfig& sc) {
             auto r=std::make_shared<Request>();r->cmd=std::move(c);r->target=r->cmd.tokens;r->submitted_at=Clock::now();if(!ph.has_work){ph.has_work=true;ph.first_work=ph.last_work=Clock::now();}waiting.push_back(r);
         }
     };
-    auto capacity=[&](const Req& r,int need){while(!kv.ensure_slot_capacity(r->slot,need)){Req victim;for(auto& v:active)if(v!=r&&(!victim || (victim->decoding&&!v->decoding) || (v->decoding==victim->decoding && v->cmd.id>victim->cmd.id)))victim=v;if(!victim)return false;kv.preempt_slot_to_cpu(victim->slot,victim->committed,int(victim->committed.size()));victim->slot=-1;remove(victim);if(victim->decoding){victim->hashes.clear();victim->target=victim->committed;victim->target.push_back(victim->pending);victim->decoding=false;}victim->pos=0;victim->draft_ctx_len=0;victim->draft_valid_from=0;victim->draft_ready=false;victim->committed.clear();preempted.push_back(victim);}return true;};
+    auto capacity=[&](const Req& r,int need) {
+        while(!kv.ensure_slot_capacity(r->slot,need)) {
+            Req victim;
+            for(auto& v:active) if(v!=r&&(!victim || (victim->decoding&&!v->decoding) ||
+                    (v->decoding==victim->decoding && v->cmd.id>victim->cmd.id))) victim=v;
+            if(!victim) {
+                if(restoring.empty()) return false;
+                auto rr=std::move(restoring.back());
+                restoring.pop_back();
+                cancel_restore(rr);
+                if(rr.cancelled) done(rr.request,"cancelled");
+                else preempted.push_front(rr.request);
+                continue;
+            }
+            kv.preempt_slot_to_cpu(victim->slot,victim->committed,int(victim->committed.size()));
+            victim->slot=-1;
+            remove(victim);
+            if(victim->decoding) {
+                victim->hashes.clear();
+                victim->target=victim->committed;
+                victim->target.push_back(victim->pending);
+                victim->decoding=false;
+            }
+            victim->pos=0;
+            victim->draft_ctx_len=0;
+            victim->draft_valid_from=0;
+            victim->draft_ready=false;
+            victim->committed.clear();
+            preempted.push_back(victim);
+        }
+        return true;
+    };
     auto sample=[&](const Req& r,uint64_t pos){return ServeSampleParams{r->cmd.temperature,r->cmd.top_p,r->cmd.top_k,r->cmd.seed,pos};};
     auto emit=[&](const Req& r,int32_t token){ipc.send_tokens(r->cmd.id,{token});++r->emitted;++generated;bool stop=std::find(r->cmd.stop_token_ids.begin(),r->cmd.stop_token_ids.end(),token)!=r->cmd.stop_token_ids.end();if(stop||r->emitted>=r->cmd.max_tokens || int(r->committed.size())>=cfg.max_context){release(r,true);done(r,stop?"stop":"length");remove(r);return;}r->pending=token;r->decoding=true;};
     auto mark_returning_warm=[&](const Req& r){ if(r->pos>0 && r->pos>find_system_checkpoint_pos(r->target)) r->is_returning_warm=true; };
+    auto try_upgrade_empty_slot=[&](const Req& r) {
+        if(r->pos!=0 || r->prefill_reported) return;
+        // Keep hot GPU/CPU Turn-0 upgrades synchronous. Skip disk and in-flight
+        // matches in async mode so lazy upgrades never block on disk restores.
+        if(!x.async_disabled) {
+            if(r->hashes.empty()) kv.compute_prefix_hashes(r->target,r->hashes);
+            int match=kv.peek_match_length_hashed(r->target,r->hashes);
+            if(!match || kv.is_prefix_restoring(r->target,r->hashes) ||
+               kv.prefix_needs_disk(r->target,r->hashes,match)) return;
+        }
+        auto up=kv.upgrade_empty_slot_prefix(r->slot,r->target,std::min(int(r->target.size()),sc.prefill_chunk));
+        if(up.ok && up.matched_tokens>0) {
+            r->slot=up.slot; r->pos=up.matched_tokens;
+            if(engine.has_dflash2()) { engine.dflash2_set_ctx_len(r->slot,r->pos); r->draft_ctx_len=r->pos; r->draft_valid_from=std::max(0,r->pos-kSlidingWindow); }
+            r->cached=r->pos; r->committed.assign(r->target.begin(),r->target.begin()+r->pos);
+            if(r->sys_ckpt_pos<=r->pos) r->sys_ckpt_pos=0;
+            if(ckpt_interval>=64) r->next_interval_ckpt=r->pos/ckpt_interval < (2147483647/ckpt_interval)-1 ? (r->pos/ckpt_interval+1)*ckpt_interval : 0;
+            mark_returning_warm(r);
+        } else if(up.ok) r->slot=up.slot;
+    };
     const int watermark=std::max(1,int(int64_t(cfg.num_gpu_blocks)*92/100));
     int head_skips=0;
     int warm_full_streak=0;
@@ -767,17 +821,7 @@ int run_serve_daemon(const ServeConfig& sc) {
         std::vector<Pick> picked;
         if(pre_cands.empty()) return picked;
         for(size_t i=0;i<pre_cands.size() && i<kMaxChunkSegs;++i) {
-            const auto& r=pre_cands[i];
-            if(r->pos!=0 || r->prefill_reported) continue;
-            auto up=kv.upgrade_empty_slot_prefix(r->slot,r->target,std::min(int(r->target.size()),sc.prefill_chunk));
-            if(up.ok && up.matched_tokens>0) {
-                r->slot=up.slot; r->pos=up.matched_tokens;
-                if(engine.has_dflash2()) { engine.dflash2_set_ctx_len(r->slot,r->pos); r->draft_ctx_len=r->pos; r->draft_valid_from=std::max(0,r->pos-kSlidingWindow); }
-                r->cached=r->pos; r->committed.assign(r->target.begin(),r->target.begin()+r->pos);
-                if(r->sys_ckpt_pos<=r->pos) r->sys_ckpt_pos=0;
-                if(ckpt_interval>=64) r->next_interval_ckpt=r->pos/ckpt_interval < (2147483647/ckpt_interval)-1 ? (r->pos/ckpt_interval+1)*ckpt_interval : 0;
-                mark_returning_warm(r);
-            } else if(up.ok) r->slot=up.slot;
+            try_upgrade_empty_slot(pre_cands[i]);
         }
         Req head=pre_cands.front();
         if(head->sys_ckpt_pos>0 && (head->sys_ckpt_pos<=head->pos || head->sys_ckpt_pos>=int(head->target.size()) || kv.has_checkpoint_prefix(head->target,head->sys_ckpt_pos))) head->sys_ckpt_pos=0;
@@ -1369,13 +1413,16 @@ int run_serve_daemon(const ServeConfig& sc) {
             } else {
                 auto res=kv.finish_acquire_slot(rr.job,blocks_ok,tail_ok);
                 if(res.ok) activate(r,res);
+                else if(!active.empty()||restoring.size()>1) preempted.push_front(r);
                 else ipc.send_error(r->cmd.id,"insufficient KV capacity");
             }
             it=restoring.erase(it);
         }
     };
+    bool stalled=false;
     while(!shutdown && !stop_requested) {
-        handle(active.empty() && waiting.empty() && preempted.empty());
+        handle(active.empty() && ((waiting.empty() && preempted.empty()) || stalled));
+        stalled=false;
         if(shutdown||stop_requested)break;
         poll_restores();
         int projected=0, inflight_disk=0;
@@ -1435,6 +1482,10 @@ int run_serve_daemon(const ServeConfig& sc) {
             if(rr.blocks_h||rr.tail_h) ++inflight_disk;
             else start_h2d(rr);
         }
+        if(active.empty()) {
+            stalled=!restoring.empty();
+            continue;
+        }
         Req prefill; for(auto& r:active)if(!r->decoding){prefill=r;break;}
         // Try one forward over prefill chunks + tree-verify rows before the separate paths.
         std::vector<Req> mixed_verified;
@@ -1462,16 +1513,7 @@ int run_serve_daemon(const ServeConfig& sc) {
             }
         }
         if(prefill && packed_disabled) {
-            if(prefill->pos==0 && !prefill->prefill_reported) {
-                auto up=kv.upgrade_empty_slot_prefix(prefill->slot,prefill->target,std::min(int(prefill->target.size()),sc.prefill_chunk));
-                if(up.ok && up.matched_tokens>0) {
-                    prefill->slot=up.slot; prefill->pos=up.matched_tokens;
-                    if(engine.has_dflash2()) { engine.dflash2_set_ctx_len(prefill->slot,prefill->pos); prefill->draft_ctx_len=prefill->pos; prefill->draft_valid_from=std::max(0,prefill->pos-kSlidingWindow); }
-                    prefill->cached=prefill->pos; prefill->committed.assign(prefill->target.begin(),prefill->target.begin()+prefill->pos);
-                    if(prefill->sys_ckpt_pos<=prefill->pos) prefill->sys_ckpt_pos=0;
-                    if(ckpt_interval>=64) prefill->next_interval_ckpt=prefill->pos/ckpt_interval < (2147483647/ckpt_interval)-1 ? (prefill->pos/ckpt_interval+1)*ckpt_interval : 0;
-                } else if(up.ok) prefill->slot=up.slot;
-            }
+            try_upgrade_empty_slot(prefill);
             if(prefill->sys_ckpt_pos>0 && (prefill->sys_ckpt_pos<=prefill->pos || prefill->sys_ckpt_pos>=int(prefill->target.size()) || kv.has_checkpoint_prefix(prefill->target,prefill->sys_ckpt_pos))) prefill->sys_ckpt_pos=0;
             while(ckpt_interval>=64 && prefill->next_interval_ckpt>0 && prefill->next_interval_ckpt<int(prefill->target.size()) && (prefill->next_interval_ckpt<=prefill->pos || kv.has_checkpoint_prefix(prefill->target,prefill->next_interval_ckpt))) {
                 if(prefill->next_interval_ckpt>2147483647-ckpt_interval) prefill->next_interval_ckpt=0; else prefill->next_interval_ckpt+=ckpt_interval;

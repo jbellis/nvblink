@@ -123,15 +123,52 @@ void disk_idle_failure() {
  }
  assert(disk.allocs==disk.frees); assert(disk.host_allocs==disk.host_frees);
 }
-void disk_shared_prefix_cold_oom() {
+void guarded_upgrade_and_restore_cancel() {
+ Fake f(4,3); FakeDisk disk(f); auto c=config(4,3,0,0);
+ c.max_disk_blocks=4; c.max_disk_tail_slots=2;
+ auto ops=disk.ops();
+ ops.blocks_disk_to_gpu_batch=[](const auto&){ assert(false); return false; };
+ ops.tail_disk_to_gpu=[](int,int,int,int,int){ assert(false); return false; };
+ KvPrefixCacheManager cache(c,ops);
+ std::vector<int32_t> t(128,7), other(64,9);
+ std::vector<uint64_t> hashes; cache.compute_prefix_hashes(t,hashes);
+ auto empty=cache.acquire_slot_for_prompt(t,32); assert(empty.ok);
+ auto source=cache.acquire_slot_for_prompt(t,64); assert(source.ok);
+ f.write(source.slot,t,0,64);
+ assert(cache.preempt_slot_to_cpu(source.slot,t,64));
+ // Evict just one of the two global blocks.
+ auto pressure=cache.acquire_slot_for_prompt(other,64); assert(pressure.ok);
+ cache.release_slot(pressure.slot,other,0,false);
+ auto can_upgrade=[&] {
+  int match=cache.peek_match_length_hashed(t,hashes);
+  return match&&!cache.is_prefix_restoring(t,hashes)&&!cache.prefix_needs_disk(t,hashes,match);
+ };
+ assert(cache.peek_match_length_hashed(t,hashes)==64&&!cache.is_prefix_restoring(t,hashes));
+ assert(!can_upgrade());
+ auto begin=cache.begin_acquire_slot_for_prompt_hashed(t,hashes,64);
+ assert(begin.needs_async_restore&&begin.job.pinned_gpu_nodes.size()==1&&begin.job.disk_blocks.size()==1);
+ assert(cache.is_prefix_restoring(t,hashes)&&!can_upgrade());
+ assert(!cache.ensure_slot_capacity(empty.slot,128));
+ cache.cancel_acquire_slot(begin.job);
+ assert(!cache.is_prefix_restoring(t,hashes)&&cache.ensure_slot_capacity(empty.slot,128));
+ cache.release_slot(empty.slot,t,0,false);
+}
+void disk_shared_prefix_cold_oom(bool split) {
  Fake f(4,2); FakeDisk disk(f); auto c=config(4,2,0,0); c.max_disk_blocks=4; c.max_disk_tail_slots=2;
  {
   KvPrefixCacheManager cache(c,disk.ops()); std::vector<int32_t> t(97,19);
   auto a=cache.acquire_slot_for_prompt(t,96); assert(a.ok); f.write(a.slot,t,0,96); assert(cache.preempt_slot_to_cpu(a.slot,t,96));
   auto b=cache.acquire_slot_for_prompt(t,96); assert(b.ok&&b.matched_tokens==96); assert(cache.stats().gpu_blocks_active==3);
-  disk.fail_tail=true;
-  auto fail=cache.acquire_slot_for_prompt(t,96);
-  assert(!fail.ok);
+  if(split) {
+   std::vector<uint64_t> hashes; cache.compute_prefix_hashes(t,hashes);
+   auto begin=cache.begin_acquire_slot_for_prompt_hashed(t,hashes,96);
+   assert(begin.needs_async_restore&&begin.job.pinned_gpu_nodes.size()==3);
+   assert(!cache.finish_acquire_slot(begin.job,false,true).ok);
+   assert(!cache.is_prefix_restoring(t,hashes)&&cache.peek_match_length(t)==0);
+  } else {
+   disk.fail_tail=true;
+   assert(!cache.acquire_slot_for_prompt(t,96).ok);
+  }
   auto st=cache.stats(); assert(st.active_slots==1&&st.gpu_blocks_active==3&&st.gpu_blocks_free==1);
   cache.release_slot(b.slot,t,96,false);
   auto retry=cache.acquire_slot_for_prompt(t,96); assert(retry.ok&&retry.matched_tokens==0);
@@ -348,11 +385,12 @@ void hold_priority(bool expire) {
  assert(cache.peek_match_length(b)==(expire?64:0));
 }
 int main() {
+ guarded_upgrade_and_restore_cancel();
  for(bool disk:{true,false}) for(bool success:{true,false}) for(bool idle:{true,false}) split_restore(disk,success,idle);
  overlapping_commit(true); overlapping_commit(false);
  block_priority(); hold_priority(true); hold_priority(false);
  intermediate_and_upgrade(); intermediate_keeps_matched_checkpoint_hot(); intermediate_preserves_lineage();
- superseded_tail_eviction(); superseded_disk_tail_eviction(); disk_pressure(); disk_commit(); disk_idle_failure(); disk_shared_prefix_cold_oom(); disk_shared_restore_failure(false); disk_shared_restore_failure(true); disk_tail_cascade(); disk_randomized();
+ superseded_tail_eviction(); superseded_disk_tail_eviction(); disk_pressure(); disk_commit(); disk_idle_failure(); disk_shared_prefix_cold_oom(false); disk_shared_prefix_cold_oom(true); disk_shared_restore_failure(false); disk_shared_restore_failure(true); disk_tail_cascade(); disk_randomized();
  disk_roundtrip(0,0,false,false); disk_roundtrip(1,1,false,false); disk_roundtrip(0,0,true,false); disk_roundtrip(0,0,false,true);
  Fake f(128,4); KvPrefixCacheManager m(config(128,4,256,16),f.ops()); std::vector<int32_t> a(550); for(int i=0;i<550;++i) a[i]=i+100;
  auto r=m.acquire_slot_for_prompt(a,550); assert(r.ok&&!r.matched_tokens); f.write(r.slot,a,0,500); m.save_prefill_checkpoint(r.slot,{a.begin(),a.begin()+500}); f.write(r.slot,a,500,550); m.release_slot(r.slot,a,550,true);
