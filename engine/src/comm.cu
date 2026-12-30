@@ -183,7 +183,7 @@ bool DualGpuComm::p7_region(int n, P7Region& region) const {
         region = found->second;
         return true;
     }
-    size_t bytes = align_up(size_t((n + 6) / 7) * sizeof(ulonglong2), 256);
+    size_t bytes = align_up(size_t((n + 2) / 3) * sizeof(uint64_t), 256);
     if (p7_regions.size() >= kP7MaxSizes || 4 * bytes > kP7Bytes - p7_used) return false;
     region = {p7_used, bytes, int(p7_regions.size()) * kP7MaxBlocks};
     p7_regions.emplace(n, region);
@@ -193,60 +193,57 @@ bool DualGpuComm::p7_region(int n, P7Region& region) const {
 
 namespace {
 
-__device__ __forceinline__ ulonglong2 p7_load(const ulonglong2* addr) {
-    ulonglong2 v;
-    asm volatile("{ .reg .b128 word; ld.relaxed.sys.global.b128 word, [%2]; mov.b128 {%0,%1}, word; }"
-                 : "=l"(v.x), "=l"(v.y) : "l"(addr) : "memory");
+// Aligned 64-bit system-scope accesses are single-copy atomic (PTX ISA memory consistency model;
+// x86-64/PCIe). Nothing here assumes wider atomicity.
+__device__ __forceinline__ uint64_t p7_load64(const uint64_t* addr) {
+    unsigned long long v;
+    asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(addr) : "memory");
     return v;
 }
 
-__device__ __forceinline__ void p7_store(ulonglong2* addr, ulonglong2 v) {
-    asm volatile("{ .reg .b128 word; mov.b128 word, {%0,%1}; st.relaxed.sys.global.b128 [%2], word; }"
-                 :: "l"(v.x), "l"(v.y), "l"(addr) : "memory");
+__device__ __forceinline__ void p7_store64(uint64_t* addr, uint64_t v) {
+    asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(addr), "l"((unsigned long long)v) : "memory");
 }
 
-// One 128-bit system-scope transaction carries payload and tag. The two
-// ranks must enqueue collectives in the same order on their respective
-// streams. Alternating slots keep the previous generation readable until
-// both ranks have observed it, including across 16-bit tag wraparound.
-template<int F, int W>
+// Every aligned 64-bit word carries 3 BF16 payload elements (bits 0..47) and its own 16-bit
+// generation tag (bits 48..63), so a reader validates each word independently. Adjacent threads
+// access adjacent words (a warp covers 256 contiguous bytes). The two ranks must enqueue
+// collectives in the same order on their respective streams. Alternating slots keep the previous
+// generation readable until both ranks have observed it, including across 16-bit tag wraparound.
+template<int W>
 __global__ void hostp7_bf16_kernel(const __nv_bfloat16* d, __nv_bfloat16* out, int n,
-                                  ulonglong2* slots, int stride, unsigned* seq, int rank) {
-    constexpr int LO = 5 - F, E = LO + 3;
+                                  uint64_t* slots, int stride, unsigned* seq, int rank) {
+    constexpr int E = 3;
     constexpr uint64_t Mask = 0xffff000000000000ull;
     __shared__ unsigned my;
     if (!threadIdx.x) my = ++seq[blockIdx.x];
     __syncthreads();
-    uint64_t fl = uint64_t(my & 0xffffu) << 48;
-    auto* mine = slots + ((my & 1) * 2 + rank) * stride;
-    auto* peer = slots + ((my & 1) * 2 + 1 - rank) * stride;
+    const uint64_t fl = uint64_t(my & 0xffffu) << 48;
+    auto* mine = slots + size_t((my & 1) * 2 + rank) * stride;
+    auto* peer = slots + size_t((my & 1) * 2 + 1 - rank) * stride;
     int tid = blockIdx.x * blockDim.x + threadIdx.x, threads = gridDim.x * blockDim.x;
     int K = (n + E * threads - 1) / (E * threads);
     for (int k = 0; k < K + W; ++k) {
         int iw = tid + k * threads, ir = iw - W * threads;
         int e = ir * E;
         bool read = k >= W && e < n;
-        ulonglong2 v{};
-        if (read) v = p7_load(peer + ir);
+        uint64_t v = 0;
+        if (read) v = p7_load64(peer + ir);
         if (k < K && iw * E < n) {
-            ulonglong2 packed = make_ulonglong2(F == 2 ? fl : 0, fl);
+            uint64_t w = fl;
 #pragma unroll
-            for (int j = 0; j < E; ++j) {
-                int off = iw * E + j;
-                uint64_t bits = off < n ? __bfloat16_as_ushort(d[off]) : 0;
-                if (j < LO) packed.x |= bits << (16 * j);
-                else packed.y |= bits << (16 * (j - LO));
+            for (int j = 0; j < 3; ++j) {
+                int o = iw * E + j;
+                w |= uint64_t(o < n ? __bfloat16_as_ushort(d[o]) : 0) << (16 * j);
             }
-            p7_store(mine + iw, packed);
+            p7_store64(mine + iw, w);
         }
         if (read) {
-            while ((v.y & Mask) != fl || (F == 2 && (v.x & Mask) != fl))
-                v = p7_load(peer + ir);
+            while ((v & Mask) != fl) v = p7_load64(peer + ir);
 #pragma unroll
-            for (int j = 0; j < E; ++j) {
+            for (int j = 0; j < 3; ++j) {
                 if (e + j < n) {
-                    unsigned short bits = j < LO ? v.x >> (16 * j) : v.y >> (16 * (j - LO));
-                    auto p = __ushort_as_bfloat16(bits);
+                    auto p = __ushort_as_bfloat16((unsigned short)(v >> (16 * j)));
                     out[e + j] = __float2bfloat16_rn(__bfloat162float(d[e + j]) + __bfloat162float(p));
                 }
             }
@@ -529,9 +526,9 @@ void launch_allreduce_bf16_2gpu(
     DualGpuComm::P7Region region;
     if (!comm.p2p_enabled && comm.p7_enabled && num_elems <= DualGpuComm::kP7MaxElems &&
         comm.p7_region(num_elems, region)) {
-        auto* slots = reinterpret_cast<ulonglong2*>(comm.p7_mapped[rank] + region.offset);
-        hostp7_bf16_kernel<1, 2><<<12, 256, 0, stream>>>(
-            local_in, out, num_elems, slots, int(region.slot_bytes / sizeof(ulonglong2)),
+        auto* slots = reinterpret_cast<uint64_t*>(comm.p7_mapped[rank] + region.offset);
+        hostp7_bf16_kernel<4><<<12, 256, 0, stream>>>(
+            local_in, out, num_elems, slots, int(region.slot_bytes / sizeof(uint64_t)),
             comm.p7_seq[rank] + region.seq_idx, rank);
         CUDA_CHECK(cudaGetLastError());
         return;
