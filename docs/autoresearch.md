@@ -346,6 +346,30 @@ Preceded by a 30s `inter12` thermal pre-warmup so all 6 interleaved cold-server 
 
 ---
 
+## Async KV Transfers, Chunked Pinned Slabs & Tiered Eviction (`async-kv-cache`, 2026-12-30)
+
+Eliminated synchronous worker stalls during prefix-cache offload/restore, fixed the 144-block pinned-slab allocation cliff under VRAM spill, and replaced flat LRU eviction with a 4-tier eviction hierarchy (`dead → superseded → active → shared_prefix`) plus a 30s tool-call tail hold:
+
+1. **Dedicated `xfer_stream` + non-blocking `restoring` request pipeline (`server.cpp`, `disk_kv.{hpp,cpp}`, `kv_cache.{hpp,cpp}`)**: Split `KvPrefixCacheManager::begin_acquire_slot_for_prompt_hashed` / `finish_acquire_slot` / `cancel_acquire_slot` and added `DiskKvStore::read_blocks_batch_async` / `read_tail_async` (with queued write-promotion ahead of waiting reads to prevent thread-pool starvation). H2D block/tail restores and HBM-staged D2H offloads (64-event ring + double-buffered HBM tail staging + `TransferGuard`) overlap with `compute_stream` prefill/verify. `NVBLINK_DISABLE_ASYNC_KV=1` keeps the synchronous path as a diagnostic fallback.
+2. **Chunked 64 MiB `PinnedSlabPool` growth & pooled Optane staging (`server.cpp`)**: Grows block pinned slabs on demand in 64 MiB chunks (up to `max_cpu_blocks + 4096`) instead of falling back to per-block `cudaHostAlloc`/`cudaFreeHost` after ~144 blocks, and routes Optane block/tail restores through pooled pinned staging + batched H2D.
+3. **Raw-DMA DFlash-2 draft ring & zero-sync `set_block_table` (`server.cpp`)**: Uses `draft_slot_bytes` directly for DFlash-2 local ring copies (eliminating the `launch_copy_ring_tail_f16` pack/unpack kernel on `stage[r]`) and removes the redundant `x.sync()` from `op.set_block_table`.
+4. **Tiered O(1) eviction, dead-block fast-drop, `shared_prefix` block protection & tool-call tail hold (`kv_cache.{hpp,cpp}`)**: Protects `shared_prefix` global blocks from eviction, drops unreferenced GPU blocks (`live_cps == 0`) directly without copying to CPU/disk, tracks lineage-superseded blocks for priority eviction, and holds recently released tool-call tails for `NVBLINK_KV_TOOL_HOLD_MS` (default `30000` ms) before tail eviction.
+
+### 4-Tier Paired Benchmark Results (1× RTX PRO 5000 Blackwell, `master @ 2475921` vs `async-kv-cache`)
+
+All runs passed with `0` failed requests and `100.0%` valid tool calls (`--verify-ref` `prompts=4 failures=0 min_prefix=32 mean_prefix=32.0` both default and with `NVBLINK_DISABLE_ASYNC_KV=1`; 29K needle `11,709 tok/s` prefill, `312.8 tok/s` decode, `3/3` needles; all 4 C++ unit test binaries + 10/10 pytest passing):
+
+| Tier & Workload (1× B5000) | `master @ 2475921` | `async-kv-cache` | Delta |
+|---|---|---|---|
+| **Normal `sat45`** (`65,536` GPU blocks, ABBA 2-run mean) | `75.22 t/m` (`107.69s`), `d2h=0.38s`, `h2d=0.19s`, warm `p90/p95/max = 4.74 / 5.84 / 27.49s` | **`75.43 t/m`** (`107.39s`), **`d2h=0.01s`, `h2d=0.00s`**, warm **`p90/p95/max = 4.10 / 4.57 / 8.61s`** | **+0.3% t/m**, **3.2× lower warm max**, `-0.56s` xfer stall |
+| **Normal `inter12`** (`65,536` GPU blocks, ABBA 2-run mean) | `65.96 t/m` (`32.75s`), `d2h=0.07s`, `h2d=0.05s` | `65.62 t/m` (`32.92s`), **`d2h=0.00s`, `h2d=0.00s`** | parity (`-0.5%` noise), `0.00s` xfer stall |
+| **CPU-Spill `sat45`** (`--gpu-mem-util 0.15`, `18,094` GPU blocks, `5K–17K` CPU block restores) | `68.94 t/m` (`65.35 / 72.53`), `alloc=16.18 / 3.66s`, `ITL mx=315 / 121ms`, warm `p90=19.8 / 14.8s` | **`74.79 t/m`** (`74.80 / 74.77`), **`alloc=0.60 / 0.61s`**, **`ITL mx=119ms`**, warm **`p90=10.23s`** | **+8.5% mean (+14.5% vs t1)**, **99.2% of unconstrained VRAM**, **27× lower alloc stall** |
+| **Optane-Spill `inter12`** (`--gpu-mem-util 0.045 --host-ram-gb 0.4`, `/mnt/optane/kv`, `6.4K–9.2K` disk blocks + `34–35` disk tails) | `52.98 t/m` (`51.30 / 54.66`, `42.11 / 39.52s`), `alloc+free=6.67 / 5.54s`, warm `p90/p95=5.32 / 7.07s` | **`59.15 t/m`** (`59.15 / 59.14`, **`36.52s`**), **`alloc+free=0.72 / 0.81s`**, warm **`p90/p95=3.70 / 4.37s`** | **+11.6% t/m**, **8× lower alloc+free**, **-38% warm p95** |
+| **Optane-Spill `sat45`** (`--gpu-mem-util 0.15 --host-ram-gb 1.5`, `/mnt/optane/kv`, matched `>2K` disk-block spill) | `67.50 t/m` (`119.99s`, `3,265` disk blks), `alloc+free=14.94s`, warm `p90/p95=18.52 / 29.27s` | **`69.42 t/m`** (`116.68s`, `5,542` disk blks), **`alloc+free=1.24s`**, warm **`p90/p95=15.76 / 22.72s`** | **+2.8% t/m** (+70% more disk reads), **12× lower alloc+free**, **-22% warm p95** |
+| **Eviction-Stress `sat45`** (`--gpu-mem-util 0.15 --host-ram-gb 3.0`, no disk) | `29.32 t/m` (`276.30s`), cache hit `9.3% / 10.3%` T2+, warm `p50/p90=58.06 / 91.58s`, `alloc+free=4.75s` | **`34.17 t/m`** (`237.04s`), cache hit **`21.6% / 28.2%` T2+**, warm **`p50/p90=38.11 / 77.31s`**, **`alloc+free=0.29s`** | **+16.5% t/m (`-39.3s`)**, **2.74× higher T2+ cache hit**, **-34% warm p50** |
+
+---
+
 ## Permanent Multi-GPU Topology Comparison (`6896c92` / `campaign6`)
 
 Apples-to-apples comparison on the exact same 45-agent × 3-turn = 135-turn mixed TB2.1 workload (all runs: `0` failed requests, `100.0%` valid tool calls, `0` CPU/disk block restores):
