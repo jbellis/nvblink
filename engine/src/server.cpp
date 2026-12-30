@@ -580,10 +580,15 @@ int run_serve_daemon(const ServeConfig& sc) {
 
     // ---- Decode planning --------------------------------------------------------------------------------
     struct DecodePlan { std::vector<Req> df_group, plain_group; int step_nd=1; int mix_cap=0; };
+    auto reserve_decode=[&](const Req& r,int need_toks){
+        if(r->slot<0 || !r->decoding) return; // preempted by an earlier reservation
+        const int bounded=std::min(cfg.max_context,need_toks);
+        if(!capacity(r,bounded)){ipc.send_error(r->cmd.id,"insufficient KV capacity");release(r,false);remove(r);}
+    };
     // Classifies decoding requests, selects the DFlash-2 verify group (uniform {16,8,4} width against row_budget, or
-    // the standalone-verify 16/8 mix that lands exactly on mixed_cap rows) and reserves KV capacity.
+    // the standalone-verify 16/8 mix that lands exactly on mixed_cap rows) and optionally reserves KV capacity.
     // Requests in `skip` already stepped this iteration.
-    auto plan_decode=[&](bool want_df,bool want_plain,bool mix_width,const std::vector<Req>& skip)->DecodePlan {
+    auto plan_decode=[&](bool want_df,bool want_plain,bool mix_width,bool do_reserve,const std::vector<Req>& skip)->DecodePlan {
         DecodePlan dp;
         std::vector<Req> candidates; for(auto& r:active) if(r->decoding) candidates.push_back(r);
         std::vector<Req> df_eligible, plain_only;
@@ -637,13 +642,10 @@ int run_serve_daemon(const ServeConfig& sc) {
                 if(N > max_in_step) df_rr_cursor = (start + size_t(max_in_step)) % size_t(N);
             }
         }
-        auto reserve=[&](const Req& r,int need_toks)->bool{
-            if(r->slot<0 || !r->decoding) return true; // preempted by an earlier reservation
-            if(!capacity(r, need_toks)){ipc.send_error(r->cmd.id,"insufficient KV capacity");release(r,false);remove(r);return false;}
-            return true;
-        };
-        for(auto& r:df_selected) reserve(r, int(r->committed.size()) + dp.step_nd + 2);
-        if(want_plain) for(auto& r:plain_only) reserve(r, int(r->committed.size()) + 1);
+        if(do_reserve){
+            for(auto& r:df_selected) reserve_decode(r, int(r->committed.size()) + dp.step_nd + 2);
+            if(want_plain) for(auto& r:plain_only) reserve_decode(r, int(r->committed.size()) + 1);
+        }
         // Capacity allocation for a later request can preempt an earlier candidate.
         for(auto& r:df_selected) if(r->slot>=0 && r->decoding) dp.df_group.push_back(r);
         if(want_plain) for(auto& r:plain_only) if(r->slot>=0 && r->decoding) dp.plain_group.push_back(r);
@@ -696,12 +698,15 @@ int run_serve_daemon(const ServeConfig& sc) {
         if(mix_cap > 0 && N*8 <= mix_cap && N*16 > mix_cap) {
             const int n_16 = std::min(N, (mix_cap - N*8) / 8);
             // Rank lanes by the expected number of extra accepted tokens that nodes [8,16) would add.
+            // Only ZE trees (whose target draw is independent of the draft tree) and deterministic greedy chains
+            // may rank on draft outputs; non-ZE stochastic chains truncate independent of sampled draft tokens
+            // so the Leviathan acceptance/residual distribution stays exact.
             std::vector<std::pair<float,int>> value(N);
             for(int b=0;b<N;++b){
                 const auto& dr = vb.drafts[b];
                 float v = 0.0f;
                 if(dr.is_tree){ for(int k=8;k<dr.num_nodes;++k) v += std::exp(dr.node_logp[k]); }
-                else { for(int k=7;k<dr.n_draft;++k) v += dr.q_probs[k]; }
+                else if(group[b]->cmd.temperature <= 0.0f){ v = float(std::max(0, dr.n_draft - 7)); }
                 value[b] = {v, b};
             }
             std::stable_sort(value.begin(), value.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
@@ -977,18 +982,21 @@ int run_serve_daemon(const ServeConfig& sc) {
     // stream: T_pre + T_dec <= prefill_chunk, so a full chunk lands on exactly M = prefill_chunk. Returns false (with
     // all planning side effects that matter undone) when it cannot run; the caller then runs the separate paths.
     auto try_mixed=[&](std::vector<Req>& verified)->bool {
-        if(mixed_disabled || packed_disabled || !engine.has_dflash2()) return false;
+        if(mixed_disabled || packed_disabled || !engine.has_dflash2() || cap_budget<=kSlidingWindow) return false;
         const size_t saved_cursor=df_rr_cursor; const int saved_streak=warm_full_streak;
         auto fallback=[&]()->bool { df_rr_cursor=saved_cursor; warm_full_streak=saved_streak; return false; };
-        DecodePlan dp=plan_decode(true,false,false,{});
+        DecodePlan dp=plan_decode(true,false,false,false,{});
         if(dp.df_group.empty()) return fallback();
         if(ze_disabled && std::any_of(dp.df_group.begin(),dp.df_group.end(),[](const Req& r){return r->cmd.temperature>0.0f;})) return fallback();
         const int T_est=int(dp.df_group.size())*(dp.step_nd+1);
         // The prefill half keeps enough capture rows for a full draft window.
         if(T_est>=sc.prefill_chunk || cap_budget-T_est<kSlidingWindow) return fallback();
         std::vector<Pick> picked=plan_prefill(sc.prefill_chunk-T_est,cap_budget-T_est,true);
-        // Prefill capacity allocation can preempt a verify request.
+        if(picked.empty()) return fallback();
+        // Reserve decode KV only once both halves are feasible; filter out anything preempted by either side.
+        for(auto& r:dp.df_group) reserve_decode(r, int(r->committed.size()) + dp.step_nd + 2);
         dp.df_group.erase(std::remove_if(dp.df_group.begin(),dp.df_group.end(),[](const Req& r){return r->slot<0 || !r->decoding;}),dp.df_group.end());
+        picked.erase(std::remove_if(picked.begin(),picked.end(),[](const Pick& p){return p.r->slot<0 || p.r->decoding;}),picked.end());
         if(picked.empty() || dp.df_group.empty()) return fallback();
 
         VerifyBatch vb=draft_batch(dp.df_group,dp.step_nd,true,0);
@@ -1066,7 +1074,7 @@ int run_serve_daemon(const ServeConfig& sc) {
         // Try one forward over prefill chunks + tree-verify rows before the separate paths.
         std::vector<Req> mixed_verified;
         if(prefill && !packed_disabled && try_mixed(mixed_verified)) {
-            DecodePlan dp=plan_decode(false,true,false,mixed_verified);
+            DecodePlan dp=plan_decode(false,true,false,true,mixed_verified);
             run_plain(dp.plain_group);
             continue;
         }
@@ -1145,7 +1153,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                 }
             }
         }
-        DecodePlan dp=plan_decode(true,true,true,{});
+        DecodePlan dp=plan_decode(true,true,true,true,{});
         // DFlash-2 speculative batched draft + verify (lossless greedy & stochastic!)
         if(!dp.df_group.empty()){
             VerifyBatch vb=draft_batch(dp.df_group,dp.step_nd,false,dp.mix_cap);
