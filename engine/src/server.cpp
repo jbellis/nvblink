@@ -39,6 +39,61 @@ size_t capacity_bytes(float gb) {
         throw std::invalid_argument("invalid KV capacity");
     return static_cast<size_t>(double(gb)*1073741824.0);
 }
+struct D2hEvent {
+    std::vector<int> devices;
+    std::vector<cudaEvent_t> ev;
+    ~D2hEvent() {
+        for(size_t r=0;r<ev.size();++r) if(ev[r]) {
+            cudaSetDevice(devices[r]);
+            cudaEventDestroy(ev[r]);
+        }
+    }
+    void wait() const {
+        for(size_t r=0;r<ev.size();++r) {
+            CUDA_CHECK(cudaSetDevice(devices[r]));
+            auto status=cudaEventQuery(ev[r]);
+            if(status==cudaErrorNotReady) CUDA_CHECK(cudaEventSynchronize(ev[r]));
+            else CUDA_CHECK(status);
+        }
+    }
+};
+struct D2hPool : std::enable_shared_from_this<D2hPool> {
+    std::mutex mu;
+    std::vector<std::unique_ptr<D2hEvent>> free_list;
+    bool shutting_down=false;
+    std::shared_ptr<D2hEvent> acquire(GlimmerEngine& engine) {
+        std::unique_ptr<D2hEvent> item;
+        {
+            std::lock_guard lock(mu);
+            if(!free_list.empty()) {
+                item=std::move(free_list.back());
+                free_list.pop_back();
+            }
+        }
+        if(!item) {
+            item=std::make_unique<D2hEvent>();
+            item->ev.resize(engine.tp_size());
+            for(int r=0;r<engine.tp_size();++r) {
+                item->devices.push_back(engine.worker(r).device_id);
+                CUDA_CHECK(cudaSetDevice(item->devices.back()));
+                CUDA_CHECK(cudaEventCreateWithFlags(&item->ev[r],cudaEventDisableTiming));
+            }
+        }
+        return {item.release(),[pool=shared_from_this()](D2hEvent* p) {
+            std::unique_ptr<D2hEvent> owned(p);
+            std::lock_guard lock(pool->mu);
+            if(!pool->shutting_down) {
+                try { pool->free_list.push_back(std::move(owned)); }
+                catch(const std::bad_alloc&) {} // Destroy the event if recycling fails.
+            }
+        }};
+    }
+    void shutdown() {
+        std::lock_guard lock(mu);
+        shutting_down=true;
+        free_list.clear();
+    }
+};
 struct Transfers {
     GlimmerEngine& engine;
     int tp;
@@ -48,7 +103,7 @@ struct Transfers {
     bool async_disabled=std::getenv("NVBLINK_DISABLE_ASYNC_KV")&&std::string(std::getenv("NVBLINK_DISABLE_ASYNC_KV"))=="1";
     struct Rank {
         cudaStream_t xfer_stream{};
-        cudaEvent_t compute_ev{}, ev_ring[64]{}, tail_stage_free[2]{}, block_stage_free{};
+        cudaEvent_t compute_ev{}, tail_stage_free[2]{}, block_stage_free{};
         std::vector<cudaEvent_t> restore_ev;
         char *tail_stage[2]{}, *block_stage=nullptr;
         bool tail_stage_busy[2]{}, block_stage_busy=false;
@@ -56,9 +111,9 @@ struct Transfers {
     std::vector<Rank> ranks;
     int num_tail_stages=1, tail_stage_cursor=0;
     size_t block_stage_cap;
-    uint64_t next_seq=1,completed_seq=0;
+    std::shared_ptr<D2hPool> pool=std::make_shared<D2hPool>();
     std::mutex mu;
-    std::unordered_map<const void*,uint64_t> pending_d2h;
+    std::unordered_map<const void*,std::shared_ptr<D2hEvent>> pending_d2h;
     Transfers(GlimmerEngine& e) : engine(e), tp(e.tp_size()), fp8(e.use_fp8_kv()), bb(e.global_block_bytes_active()), tb_target(fp8 ? e.local_slot_bytes_active() : local_tail_elements(kSlidingWindow,e.worker(0).shard.local_kv_heads)*sizeof(__half)), tb_draft(e.has_dflash2()?draft_slot_bytes(e.worker(0).dflash->local_kv_heads()):0), tb(tb_target+tb_draft), stage(tp,nullptr), ranks(tp) {
         CUDA_CHECK(cudaSetDevice(e.worker(0).device_id));
         size_t avail,total;
@@ -79,7 +134,6 @@ struct Transfers {
                 CUDA_CHECK(cudaStreamCreateWithFlags(&a.xfer_stream,cudaStreamNonBlocking));
                 auto event=[](cudaEvent_t& ev){CUDA_CHECK(cudaEventCreateWithFlags(&ev,cudaEventDisableTiming));};
                 event(a.compute_ev);
-                for(auto& ev:a.ev_ring) event(ev);
                 a.restore_ev.resize(e.max_batch());
                 for(auto& ev:a.restore_ev) event(ev);
                 for(int i=0;i<num_tail_stages;++i) {
@@ -102,7 +156,6 @@ struct Transfers {
             }
             auto destroy=[](cudaEvent_t ev){if(ev) cudaEventDestroy(ev);};
             destroy(a.compute_ev);
-            for(auto ev:a.ev_ring) destroy(ev);
             for(auto ev:a.restore_ev) destroy(ev);
             destroy(a.block_stage_free);
             if(a.block_stage) cudaFree(a.block_stage);
@@ -112,6 +165,11 @@ struct Transfers {
             }
             if(stage[r]) cudaFree(stage[r]);
         }
+        {
+            std::lock_guard lock(mu);
+            pending_d2h.clear();
+        }
+        pool->shutdown();
     }
     void sync_xfer() {
         for(int r=0;r<tp;++r) if(ranks[r].xfer_stream) {
@@ -119,23 +177,23 @@ struct Transfers {
             CUDA_CHECK(cudaStreamSynchronize(ranks[r].xfer_stream));
         }
     }
+    std::shared_ptr<D2hEvent> take_host_event(const void* p) {
+        std::lock_guard lock(mu);
+        auto entry=pending_d2h.extract(p);
+        return entry.empty()?nullptr:std::move(entry.mapped());
+    }
     void wait_host_ready(const void* p) {
+        std::shared_ptr<D2hEvent> ev;
+        {
+            std::lock_guard lock(mu);
+            auto it=pending_d2h.find(p);
+            if(it==pending_d2h.end()) return;
+            ev=it->second;
+        }
+        ev->wait();
         std::lock_guard lock(mu);
         auto it=pending_d2h.find(p);
-        if(it==pending_d2h.end()) return;
-        uint64_t seq=it->second;
-        if(seq>completed_seq) {
-            // Wrapped events cover later work on the same ordered stream.
-            for(int r=0;r<tp;++r) {
-                CUDA_CHECK(cudaSetDevice(engine.worker(r).device_id));
-                auto ev=ranks[r].ev_ring[seq%64];
-                auto status=cudaEventQuery(ev);
-                if(status==cudaErrorNotReady) CUDA_CHECK(cudaEventSynchronize(ev));
-                else CUDA_CHECK(status);
-            }
-            completed_seq=seq;
-        }
-        pending_d2h.erase(it);
+        if(it!=pending_d2h.end()&&it->second==ev) pending_d2h.erase(it);
     }
     void depend(int r) {
         auto& a=ranks[r];
@@ -148,7 +206,7 @@ struct Transfers {
         if(!async_disabled) {
             for(size_t first=0;first<jobs.size();first+=block_stage_cap) {
                 size_t count=std::min(block_stage_cap,jobs.size()-first);
-                auto seq=next_seq++;
+                auto ev=pool->acquire(engine);
                 for(int r=0;r<tp;++r) {
                     auto& a=ranks[r]; auto& w=engine.worker(r);
                     CUDA_CHECK(cudaSetDevice(w.device_id));
@@ -159,11 +217,11 @@ struct Transfers {
                     for(size_t i=0;i<count;++i)
                         CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(jobs[first+i].second)+r*bb,a.block_stage+i*bb,bb,cudaMemcpyDeviceToHost,a.xfer_stream));
                     CUDA_CHECK(cudaEventRecord(a.block_stage_free,a.xfer_stream));
-                    CUDA_CHECK(cudaEventRecord(a.ev_ring[seq%64],a.xfer_stream));
+                    CUDA_CHECK(cudaEventRecord(ev->ev[r],a.xfer_stream));
                     a.block_stage_busy=true;
                 }
                 std::lock_guard lock(mu);
-                for(size_t i=0;i<count;++i) pending_d2h[jobs[first+i].second]=seq;
+                for(size_t i=0;i<count;++i) pending_d2h[jobs[first+i].second]=ev;
             }
             return;
         }
@@ -200,7 +258,7 @@ struct Transfers {
     void tail_d2h(int slot,void* host,int len) {
         int i=tail_stage_cursor;
         tail_stage_cursor=(i+1)%num_tail_stages;
-        auto seq=next_seq++;
+        auto ev=async_disabled?std::shared_ptr<D2hEvent>{}:pool->acquire(engine);
         for(int r=0;r<tp;++r) {
             auto& a=ranks[r]; auto& w=engine.worker(r);
             CUDA_CHECK(cudaSetDevice(w.device_id));
@@ -219,12 +277,12 @@ struct Transfers {
             depend(r);
             CUDA_CHECK(cudaMemcpyAsync(dst,buf,tb,cudaMemcpyDeviceToHost,a.xfer_stream));
             CUDA_CHECK(cudaEventRecord(a.tail_stage_free[i],a.xfer_stream));
-            CUDA_CHECK(cudaEventRecord(a.ev_ring[seq%64],a.xfer_stream));
+            CUDA_CHECK(cudaEventRecord(ev->ev[r],a.xfer_stream));
             a.tail_stage_busy[i]=true;
         }
         if(async_disabled) { sync(); return; }
         std::lock_guard lock(mu);
-        pending_d2h[host]=seq;
+        pending_d2h[host]=ev;
     }
     void copy_tail(int r,int slot,const void* host,int len,cudaStream_t stream) {
         auto& w=engine.worker(r);
@@ -251,8 +309,9 @@ struct Transfers {
     using Sources=std::vector<std::pair<int,const void*>>;
     void start_restore_h2d(int slot,const Sources& cpu,const Sources& disk,int partial_gpu,
                            const void* part,int n,const void* tail,int len) {
-        for(auto [b,p]:cpu) wait_host_ready(p);
-        wait_host_ready(part); wait_host_ready(tail);
+        // Each rank reads its own D2H slice on the same FIFO xfer_stream
+        // (including non-FP8 stage[r]). Restore pins keep buffers live until
+        // poll_restore_h2d observes completion on every rank.
         for(int r=0;r<tp;++r) {
             CUDA_CHECK(cudaSetDevice(engine.worker(r).device_id));
             depend(r);
@@ -518,7 +577,7 @@ int run_serve_daemon(const ServeConfig& sc) {
     std::unique_ptr<DiskKvStore> disk;
     if(cfg.max_disk_blocks || cfg.max_disk_tail_slots) disk=std::make_unique<DiskKvStore>(sc.disk_kv_dir,total_block,cfg.max_disk_blocks,total_tail,cfg.max_disk_tail_slots);
     host_pool.init(total_tail,cfg.max_cpu_tail_slots+(disk?4:2),total_block,cfg.max_cpu_blocks+(disk?4096:64));
-    host_pool.before_free=[&](void* p){x.wait_host_ready(p);};
+    host_pool.before_free=[&](void* p){if(auto ev=x.take_host_event(p)) ev->wait();};
     struct PhaseStats {
         double prefill_fwd_s = 0, prefill_ingest_s = 0;
         uint64_t prefill_fwd_tokens = 0, prefill_fwd_calls = 0;
@@ -545,8 +604,17 @@ int run_serve_daemon(const ServeConfig& sc) {
     if(disk) {
         op.disk_alloc_block=[&]{return disk->alloc_block_slot();}; op.disk_free_block=[&](int i){disk->free_block_slot(i);};
         op.disk_alloc_tail=[&]{return disk->alloc_tail_slot();}; op.disk_free_tail=[&](int i){disk->free_tail_slot(i);};
-        op.disk_write_block_async=[&](int i,void* p,auto release){x.wait_host_ready(p);disk->write_block_async(i,p,std::move(release));};
-        op.disk_write_tail_async=[&](int i,void* p,void* part,auto release){x.wait_host_ready(p);x.wait_host_ready(part);disk->write_tail_async(i,p,part,std::move(release));};
+        op.disk_write_block_async=[&](int i,void* p,auto release){
+            disk->write_block_async(i,p,std::move(release),[ev=x.take_host_event(p)] {
+                if(ev) ev->wait();
+            });
+        };
+        op.disk_write_tail_async=[&](int i,void* p,void* part,auto release){
+            disk->write_tail_async(i,p,part,std::move(release),[ev=x.take_host_event(p),partial=x.take_host_event(part)] {
+                if(ev) ev->wait();
+                if(partial) partial->wait();
+            });
+        };
         op.blocks_disk_to_gpu_batch=[&](const std::vector<std::pair<int,int>>& jobs){
             Transfers::Sources sources;
             std::vector<std::pair<int,void*>> reads;
@@ -1288,10 +1356,10 @@ int run_serve_daemon(const ServeConfig& sc) {
     auto poll_restores=[&] {
         for(auto it=restoring.begin();it!=restoring.end();) {
             auto& rr=*it;
-            if(!rr.transferring) {
-                if((rr.blocks_h&&!rr.blocks_h->is_done())||(rr.tail_h&&!rr.tail_h->is_done())) { ++it; continue; }
-                if(!rr.cancelled&&(!rr.blocks_h||rr.blocks_h->ok())&&(!rr.tail_h||rr.tail_h->ok())) start_h2d(rr);
-            }
+            if((rr.blocks_h&&!rr.blocks_h->is_done())||(rr.tail_h&&!rr.tail_h->is_done())) { ++it; continue; }
+            const bool blocks_ok=!rr.blocks_h||rr.blocks_h->ok();
+            const bool tail_ok=!rr.tail_h||rr.tail_h->ok();
+            if(!rr.transferring&&!rr.cancelled&&blocks_ok&&tail_ok) start_h2d(rr);
             if(rr.transferring&&!x.poll_restore_h2d(rr.job.slot)) { ++it; continue; }
             free_staged(rr);
             auto r=rr.request;
@@ -1299,7 +1367,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                 kv.cancel_acquire_slot(rr.job);
                 done(r,"cancelled");
             } else {
-                auto res=kv.finish_acquire_slot(rr.job,rr.transferring);
+                auto res=kv.finish_acquire_slot(rr.job,blocks_ok,tail_ok);
                 if(res.ok) activate(r,res);
                 else ipc.send_error(r->cmd.id,"insufficient KV capacity");
             }
@@ -1320,14 +1388,15 @@ int run_serve_daemon(const ServeConfig& sc) {
             auto& q=preempted.empty()?waiting:preempted;
             size_t pick=q.size(); int best=-1;
             for(size_t i=0;i<q.size() && i<96;++i) {
+                const bool force_head=i==0&&head_skips>=16;
                 auto& r=q[i];
                 int blocks=(int(r->target.size())+31)/32;
-                if((!active.empty()||!restoring.empty())&&projected+blocks>watermark) continue;
+                if((!active.empty()||!restoring.empty())&&projected+blocks>watermark) { if(force_head) break; continue; }
                 if(r->hashes.empty()) kv.compute_prefix_hashes(r->target,r->hashes);
-                if(!restoring.empty()&&kv.is_prefix_restoring(r->target,r->hashes)) continue;
+                if(!restoring.empty()&&kv.is_prefix_restoring(r->target,r->hashes)) { if(force_head) break; continue; }
                 int match=kv.peek_match_length_hashed(r->target,r->hashes);
-                if(inflight_disk>=2&&match&&kv.prefix_needs_disk(r->target,r->hashes,match)) continue;
-                if(i==0&&head_skips>=16) { pick=0; break; }
+                if(inflight_disk>=2&&match&&kv.prefix_needs_disk(r->target,r->hashes,match)) { if(force_head) break; continue; }
+                if(force_head) { pick=0; break; }
                 if(pick==q.size() || match>best){pick=i;best=match;}
             }
             if(pick==q.size())break;

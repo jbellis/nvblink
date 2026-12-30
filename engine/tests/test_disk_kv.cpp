@@ -41,9 +41,21 @@ static void run(const char* dir, bool require_direct=false, bool require_buffere
   int a=store.alloc_block_slot(), b=store.alloc_block_slot(), t=store.alloc_tail_slot();
   auto alloc=[](size_t n,int c) { auto p=std::malloc(n); assert(p); std::memset(p,c,n); return p; };
   auto release=[&](void* p) { std::free(p); ++released; };
-  store.write_block_async(a,alloc(5000,42),release);
+  const auto caller=std::this_thread::get_id();
+  auto block=alloc(5000,0);
+  store.write_block_async(a,block,release,[=] {
+   assert(std::this_thread::get_id()!=caller);
+   std::memset(block,42,5000);
+  });
   store.write_block_async(b,alloc(5000,43),release);
-  store.write_tail_async(t,alloc(7000,44),alloc(5000,45),release);
+  auto snapshot=alloc(7000,0), partial=alloc(5000,0);
+  std::atomic<int> prepared=0;
+  store.write_tail_async(t,snapshot,partial,release,[&] {
+   assert(std::this_thread::get_id()!=caller);
+   assert(++prepared==1);
+   std::memset(snapshot,44,7000);
+   std::memset(partial,45,5000);
+  });
   std::vector<char> x(5000),y(5000),tail(7000),part(5000);
   assert(!store.read_blocks_batch_async({{-1,x.data()}})->wait());
   assert(!store.read_tail_async(-1,tail.data(),nullptr)->wait());
@@ -55,9 +67,17 @@ static void run(const char* dir, bool require_direct=false, bool require_buffere
   for(char v:y) assert(v==43);
   for(char v:tail) assert(v==44);
   for(char v:part) assert(v==45);
+  auto fail=[] { throw std::runtime_error("preparation failed"); };
+  store.write_block_async(a,alloc(5000,0),release,fail);
+  store.write_tail_async(t,alloc(7000,0),alloc(5000,0),release,fail);
+  store.wait_block(a);
+  store.wait_tail(t);
+  assert(released==7);
+  assert(!store.read_blocks_batch_async({{a,x.data()}})->wait());
+  assert(!store.read_tail_async(t,tail.data(),part.data())->wait());
   store.write_block_async(a,alloc(5000,46),release); store.free_block_slot(a);
   assert(store.alloc_block_slot()==a); store.free_block_slot(a); store.free_block_slot(b); store.free_tail_slot(t);
-  assert(released==5);
+  assert(released==8);
   assert(before==std::distance(std::filesystem::directory_iterator(dir),std::filesystem::directory_iterator()));
  }
  assert(before==std::distance(std::filesystem::directory_iterator(dir),std::filesystem::directory_iterator()));

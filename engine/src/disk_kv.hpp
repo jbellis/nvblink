@@ -26,8 +26,8 @@ public:
  void free_block_slot(int slot);
  int alloc_tail_slot();
  void free_tail_slot(int slot);
- void write_block_async(int slot, void* host_buf, std::function<void(void*)> release_fn);
- void write_tail_async(int slot, void* tail_buf, void* part_buf, std::function<void(void*)> release_fn);
+ void write_block_async(int slot, void* host_buf, std::function<void(void*)> release_fn, std::function<void()> before_write = {});
+ void write_tail_async(int slot, void* tail_buf, void* part_buf, std::function<void(void*)> release_fn, std::function<void()> before_write = {});
  void wait_block(int slot);
  void wait_tail(int slot);
  // Keep slots and destination buffers alive until completion.

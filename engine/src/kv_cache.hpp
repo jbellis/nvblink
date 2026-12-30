@@ -79,7 +79,7 @@ public:
  bool is_prefix_restoring(const std::vector<int32_t>&,const std::vector<uint64_t>&) const;
  // Complete or cancel every pending job exactly once, after its transfers have drained.
  BeginAcquireResult begin_acquire_slot_for_prompt_hashed(const std::vector<int32_t>&,const std::vector<uint64_t>&,int);
- AcquireResult finish_acquire_slot(KvRestoreJob&,bool transfer_ok);
+ AcquireResult finish_acquire_slot(KvRestoreJob&,bool blocks_ok,bool tail_ok);
  void cancel_acquire_slot(KvRestoreJob&);
  AcquireResult acquire_slot_for_prompt_hashed(const std::vector<int32_t>&,const std::vector<uint64_t>&,int);
  AcquireResult acquire_slot_for_prompt(const std::vector<int32_t>& prompt_tokens,int initial_alloc_tokens);

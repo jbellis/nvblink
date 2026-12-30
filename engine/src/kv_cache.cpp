@@ -238,13 +238,14 @@ AcquireResult KvPrefixCacheManager::acquire_slot_for_prompt_hashed(const std::ve
  auto& j=begin.job; auto& op=p_->op;
  if(!j.cpu_blocks.empty()&&op.blocks_h2d_batch) op.blocks_h2d_batch(j.cpu_blocks);
  else for(auto [b,ptr]:j.cpu_blocks) op.block_h2d(b,ptr);
- bool ok=j.disk_blocks.empty()||op.blocks_disk_to_gpu_batch(j.disk_blocks);
- if(ok&&j.disk_tail_slot>=0) ok=op.tail_disk_to_gpu(j.slot,j.disk_tail_slot,j.partial_gpu_block,j.partial_len,j.matched_tokens);
- else if(ok&&j.cpu_tail_ptr) {
+ bool blocks_ok=j.disk_blocks.empty()||op.blocks_disk_to_gpu_batch(j.disk_blocks);
+ bool tail_ok=true;
+ if(blocks_ok&&j.disk_tail_slot>=0) tail_ok=op.tail_disk_to_gpu(j.slot,j.disk_tail_slot,j.partial_gpu_block,j.partial_len,j.matched_tokens);
+ else if(blocks_ok&&j.cpu_tail_ptr) {
   if(j.cpu_part_ptr) op.block_partial_h2d(j.partial_gpu_block,j.cpu_part_ptr,j.partial_len);
   op.tail_h2d(j.slot,j.cpu_tail_ptr,j.matched_tokens);
  }
- return finish_acquire_slot(j,ok);
+ return finish_acquire_slot(j,blocks_ok,tail_ok);
 }
 bool KvPrefixCacheManager::prefix_needs_disk(const std::vector<int32_t>& prompt,const std::vector<uint64_t>& hashes,int len) const {
  if(len<=0||size_t(len)>=prompt.size()) return false;
@@ -328,12 +329,13 @@ BeginAcquireResult KvPrefixCacheManager::begin_acquire_slot_for_prompt_hashed(co
  p.protected_cp=-1; p.protected_nodes.clear();
  out.ok=true;
  if(!out.needs_async_restore) {
-  auto result=finish_acquire_slot(j,true);
+  auto result=finish_acquire_slot(j,true,true);
   out.gpu_blocks=std::move(result.gpu_blocks);
  }
  return out;
 }
-AcquireResult KvPrefixCacheManager::finish_acquire_slot(KvRestoreJob& j,bool transfer_ok) {
+AcquireResult KvPrefixCacheManager::finish_acquire_slot(KvRestoreJob& j,bool blocks_ok,bool tail_ok) {
+ const bool transfer_ok=blocks_ok&&tail_ok;
  AcquireResult out; auto& p=*p_;
  int slot=std::exchange(j.slot,-1),match=j.match_cp,len=j.matched_tokens,initial=j.initial_tokens;
  auto& s=p.slots.at(slot); auto& reserved=j.all_reserved_blocks;
@@ -352,7 +354,7 @@ AcquireResult KvPrefixCacheManager::finish_acquire_slot(KvRestoreJob& j,bool tra
    for(int n:j.pinned_gpu_nodes) p.unref(n);
    for(int n:j.restoring_nodes) {
     auto& node=p.nodes[n];
-    if(node.disk>=0) { p.disk_remove(n); p.op.disk_free_block(node.disk); node.disk=-1; --p.disk_blocks; }
+    if((!blocks_ok||node.gpu>=0)&&node.disk>=0) { p.disk_remove(n); p.op.disk_free_block(node.disk); node.disk=-1; --p.disk_blocks; }
    }
    for(int b:reserved) p.free_block(b);
    p.protected_cp=-1; p.protected_nodes.clear(); p.remove_cp(match); p.gc(); p.gc_dirty=false;

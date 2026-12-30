@@ -107,13 +107,19 @@ struct DiskKvStore::Impl {
   }
   publish(read_queue,tasks);
  }
- void write_tail(int id,void* tail,void* part,std::function<void(void*)> release_fn) {
+ void write_tail(int id,void* tail,void* part,std::function<void(void*)> release_fn,std::function<void()> before_write) {
   auto v=pieces(tail,part);
-  struct State { std::atomic<size_t> left; std::atomic<bool> ok{true}; std::function<void(void*)> release; void* tail; void* part; State(size_t n,std::function<void(void*)> f,void* a,void* b):left(n),release(std::move(f)),tail(a),part(b){} };
+  struct State { std::once_flag ready; std::function<void()> before_write; std::atomic<size_t> left; std::atomic<bool> ok{true}; std::function<void(void*)> release; void* tail; void* part; State(size_t n,std::function<void(void*)> f,void* a,void* b):left(n),release(std::move(f)),tail(a),part(b){} };
   auto state=std::make_shared<State>(v.size(),std::move(release_fn),tail,part);
+  state->before_write=std::move(before_write);
   std::vector<std::function<void()>> tasks; tasks.reserve(v.size());
   for(auto piece:v) tasks.emplace_back([this,id,piece,state] {
-   try { if(!region(tails,true,id,piece.ptr,piece.size,piece.offset)) state->ok=false; } catch(...) {state->ok=false;}
+   // All stripes must see prepared buffers, even if the first worker fails.
+   std::call_once(state->ready,[&] {
+    try { if(state->before_write) state->before_write(); }
+    catch(...) { state->ok=false; }
+   });
+   try { if(state->ok&&!region(tails,true,id,piece.ptr,piece.size,piece.offset)) state->ok=false; } catch(...) {state->ok=false;}
    if(state->left.fetch_sub(1)==1) {
     try { state->release(state->tail); } catch(...) { std::fprintf(stderr,"disk KV release callback failed\n"); }
     if(state->part) try { state->release(state->part); } catch(...) { std::fprintf(stderr,"disk KV release callback failed\n"); }
@@ -135,10 +141,11 @@ struct DiskKvStore::Impl {
    publish_reads(tails.pending[id],tasks);}
   cv.notify_all(); return state;
  }
- void enqueue_write(Slab& s,int id,void* a,void* b,std::function<void(void*)> release,size_t limit,bool tail) {
+ void enqueue_write(Slab& s,int id,void* a,void* b,std::function<void(void*)> release,size_t limit,bool tail,std::function<void()> before_write) {
   std::vector<std::function<void()>> tasks;
-  tasks.emplace_back([this,&s,id,a,b,release=std::move(release),tail] {
-   bool ok=false; try { size_t data=tail?tail_bytes+(b?block_bytes:0):block_bytes; size_t bytes=aligned(data); bool direct_ptr=!tail && bytes==block_bytes && reinterpret_cast<uintptr_t>(a)%alignment==0; if(direct_ptr) ok=io(s,true,id,a,bytes); else { Buffer tmp(bytes); std::memset(tmp.p,0,bytes); std::memcpy(tmp.p,a,tail?tail_bytes:block_bytes); if(tail&&b) std::memcpy(static_cast<char*>(tmp.p)+tail_bytes,b,block_bytes); ok=io(s,true,id,tmp.p,bytes); } } catch(...) { std::fprintf(stderr,"disk KV write buffer allocation failed\n"); }
+  tasks.emplace_back([this,&s,id,a,b,release=std::move(release),tail,before_write=std::move(before_write)] {
+   bool ok=false; try { if(before_write) before_write();
+    size_t data=tail?tail_bytes+(b?block_bytes:0):block_bytes; size_t bytes=aligned(data); bool direct_ptr=!tail && bytes==block_bytes && reinterpret_cast<uintptr_t>(a)%alignment==0; if(direct_ptr) ok=io(s,true,id,a,bytes); else { Buffer tmp(bytes); std::memset(tmp.p,0,bytes); std::memcpy(tmp.p,a,tail?tail_bytes:block_bytes); if(tail&&b) std::memcpy(static_cast<char*>(tmp.p)+tail_bytes,b,block_bytes); ok=io(s,true,id,tmp.p,bytes); } } catch(...) { std::fprintf(stderr,"disk KV write preparation failed\n"); }
    try { release(a); if(b) release(b); } catch(...) { std::fprintf(stderr,"disk KV release callback failed\n"); }
    {std::lock_guard lock(mu); s.failed[id]=!ok; s.pending[id]=false; --s.active;} cv.notify_all();
   });
@@ -154,8 +161,8 @@ DiskKvStore::DiskKvStore(const std::string& d,size_t b,size_t nb,size_t t,size_t
 DiskKvStore::~DiskKvStore()=default;
 int DiskKvStore::alloc_block_slot(){return p_->alloc(p_->blocks);} void DiskKvStore::free_block_slot(int s){p_->release(p_->blocks,s);}
 int DiskKvStore::alloc_tail_slot(){return p_->alloc(p_->tails);} void DiskKvStore::free_tail_slot(int s){p_->release(p_->tails,s);}
-void DiskKvStore::write_block_async(int s,void* b,std::function<void(void*)> f){p_->enqueue_write(p_->blocks,s,b,nullptr,std::move(f),p_->max_inflight_blocks_,false);}
-void DiskKvStore::write_tail_async(int s,void* t,void* b,std::function<void(void*)> f){p_->write_tail(s,t,b,std::move(f));}
+void DiskKvStore::write_block_async(int s,void* b,std::function<void(void*)> f,std::function<void()> before_write){p_->enqueue_write(p_->blocks,s,b,nullptr,std::move(f),p_->max_inflight_blocks_,false,std::move(before_write));}
+void DiskKvStore::write_tail_async(int s,void* t,void* b,std::function<void(void*)> f,std::function<void()> before_write){p_->write_tail(s,t,b,std::move(f),std::move(before_write));}
 void DiskKvStore::wait_block(int s){std::unique_lock lock(p_->mu); if(p_->valid(p_->blocks,s)) p_->cv.wait(lock,[&]{return !p_->blocks.pending[s];});}
 void DiskKvStore::wait_tail(int s){std::unique_lock lock(p_->mu); if(p_->valid(p_->tails,s)) p_->cv.wait(lock,[&]{return !p_->tails.pending[s];});}
 std::shared_ptr<DiskReadHandle> DiskKvStore::read_blocks_batch_async(const std::vector<std::pair<int,void*>>& jobs){
