@@ -781,6 +781,171 @@ __global__ void qk_norm_rope_kv_store_fp8_kernel(
 #endif
 }
 
+// Token-packed 8-warp FP8 QK-norm + RoPE + KV store (T >= 110, q_heads >= 8).
+// Computes RoPE sin/cos[64] once per token in shared memory instead of repeating powf/sincosf across all 34 heads.
+__global__ void __launch_bounds__(256) qk_norm_rope_kv_store_fp8_tok_kernel(
+    const bf16* __restrict__ in,
+    __half* __restrict__ q_out,
+    const int32_t* __restrict__ slots,
+    const int32_t* __restrict__ positions,
+    int T,
+    int qh,
+    int kh,
+    int layer,
+    bool sliding,
+    float theta,
+    float eps,
+    float q_scale,
+    AttentionCache cache,
+    SlidingChunkBuffer chunk,
+    TreeVerifySpec tree) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    __shared__ float s_cs[64], s_sn[64];
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const bool do_rope = theta != 0.0f;
+    if (do_rope && tid < 64) {
+        const float pos_f = static_cast<float>(positions[t]);
+        const float inv_freq = powf(theta, -2.0f * float(tid) * (1.0f / float(kHeadDim)));
+        float sn, cs;
+        __sincosf(pos_f * inv_freq, &sn, &cs);
+        s_cs[tid] = cs;
+        s_sn[tid] = sn;
+    }
+    if (do_rope) __syncthreads();
+
+    float cs4[4], sn4[4];
+    if (do_rope) {
+        const int d0 = (lane & 15) * 4;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            cs4[j] = s_cs[d0 + j];
+            sn4[j] = s_sn[d0 + j];
+        }
+    }
+
+    const int qd = qh * kHeadDim;
+    const int kd = kh * kHeadDim;
+    const bf16* row = in + size_t(t) * (2 * qd + 2 * kd);
+    const int total_h = qh + kh;
+    const int partner_lane = lane ^ 16;
+    const bool is_first_half = lane < 16;
+
+    for (int h = warp; h < total_h; h += 8) {
+        const bool is_q = h < qh;
+        const int head = is_q ? h : h - qh;
+        const bf16* src = row + (is_q ? head * kHeadDim : qd + head * kHeadDim);
+        const uint2 src_vec = *reinterpret_cast<const uint2*>(src + lane * 4);
+        const bf16* src4 = reinterpret_cast<const bf16*>(&src_vec);
+        float x[4];
+        float sum = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            x[j] = __bfloat162float(src4[j]);
+            sum += x[j] * x[j];
+        }
+        const float inv = rsqrtf(warp_sum(sum) * (1.0f / float(kHeadDim)) + eps) * (is_q ? q_scale : 1.0f);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) x[j] *= inv;
+
+        if (do_rope) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float other = __shfl_sync(0xffffffffu, x[j], partner_lane);
+                x[j] = x[j] * cs4[j] + (is_first_half ? -other : other) * sn4[j];
+            }
+        }
+
+        if (is_q) {
+            uint8_t* dst = reinterpret_cast<uint8_t*>(q_out) + (size_t(t) * qh + head) * kHeadDim + lane * 4;
+            *reinterpret_cast<uint32_t*>(dst) = pack_e4m3_4(x[0], x[1], x[2], x[3]);
+            continue;
+        }
+
+        const uint32_t packed_k = pack_e4m3_4(x[0], x[1], x[2], x[3]);
+        if (tree.enabled) {
+            const size_t off = ((size_t(tree.tree_layer >= 0 ? tree.tree_layer : layer) * tree.max_tree_T + t) * kh + head) * kHeadDim + lane * 4;
+            *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(tree.tree_k) + off) = packed_k;
+            const bf16* v_src = row + qd + kd + head * kHeadDim + lane * 4;
+            const uint2 v_vec = *reinterpret_cast<const uint2*>(v_src);
+            const bf16* v4 = reinterpret_cast<const bf16*>(&v_vec);
+            const uint32_t packed_v = pack_e4m3_4(__bfloat162float(v4[0]), __bfloat162float(v4[1]),
+                                                  __bfloat162float(v4[2]), __bfloat162float(v4[3]));
+            *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(tree.tree_v) + off) = packed_v;
+            continue;
+        }
+        const int pos = positions[t];
+        const int slot = slots[t];
+        uint8_t* dst_k = nullptr;
+        uint8_t* dst_v = nullptr;
+        int v_perm = 0;
+        const int seg = sliding ? find_chunk_seg(chunk, t) : -1;
+        const int local_t = seg >= 0 && chunk.num_segs ? t - chunk.segs[seg].row0 : t;
+        const int seg_len = seg >= 0 && chunk.num_segs ? chunk.segs[seg].len : T;
+        const int seg_start = seg >= 0 && chunk.num_segs ? chunk.segs[seg].start_pos : chunk.start_pos;
+        const int seg_v_blk0 = seg >= 0 && chunk.num_segs ? chunk.segs[seg].v_blk0 : 0;
+        if (seg >= 0) {
+            const int lead = seg_start & 15;
+            const int off = lead + local_t;
+            dst_k = reinterpret_cast<uint8_t*>(chunk.k) + (size_t(t) * kh + head) * kHeadDim;
+            dst_v = reinterpret_cast<uint8_t*>(chunk.v) + (size_t(seg_v_blk0 + (off >> 4)) * kh + head) * 2048;
+            v_perm = fp8_v_perm_slot(off & 15);
+        } else if (sliding) {
+            const int rp = pos % kLocalRingStride;
+            dst_k = local_fp8_plane(cache.local_ring, slot, layer, 0, head, kh) + size_t(rp) * kHeadDim;
+            dst_v = local_fp8_plane(cache.local_ring, slot, layer, 1, head, kh) + size_t(rp >> 4) * 2048;
+            v_perm = fp8_v_perm_slot(rp & 15);
+        } else {
+            const int block = cache.block_table[size_t(slot) * cache.max_blocks_per_slot + (pos >> 5)];
+            const int tok32 = pos & 31;
+            uint8_t* pool = reinterpret_cast<uint8_t*>(cache.global_pool)
+                          + size_t(block) * global_block_bytes_fp8(kh);
+            dst_k = pool + ((size_t(layer) * 2) * kh + head) * 4096 + size_t(tok32) * kHeadDim;
+            dst_v = pool + ((size_t(layer) * 2 + 1) * kh + head) * 4096 + size_t(tok32 >> 4) * 2048;
+            v_perm = fp8_v_perm_slot(tok32 & 15);
+        }
+        *reinterpret_cast<uint32_t*>(dst_k + lane * 4) = packed_k;
+
+        const bf16* v_src = row + qd + kd + head * kHeadDim;
+        const uint2 v_vec = *reinterpret_cast<const uint2*>(v_src + lane * 4);
+        const bf16* v4 = reinterpret_cast<const bf16*>(&v_vec);
+        const uint32_t packed_v = pack_e4m3_4(__bfloat162float(v4[0]), __bfloat162float(v4[1]),
+                                              __bfloat162float(v4[2]), __bfloat162float(v4[3]));
+        const uint8_t* vb = reinterpret_cast<const uint8_t*>(&packed_v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) dst_v[size_t(lane * 4 + j) * 16 + v_perm] = vb[j];
+
+        if (seg >= 0) {
+            const int lead = seg_start & 15;
+            if (local_t == 0 && lead > 0) {
+                const int base16 = seg_start & ~15;
+                const uint8_t* ring_v = local_fp8_plane(cache.local_ring, slot, layer, 1, head, kh)
+                                      + size_t((base16 % kLocalRingStride) >> 4) * 2048;
+                for (int r = 0; r < lead; ++r) {
+                    const int slot8 = fp8_v_perm_slot(r);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        dst_v[size_t(lane * 4 + j) * 16 + slot8] = ring_v[size_t(lane * 4 + j) * 16 + slot8];
+                    }
+                }
+            }
+            const int tail = (lead + seg_len) & 15;
+            if (local_t == seg_len - 1 && tail != 0) {
+                for (int r = tail; r < 16; ++r) {
+                    const int slot8 = fp8_v_perm_slot(r);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        dst_v[size_t(lane * 4 + j) * 16 + slot8] = 0;
+                    }
+                }
+            }
+        }
+    }
+#endif
+}
+
 __global__ void commit_sliding_chunk_fp8_kernel(
     const __half* __restrict__ chunk_k,
     const __half* __restrict__ chunk_v,
@@ -1012,13 +1177,7 @@ __global__ void __maxnreg__(128) attn_tensor_fp8_kv(
 
         const bool full_valid = t < end_t && base >= begin && base + 63 < hi && base + 63 <= p
                                 && (!SLIDING || p - base < kSlidingWindow);
-        if (__builtin_expect(full_valid, true)) {
-            #pragma unroll
-            for (int h = 0; h < 8; ++h) {
-                #pragma unroll
-                for (int ix = 0; ix < 4; ++ix) s[h][ix] *= kScaleLog2e;
-            }
-        } else {
+        if (!__builtin_expect(full_valid, true)) {
             #pragma unroll
             for (int row = 0; row < 2; ++row) {
                 #pragma unroll
@@ -1027,9 +1186,10 @@ __global__ void __maxnreg__(128) attn_tensor_fp8_kv(
                     for (int j = 0; j < 2; ++j) {
                         const int key = base + h * 8 + tg * 2 + j;
                         const int ix = row * 2 + j;
-                        s[h][ix] = (t < end_t && key >= begin && key < hi && key <= p
-                                    && (!SLIDING || p - key < kSlidingWindow))
-                                 ? s[h][ix] * kScaleLog2e : -INFINITY;
+                        if (!(t < end_t && key >= begin && key < hi && key <= p
+                              && (!SLIDING || p - key < kSlidingWindow))) {
+                            s[h][ix] = -INFINITY;
+                        }
                     }
                 }
             }
@@ -1039,11 +1199,12 @@ __global__ void __maxnreg__(128) attn_tensor_fp8_kv(
         #pragma unroll
         for (int row = 0; row < 2; ++row) {
             const int ix = row * 2;
-            float rm = fmaxf(s[0][ix], s[0][ix + 1]);
+            float rm_raw = fmaxf(s[0][ix], s[0][ix + 1]);
             #pragma unroll
-            for (int h = 1; h < 8; ++h) rm = fmaxf(rm, fmaxf(s[h][ix], s[h][ix + 1]));
-            rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, 1));
-            rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, 2));
+            for (int h = 1; h < 8; ++h) rm_raw = fmaxf(rm_raw, fmaxf(s[h][ix], s[h][ix + 1]));
+            rm_raw = fmaxf(rm_raw, __shfl_xor_sync(0xffffffffu, rm_raw, 1));
+            rm_raw = fmaxf(rm_raw, __shfl_xor_sync(0xffffffffu, rm_raw, 2));
+            const float rm = rm_raw * kScaleLog2e;
             float ps = 0.0f;
             if (isfinite(rm)) {
                 if (rm > m[row]) {
@@ -1056,18 +1217,18 @@ __global__ void __maxnreg__(128) attn_tensor_fp8_kv(
                     }
                     m[row] = rm;
                 }
-                const float shift = m[row] - 8.0f;
+                const float neg_shift = 8.0f - m[row];
                 #pragma unroll
                 for (int kt = 0; kt < 2; ++kt) {
                     const int h = kt * 4;
-                    const float p00 = exp2f(s[h][ix] - shift);
-                    const float p01 = exp2f(s[h][ix + 1] - shift);
-                    const float p10 = exp2f(s[h + 1][ix] - shift);
-                    const float p11 = exp2f(s[h + 1][ix + 1] - shift);
-                    const float p20 = exp2f(s[h + 2][ix] - shift);
-                    const float p21 = exp2f(s[h + 2][ix + 1] - shift);
-                    const float p30 = exp2f(s[h + 3][ix] - shift);
-                    const float p31 = exp2f(s[h + 3][ix + 1] - shift);
+                    const float p00 = exp2f(fmaf(s[h][ix], kScaleLog2e, neg_shift));
+                    const float p01 = exp2f(fmaf(s[h][ix + 1], kScaleLog2e, neg_shift));
+                    const float p10 = exp2f(fmaf(s[h + 1][ix], kScaleLog2e, neg_shift));
+                    const float p11 = exp2f(fmaf(s[h + 1][ix + 1], kScaleLog2e, neg_shift));
+                    const float p20 = exp2f(fmaf(s[h + 2][ix], kScaleLog2e, neg_shift));
+                    const float p21 = exp2f(fmaf(s[h + 2][ix + 1], kScaleLog2e, neg_shift));
+                    const float p30 = exp2f(fmaf(s[h + 3][ix], kScaleLog2e, neg_shift));
+                    const float p31 = exp2f(fmaf(s[h + 3][ix + 1], kScaleLog2e, neg_shift));
                     ps += p00 + p01 + p10 + p11 + p20 + p21 + p30 + p31;
                     p8[kt][row] = uint32_t(f32x2_to_e4m3x2(p00, p01))
                                 | (uint32_t(f32x2_to_e4m3x2(p10, p11)) << 16);
@@ -1345,8 +1506,13 @@ void launch_qk_norm_rope_kv_store(
     TreeVerifySpec tree) {
     if (T <= 0) return;
     if (cache.fp8_kv) {
-        qk_norm_rope_kv_store_fp8_kernel<<<dim3(T, q_heads + kv_heads), 32, 0, stream>>>(
-            qkvg, q, slots, positions, T, q_heads, kv_heads, layer, sliding, theta, eps, q_scale, cache, chunk, tree);
+        if (T >= 110 && q_heads >= 8) {
+            qk_norm_rope_kv_store_fp8_tok_kernel<<<T, 256, 0, stream>>>(
+                qkvg, q, slots, positions, T, q_heads, kv_heads, layer, sliding, theta, eps, q_scale, cache, chunk, tree);
+        } else {
+            qk_norm_rope_kv_store_fp8_kernel<<<dim3(T, q_heads + kv_heads), 32, 0, stream>>>(
+                qkvg, q, slots, positions, T, q_heads, kv_heads, layer, sliding, theta, eps, q_scale, cache, chunk, tree);
+        }
     } else {
         qk_norm_rope_kv_store_kernel<<<dim3(T, q_heads + kv_heads), 32, 0, stream>>>(
             qkvg, q, slots, positions, q_heads, kv_heads, layer, sliding, theta, eps, q_scale, cache, chunk, tree);

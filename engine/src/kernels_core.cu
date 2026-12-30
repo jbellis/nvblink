@@ -34,7 +34,8 @@ __device__ __forceinline__ void block_amax(float v,uint32_t* d_amax_u32) {
  if(threadIdx.x==0){
   #pragma unroll
   for(int i=1;i<8;++i)v=fmaxf(v,partial[i]);
-  atomicMax(d_amax_u32,__float_as_uint(v));
+  const uint32_t u=__float_as_uint(v);
+  if(u>__ldcg(d_amax_u32))atomicMax(d_amax_u32,u);
  }
 }
 __device__ __forceinline__ void track_amax(bf16 v,float& amax) {
@@ -221,8 +222,8 @@ __global__ void __launch_bounds__(256) gate_vec_kernel(const bf16* q,const bf16*
  size_t v=size_t(blockIdx.x)*blockDim.x+threadIdx.x;float amax=0;
  if(v<n/8){
   size_t i=v*8,t=i/qd,j=i%qd;
-  uint4 gp=*reinterpret_cast<const uint4*>(q+t*(2*qd+2*kd)+qd+2*kd+j);
-  uint4 ap=*reinterpret_cast<const uint4*>(a+i),op;
+  uint4 gp=__ldg(reinterpret_cast<const uint4*>(q+t*(2*qd+2*kd)+qd+2*kd+j));
+  uint4 ap=__ldg(reinterpret_cast<const uint4*>(a+i)),op;
   const bf16* g=reinterpret_cast<const bf16*>(&gp);
   const bf16* av=reinterpret_cast<const bf16*>(&ap);
   bf16* dst=reinterpret_cast<bf16*>(&op);
