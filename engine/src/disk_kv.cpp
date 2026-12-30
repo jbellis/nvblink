@@ -168,7 +168,8 @@ void DiskKvStore::wait_tail(int s){std::unique_lock lock(p_->mu); if(p_->valid(p
 std::shared_ptr<DiskReadHandle> DiskKvStore::read_blocks_batch_async(const std::vector<std::pair<int,void*>>& jobs){
  auto state=std::make_shared<Impl::BatchState>(jobs.size());
  std::vector<std::function<void()>> tasks; tasks.reserve(jobs.size());
- for(auto [slot,dst]:jobs) tasks.emplace_back([this,slot,dst,state] { bool ok=p_->read(p_->blocks,slot,dst,nullptr,false); state->finish(ok); });
+ auto* impl=p_.get();
+ for(auto [slot,dst]:jobs) tasks.emplace_back([impl,slot,dst,state] { bool ok=impl->read(impl->blocks,slot,dst,nullptr,false); state->finish(ok); });
  {std::unique_lock lock(p_->mu);
   bool pending=false;
   for(auto [slot,dst]:jobs) {
