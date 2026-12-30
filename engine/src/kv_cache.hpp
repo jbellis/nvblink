@@ -34,6 +34,7 @@ struct KvCacheConfig {
  int tp_size=2, max_batch=24, max_context=131072, block_size=32, num_gpu_blocks=0;
  size_t kv_block_bytes=0, tail_snapshot_bytes=0, max_cpu_blocks=0, max_cpu_tail_slots=0;
  size_t max_disk_blocks=0, max_disk_tail_slots=0;
+ uint64_t tool_hold_ms=0;
 };
 struct KvCacheStats {
  int active_slots=0,idle_cached_slots=0,free_slots=0;
@@ -50,6 +51,22 @@ struct BlockKey {
 };
 struct BlockKeyHash { size_t operator()(const BlockKey&) const noexcept; };
 struct AcquireResult { bool ok=false; int slot=-1; int matched_tokens=0; std::vector<int32_t> gpu_blocks; };
+struct KvRestoreJob {
+ int slot=-1, match_cp=-1, matched_tokens=0, initial_tokens=0;
+ int partial_gpu_block=-1, partial_len=0, disk_tail_slot=-1;
+ const void *cpu_tail_ptr=nullptr, *cpu_part_ptr=nullptr;
+ bool idle_gpu_hit=false;
+ std::vector<std::pair<int,const void*>> cpu_blocks;
+ std::vector<std::pair<int,int>> disk_blocks;
+ std::vector<int> restoring_nodes, all_reserved_blocks, pinned_gpu_nodes;
+ size_t prompt_tokens=0;
+};
+struct BeginAcquireResult {
+ bool ok=false, needs_async_restore=false;
+ int slot=-1, matched_tokens=0;
+ std::vector<int32_t> gpu_blocks;
+ KvRestoreJob job;
+};
 class KvPrefixCacheManager {
 public:
  KvPrefixCacheManager(KvCacheConfig config, KvTransferOps ops);
@@ -58,6 +75,12 @@ public:
  KvPrefixCacheManager& operator=(const KvPrefixCacheManager&)=delete;
  static void compute_prefix_hashes(const std::vector<int32_t>&,std::vector<uint64_t>&);
  int peek_match_length_hashed(const std::vector<int32_t>&,const std::vector<uint64_t>&) const;
+ bool prefix_needs_disk(const std::vector<int32_t>&,const std::vector<uint64_t>&,int match) const;
+ bool is_prefix_restoring(const std::vector<int32_t>&,const std::vector<uint64_t>&) const;
+ // Complete or cancel every pending job exactly once, after its transfers have drained.
+ BeginAcquireResult begin_acquire_slot_for_prompt_hashed(const std::vector<int32_t>&,const std::vector<uint64_t>&,int);
+ AcquireResult finish_acquire_slot(KvRestoreJob&,bool transfer_ok);
+ void cancel_acquire_slot(KvRestoreJob&);
  AcquireResult acquire_slot_for_prompt_hashed(const std::vector<int32_t>&,const std::vector<uint64_t>&,int);
  AcquireResult acquire_slot_for_prompt(const std::vector<int32_t>& prompt_tokens,int initial_alloc_tokens);
  int peek_match_length(const std::vector<int32_t>& prompt_tokens) const;

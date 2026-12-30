@@ -17,6 +17,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -38,84 +39,249 @@ size_t capacity_bytes(float gb) {
         throw std::invalid_argument("invalid KV capacity");
     return static_cast<size_t>(double(gb)*1073741824.0);
 }
-struct Pinned {
-    void* p = nullptr;
-    explicit Pinned(size_t n) { if (n) CUDA_CHECK(cudaHostAlloc(&p,n,cudaHostAllocPortable)); }
-    ~Pinned() { if (p) cudaFreeHost(p); }
-    Pinned(const Pinned&) = delete;
-    Pinned& operator=(const Pinned&) = delete;
-};
 struct Transfers {
     GlimmerEngine& engine;
     int tp;
     bool fp8;
     size_t bb, tb_target, tb_draft, tb;
     std::vector<__half*> stage;
-    Transfers(GlimmerEngine& e) : engine(e), tp(e.tp_size()), fp8(e.use_fp8_kv()), bb(e.global_block_bytes_active()), tb_target(fp8 ? e.local_slot_bytes_active() : local_tail_elements(kSlidingWindow,e.worker(0).shard.local_kv_heads)*sizeof(__half)), tb_draft(e.has_dflash2()?draft_tail_elements(kSlidingWindow,e.worker(0).dflash->local_kv_heads())*sizeof(__half):0), tb(tb_target+tb_draft), stage(tp,nullptr) {
+    bool async_disabled=std::getenv("NVBLINK_DISABLE_ASYNC_KV")&&std::string(std::getenv("NVBLINK_DISABLE_ASYNC_KV"))=="1";
+    struct Rank {
+        cudaStream_t xfer_stream{};
+        cudaEvent_t compute_ev{}, ev_ring[64]{}, tail_stage_free[2]{}, block_stage_free{};
+        std::vector<cudaEvent_t> restore_ev;
+        char *tail_stage[2]{}, *block_stage=nullptr;
+        bool tail_stage_busy[2]{}, block_stage_busy=false;
+    };
+    std::vector<Rank> ranks;
+    int num_tail_stages=1, tail_stage_cursor=0;
+    size_t block_stage_cap;
+    uint64_t next_seq=1,completed_seq=0;
+    std::mutex mu;
+    std::unordered_map<const void*,uint64_t> pending_d2h;
+    Transfers(GlimmerEngine& e) : engine(e), tp(e.tp_size()), fp8(e.use_fp8_kv()), bb(e.global_block_bytes_active()), tb_target(fp8 ? e.local_slot_bytes_active() : local_tail_elements(kSlidingWindow,e.worker(0).shard.local_kv_heads)*sizeof(__half)), tb_draft(e.has_dflash2()?draft_slot_bytes(e.worker(0).dflash->local_kv_heads()):0), tb(tb_target+tb_draft), stage(tp,nullptr), ranks(tp) {
+        CUDA_CHECK(cudaSetDevice(e.worker(0).device_id));
+        size_t avail,total;
+        CUDA_CHECK(cudaMemGetInfo(&avail,&total));
+        num_tail_stages=total<(24ULL<<30)?1:2;
+        block_stage_cap=std::clamp<size_t>((16ULL<<20)/bb,16,128);
         try {
             for (int r=0;r<tp;++r) {
                 auto& w=engine.worker(r);
                 const size_t rank_bb = fp8 ? global_block_bytes_fp8(w.shard.local_kv_heads) : global_block_bytes(w.shard.local_kv_heads);
                 const size_t rank_tb = fp8 ? local_slot_bytes_fp8(w.shard.local_kv_heads) : local_tail_elements(kSlidingWindow,w.shard.local_kv_heads)*sizeof(__half);
-                if (rank_bb!=bb || rank_tb!=tb_target || (engine.has_dflash2() && draft_tail_elements(kSlidingWindow,w.dflash->local_kv_heads())*sizeof(__half)!=tb_draft))
+                if (rank_bb!=bb || rank_tb!=tb_target || (engine.has_dflash2() && draft_slot_bytes(w.dflash->local_kv_heads())!=tb_draft))
                     throw std::runtime_error("unequal KV shards are not supported");
                 CUDA_CHECK(cudaSetDevice(w.device_id));
-                CUDA_CHECK(cudaMalloc(&stage[r],tb));
+                if(!fp8) CUDA_CHECK(cudaMalloc(&stage[r],tb_target));
+                if(async_disabled) continue;
+                auto& a=ranks[r];
+                CUDA_CHECK(cudaStreamCreateWithFlags(&a.xfer_stream,cudaStreamNonBlocking));
+                auto event=[](cudaEvent_t& ev){CUDA_CHECK(cudaEventCreateWithFlags(&ev,cudaEventDisableTiming));};
+                event(a.compute_ev);
+                for(auto& ev:a.ev_ring) event(ev);
+                a.restore_ev.resize(e.max_batch());
+                for(auto& ev:a.restore_ev) event(ev);
+                for(int i=0;i<num_tail_stages;++i) {
+                    CUDA_CHECK(cudaMalloc(&a.tail_stage[i],tb));
+                    event(a.tail_stage_free[i]);
+                }
+                CUDA_CHECK(cudaMalloc(&a.block_stage,bb*block_stage_cap));
+                event(a.block_stage_free);
             }
         } catch (...) { clear(); throw; }
     }
     ~Transfers() { clear(); }
-    void clear() { for(int r=0;r<tp;++r) if(stage[r]) { cudaSetDevice(engine.worker(r).device_id); cudaFree(stage[r]); stage[r]=nullptr; } }
+    void clear() {
+        for(int r=0;r<tp;++r) {
+            cudaSetDevice(engine.worker(r).device_id);
+            auto& a=ranks[r];
+            if(a.xfer_stream) {
+                cudaStreamSynchronize(a.xfer_stream);
+                cudaStreamDestroy(a.xfer_stream);
+            }
+            auto destroy=[](cudaEvent_t ev){if(ev) cudaEventDestroy(ev);};
+            destroy(a.compute_ev);
+            for(auto ev:a.ev_ring) destroy(ev);
+            for(auto ev:a.restore_ev) destroy(ev);
+            destroy(a.block_stage_free);
+            if(a.block_stage) cudaFree(a.block_stage);
+            for(int i=0;i<num_tail_stages;++i) {
+                destroy(a.tail_stage_free[i]);
+                if(a.tail_stage[i]) cudaFree(a.tail_stage[i]);
+            }
+            if(stage[r]) cudaFree(stage[r]);
+        }
+    }
+    void sync_xfer() {
+        for(int r=0;r<tp;++r) if(ranks[r].xfer_stream) {
+            CUDA_CHECK(cudaSetDevice(engine.worker(r).device_id));
+            CUDA_CHECK(cudaStreamSynchronize(ranks[r].xfer_stream));
+        }
+    }
+    void wait_host_ready(const void* p) {
+        std::lock_guard lock(mu);
+        auto it=pending_d2h.find(p);
+        if(it==pending_d2h.end()) return;
+        uint64_t seq=it->second;
+        if(seq>completed_seq) {
+            // Wrapped events cover later work on the same ordered stream.
+            for(int r=0;r<tp;++r) {
+                CUDA_CHECK(cudaSetDevice(engine.worker(r).device_id));
+                auto ev=ranks[r].ev_ring[seq%64];
+                auto status=cudaEventQuery(ev);
+                if(status==cudaErrorNotReady) CUDA_CHECK(cudaEventSynchronize(ev));
+                else CUDA_CHECK(status);
+            }
+            completed_seq=seq;
+        }
+        pending_d2h.erase(it);
+    }
+    void depend(int r) {
+        auto& a=ranks[r];
+        CUDA_CHECK(cudaEventRecord(a.compute_ev,engine.worker(r).stream));
+        CUDA_CHECK(cudaStreamWaitEvent(a.xfer_stream,a.compute_ev));
+    }
     void sync() { for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id)); CUDA_CHECK(cudaStreamSynchronize(w.stream)); } }
     void* block(int r,int b) { return reinterpret_cast<char*>(engine.worker(r).d_global_pool)+size_t(b)*bb; }
     void batch_d2h(const std::vector<std::pair<int,void*>>& jobs) {
+        if(!async_disabled) {
+            for(size_t first=0;first<jobs.size();first+=block_stage_cap) {
+                size_t count=std::min(block_stage_cap,jobs.size()-first);
+                auto seq=next_seq++;
+                for(int r=0;r<tp;++r) {
+                    auto& a=ranks[r]; auto& w=engine.worker(r);
+                    CUDA_CHECK(cudaSetDevice(w.device_id));
+                    if(a.block_stage_busy) CUDA_CHECK(cudaStreamWaitEvent(w.stream,a.block_stage_free));
+                    for(size_t i=0;i<count;++i)
+                        CUDA_CHECK(cudaMemcpyAsync(a.block_stage+i*bb,block(r,jobs[first+i].first),bb,cudaMemcpyDeviceToDevice,w.stream));
+                    depend(r);
+                    for(size_t i=0;i<count;++i)
+                        CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(jobs[first+i].second)+r*bb,a.block_stage+i*bb,bb,cudaMemcpyDeviceToHost,a.xfer_stream));
+                    CUDA_CHECK(cudaEventRecord(a.block_stage_free,a.xfer_stream));
+                    CUDA_CHECK(cudaEventRecord(a.ev_ring[seq%64],a.xfer_stream));
+                    a.block_stage_busy=true;
+                }
+                std::lock_guard lock(mu);
+                for(size_t i=0;i<count;++i) pending_d2h[jobs[first+i].second]=seq;
+            }
+            return;
+        }
         for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id)); for(auto [b,p]:jobs) CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(p)+r*bb,block(r,b),bb,cudaMemcpyDeviceToHost,w.stream)); } sync();
     }
     void batch_h2d(const std::vector<std::pair<int,const void*>>& jobs) {
+        for(auto [b,p]:jobs) wait_host_ready(p);
         for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id)); for(auto [b,p]:jobs) CUDA_CHECK(cudaMemcpyAsync(block(r,b),static_cast<const char*>(p)+r*bb,bb,cudaMemcpyHostToDevice,w.stream)); } sync();
     }
-    void block_d2h(int b,void* p) { for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id)); CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(p)+r*bb,block(r,b),bb,cudaMemcpyDeviceToHost,w.stream)); } sync(); }
-    void block_h2d(int b,const void* p) { for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id)); CUDA_CHECK(cudaMemcpyAsync(block(r,b),static_cast<const char*>(p)+r*bb,bb,cudaMemcpyHostToDevice,w.stream)); } sync(); }
+    void block_d2h(int b,void* p) { batch_d2h({{b,p}}); }
+    void block_h2d(int b,const void* p) { batch_h2d({{b,p}}); }
     void block_d2d(int d,int s) { for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id)); CUDA_CHECK(cudaMemcpyAsync(block(r,d),block(r,s),bb,cudaMemcpyDeviceToDevice,w.stream)); } sync(); }
     void partial(int d,int s,const void* host,int n) {
-        if(n<0||n>kGlobalBlockTokens) throw std::invalid_argument("invalid partial block");
-        for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id));
+        wait_host_ready(host);
+        for(int r=0;r<tp;++r) {
+            auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id));
+            copy_partial(r,d,s,host,n,w.stream);
+        }
+        sync();
+    }
+    void copy_partial(int r,int d,int s,const void* host,int n,cudaStream_t stream) {
+            auto& w=engine.worker(r);
             const char* src=host?static_cast<const char*>(host)+r*bb:static_cast<const char*>(block(r,s)); char* dst=static_cast<char*>(block(r,d));
             if(fp8) {
-                CUDA_CHECK(cudaMemcpyAsync(dst,src,bb,host?cudaMemcpyHostToDevice:cudaMemcpyDeviceToDevice,w.stream));
+                CUDA_CHECK(cudaMemcpyAsync(dst,src,bb,host?cudaMemcpyHostToDevice:cudaMemcpyDeviceToDevice,stream));
             } else {
                 size_t row=size_t(w.shard.local_kv_heads)*kHeadDim*sizeof(__half), plane=kGlobalBlockTokens*row;
-                for(int i=0;i<kNumGlobalLayers*2;++i) CUDA_CHECK(cudaMemcpyAsync(dst+i*plane,src+i*plane,size_t(n)*row,host?cudaMemcpyHostToDevice:cudaMemcpyDeviceToDevice,w.stream));
+                for(int i=0;i<kNumGlobalLayers*2;++i) CUDA_CHECK(cudaMemcpyAsync(dst+i*plane,src+i*plane,size_t(n)*row,host?cudaMemcpyHostToDevice:cudaMemcpyDeviceToDevice,stream));
             }
-        } sync();
+    }
+    char* draft(int r,int slot) {
+        return reinterpret_cast<char*>(engine.worker(r).dflash->ring_ptr())+slot*tb_draft;
     }
     void tail_d2h(int slot,void* host,int len) {
-        for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id));
-            if(fp8) {
-                CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(host)+r*tb,reinterpret_cast<const char*>(w.d_local_ring)+size_t(slot)*tb_target,tb_target,cudaMemcpyDeviceToHost,w.stream));
-            } else {
-                launch_copy_ring_tail_f16(w.d_local_ring,stage[r],slot,len,kNumLocalLayers,kLocalRingStride,kSlidingWindow,w.shard.local_kv_heads,false,w.stream);
-                size_t n=local_tail_elements(len,w.shard.local_kv_heads)*sizeof(__half);
-                CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(host)+r*tb,stage[r],n,cudaMemcpyDeviceToHost,w.stream));
+        int i=tail_stage_cursor;
+        tail_stage_cursor=(i+1)%num_tail_stages;
+        auto seq=next_seq++;
+        for(int r=0;r<tp;++r) {
+            auto& a=ranks[r]; auto& w=engine.worker(r);
+            CUDA_CHECK(cudaSetDevice(w.device_id));
+            char* dst=static_cast<char*>(host)+r*tb;
+            auto kind=async_disabled?cudaMemcpyDeviceToHost:cudaMemcpyDeviceToDevice;
+            if(a.tail_stage_busy[i]) CUDA_CHECK(cudaStreamWaitEvent(w.stream,a.tail_stage_free[i]));
+            char* buf=async_disabled?dst:a.tail_stage[i];
+            if(fp8) CUDA_CHECK(cudaMemcpyAsync(buf,reinterpret_cast<char*>(w.d_local_ring)+slot*tb_target,tb_target,kind,w.stream));
+            else {
+                auto* tmp=async_disabled?stage[r]:reinterpret_cast<__half*>(buf);
+                launch_copy_ring_tail_f16(w.d_local_ring,tmp,slot,len,kNumLocalLayers,kLocalRingStride,kSlidingWindow,w.shard.local_kv_heads,false,w.stream);
+                if(async_disabled) CUDA_CHECK(cudaMemcpyAsync(dst,tmp,tb_target,kind,w.stream));
             }
-            if(tb_draft){int h=w.dflash->local_kv_heads();auto* t=stage[r]+tb_target/sizeof(__half);
-                launch_copy_ring_tail_f16(w.dflash->ring_ptr(),t,slot,len,kDraftNumLayers,kLocalRingStride,kSlidingWindow,h,false,w.stream);
-                CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(host)+r*tb+tb_target,t,draft_tail_elements(len,h)*sizeof(__half),cudaMemcpyDeviceToHost,w.stream));}
-        } sync();
+            if(tb_draft) CUDA_CHECK(cudaMemcpyAsync(buf+tb_target,draft(r,slot),tb_draft,kind,w.stream));
+            if(async_disabled) continue;
+            depend(r);
+            CUDA_CHECK(cudaMemcpyAsync(dst,buf,tb,cudaMemcpyDeviceToHost,a.xfer_stream));
+            CUDA_CHECK(cudaEventRecord(a.tail_stage_free[i],a.xfer_stream));
+            CUDA_CHECK(cudaEventRecord(a.ev_ring[seq%64],a.xfer_stream));
+            a.tail_stage_busy[i]=true;
+        }
+        if(async_disabled) { sync(); return; }
+        std::lock_guard lock(mu);
+        pending_d2h[host]=seq;
+    }
+    void copy_tail(int r,int slot,const void* host,int len,cudaStream_t stream) {
+        auto& w=engine.worker(r);
+        auto* src=static_cast<const char*>(host)+r*tb;
+        if(fp8) CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<char*>(w.d_local_ring)+slot*tb_target,src,tb_target,cudaMemcpyHostToDevice,stream));
+        else {
+            size_t n=local_tail_elements(len,w.shard.local_kv_heads)*sizeof(__half);
+            CUDA_CHECK(cudaMemcpyAsync(stage[r],src,n,cudaMemcpyHostToDevice,stream));
+            launch_copy_ring_tail_f16(w.d_local_ring,stage[r],slot,len,kNumLocalLayers,kLocalRingStride,kSlidingWindow,w.shard.local_kv_heads,true,stream);
+        }
+        if(tb_draft) CUDA_CHECK(cudaMemcpyAsync(draft(r,slot),src+tb_target,tb_draft,cudaMemcpyHostToDevice,stream));
     }
     void tail_h2d(int slot,const void* host,int len) {
-        for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id));
-            if(fp8) {
-                CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<char*>(w.d_local_ring)+size_t(slot)*tb_target,static_cast<const char*>(host)+r*tb,tb_target,cudaMemcpyHostToDevice,w.stream));
-            } else {
-                size_t n=local_tail_elements(len,w.shard.local_kv_heads)*sizeof(__half);
-                CUDA_CHECK(cudaMemcpyAsync(stage[r],static_cast<const char*>(host)+r*tb,n,cudaMemcpyHostToDevice,w.stream));
-                launch_copy_ring_tail_f16(w.d_local_ring,stage[r],slot,len,kNumLocalLayers,kLocalRingStride,kSlidingWindow,w.shard.local_kv_heads,true,w.stream);
-            }
-            if(tb_draft){int h=w.dflash->local_kv_heads();auto* t=stage[r]+tb_target/sizeof(__half);
-                CUDA_CHECK(cudaMemcpyAsync(t,static_cast<const char*>(host)+r*tb+tb_target,draft_tail_elements(len,h)*sizeof(__half),cudaMemcpyHostToDevice,w.stream));
-                launch_copy_ring_tail_f16(w.dflash->ring_ptr(),t,slot,len,kDraftNumLayers,kLocalRingStride,kSlidingWindow,h,true,w.stream);w.dflash->set_ctx_len(slot,len);}
-        } sync();
+        wait_host_ready(host);
+        // Async FP16 unpack shares stage with synchronous prefix upgrades.
+        if(!fp8) sync_xfer();
+        for(int r=0;r<tp;++r) {
+            auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id));
+            copy_tail(r,slot,host,len,w.stream);
+            if(tb_draft) w.dflash->set_ctx_len(slot,len);
+        }
+        sync();
+    }
+    using Sources=std::vector<std::pair<int,const void*>>;
+    void start_restore_h2d(int slot,const Sources& cpu,const Sources& disk,int partial_gpu,
+                           const void* part,int n,const void* tail,int len) {
+        for(auto [b,p]:cpu) wait_host_ready(p);
+        wait_host_ready(part); wait_host_ready(tail);
+        for(int r=0;r<tp;++r) {
+            CUDA_CHECK(cudaSetDevice(engine.worker(r).device_id));
+            depend(r);
+            auto& a=ranks[r]; auto stream=a.xfer_stream;
+            for(auto jobs:{&cpu,&disk}) for(auto [b,p]:*jobs)
+                CUDA_CHECK(cudaMemcpyAsync(block(r,b),static_cast<const char*>(p)+r*bb,bb,cudaMemcpyHostToDevice,stream));
+            if(part) copy_partial(r,partial_gpu,0,part,n,stream);
+            if(tail) copy_tail(r,slot,tail,len,stream);
+            CUDA_CHECK(cudaEventRecord(a.restore_ev[slot],stream));
+        }
+    }
+    bool poll_restore_h2d(int slot) {
+        for(int r=0;r<tp;++r) {
+            CUDA_CHECK(cudaSetDevice(engine.worker(r).device_id));
+            auto status=cudaEventQuery(ranks[r].restore_ev[slot]);
+            if(status==cudaErrorNotReady) return false;
+            CUDA_CHECK(status);
+        }
+        for(int r=0;r<tp;++r) {
+            auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id));
+            CUDA_CHECK(cudaStreamWaitEvent(w.stream,ranks[r].restore_ev[slot]));
+        }
+        return true;
+    }
+    void wait_restore_h2d(int slot) {
+        for(int r=0;r<tp;++r) {
+            CUDA_CHECK(cudaSetDevice(engine.worker(r).device_id));
+            CUDA_CHECK(cudaEventSynchronize(ranks[r].restore_ev[slot]));
+        }
     }
     void tail_d2d(int d,int s) { if(d==s)return;for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id));
         size_t n=tb_target;CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<char*>(w.d_local_ring)+size_t(d)*n,reinterpret_cast<char*>(w.d_local_ring)+size_t(s)*n,n,cudaMemcpyDeviceToDevice,w.stream));
@@ -126,6 +292,7 @@ struct Transfers {
 struct Request {
     IpcCommand cmd;
     std::vector<int32_t> target, committed;
+    std::vector<uint64_t> hashes;
     int slot=-1, pos=0, cached=0, emitted=0, decode_steps=0;
     int32_t pending=0;
     bool decoding=false, prefill_reported=false;
@@ -260,33 +427,27 @@ int run_serve_daemon(const ServeConfig& sc) {
         if (end != mc_env && *end == '\0' && v >= 0 && v <= 1000000) mixed_cap = int(v);
     }
     mixed_cap = std::min(mixed_cap, row_budget);
-    Transfers x(engine);
-    const size_t total_block=x.bb*x.tp, total_tail=x.tb*x.tp;
-    KvCacheConfig cfg; cfg.tp_size=x.tp; cfg.max_batch=engine.max_batch(); cfg.max_context=engine.max_context(); cfg.num_gpu_blocks=engine.num_global_blocks(); cfg.kv_block_bytes=x.bb; cfg.tail_snapshot_bytes=x.tb;
-    cfg.max_cpu_blocks=capacity_bytes(sc.cpu_kv_gb)/total_block; cfg.max_cpu_tail_slots=static_cast<size_t>(sc.cpu_tail_slots);
-    if(!sc.disk_kv_dir.empty()) { cfg.max_disk_blocks=capacity_bytes(sc.disk_kv_gb)/total_block; cfg.max_disk_tail_slots=static_cast<size_t>(sc.disk_tail_slots); }
-    else if(sc.disk_kv_gb>0 || sc.disk_tail_slots>0) throw std::invalid_argument("disk KV directory is required");
     struct PinnedSlabPool {
         struct Bucket {
             size_t slab_bytes = 0;
             std::vector<char*> arenas;
             std::vector<std::pair<char*, char*>> ranges;
             std::vector<void*> free_list;
-            void init(size_t bytes, size_t count) {
-                slab_bytes = bytes;
-                if (!bytes || !count) return;
-                free_list.reserve(count);
-                constexpr size_t kChunk = 16;
-                for (size_t done = 0; done < count; ) {
-                    const size_t n = std::min(kChunk, count - done);
-                    void* raw = nullptr;
-                    if (cudaHostAlloc(&raw, bytes * n, cudaHostAllocPortable) != cudaSuccess || !raw) break;
-                    char* base = static_cast<char*>(raw);
-                    arenas.push_back(base);
-                    ranges.emplace_back(base, base + bytes * n);
-                    for (size_t i = n; i > 0; --i) free_list.push_back(base + (i - 1) * bytes);
-                    done += n;
-                }
+            size_t max_count=0,allocated_count=0,chunk_count=0;
+            void grow(size_t count) {
+                size_t n=std::min(count,max_count-allocated_count);
+                if(!n) return;
+                char* base=nullptr;
+                if(cudaHostAlloc(&base,slab_bytes*n,cudaHostAllocPortable)!=cudaSuccess) return;
+                arenas.push_back(base);
+                ranges.emplace_back(base,base+slab_bytes*n);
+                for(size_t i=n;i>0;--i) free_list.push_back(base+(i-1)*slab_bytes);
+                allocated_count+=n;
+            }
+            void init(size_t bytes,size_t count,size_t initial) {
+                slab_bytes=bytes; max_count=count;
+                chunk_count=std::max<size_t>(64,(64ULL<<20)/std::max<size_t>(bytes,1));
+                grow(initial);
             }
             bool owns(void* p) const {
                 for (auto [lo, hi] : ranges) if (p >= lo && p < hi) return true;
@@ -298,11 +459,12 @@ int run_serve_daemon(const ServeConfig& sc) {
             }
         };
         Bucket tails, blocks;
+        std::function<void(void*)> before_free;
         std::mutex mu;
         double alloc_s = 0.0, free_s = 0.0;
         void init(size_t tb, size_t n_tails, size_t bb, size_t n_blocks) {
-            tails.init(tb, n_tails);
-            blocks.init(bb, n_blocks);
+            tails.init(tb,n_tails,n_tails);
+            blocks.init(bb,n_blocks,512);
         }
         ~PinnedSlabPool() { tails.destroy(); blocks.destroy(); }
         void* alloc(size_t n) {
@@ -315,6 +477,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                     alloc_s += seconds(t0, Clock::now());
                     return p;
                 }
+                if(n==blocks.slab_bytes&&blocks.free_list.empty()) blocks.grow(blocks.chunk_count);
                 if (n == blocks.slab_bytes && !blocks.free_list.empty()) {
                     p = blocks.free_list.back(); blocks.free_list.pop_back();
                     alloc_s += seconds(t0, Clock::now());
@@ -328,6 +491,7 @@ int run_serve_daemon(const ServeConfig& sc) {
         }
         void free(void* p) {
             if (!p) return;
+            if(before_free) before_free(p);
             auto t0 = Clock::now();
             {
                 std::lock_guard<std::mutex> lk(mu);
@@ -343,10 +507,18 @@ int run_serve_daemon(const ServeConfig& sc) {
             return {alloc_s, free_s};
         }
     } host_pool;
-    host_pool.init(total_tail, cfg.max_cpu_tail_slots ? cfg.max_cpu_tail_slots + 4 : 0,
-                   total_block, cfg.max_cpu_tail_slots ? cfg.max_cpu_tail_slots + 32 : 0);
+    Transfers x(engine);
+    const size_t total_block=x.bb*x.tp, total_tail=x.tb*x.tp;
+    KvCacheConfig cfg; cfg.tp_size=x.tp; cfg.max_batch=engine.max_batch(); cfg.max_context=engine.max_context(); cfg.num_gpu_blocks=engine.num_global_blocks(); cfg.kv_block_bytes=x.bb; cfg.tail_snapshot_bytes=x.tb;
+    cfg.max_cpu_blocks=capacity_bytes(sc.cpu_kv_gb)/total_block; cfg.max_cpu_tail_slots=static_cast<size_t>(sc.cpu_tail_slots);
+    if(!sc.disk_kv_dir.empty()) { cfg.max_disk_blocks=capacity_bytes(sc.disk_kv_gb)/total_block; cfg.max_disk_tail_slots=static_cast<size_t>(sc.disk_tail_slots); }
+    else if(sc.disk_kv_gb>0 || sc.disk_tail_slots>0) throw std::invalid_argument("disk KV directory is required");
+    cfg.tool_hold_ms=30000;
+    if(auto env=std::getenv("NVBLINK_KV_TOOL_HOLD_MS")) cfg.tool_hold_ms=std::stoull(env);
     std::unique_ptr<DiskKvStore> disk;
     if(cfg.max_disk_blocks || cfg.max_disk_tail_slots) disk=std::make_unique<DiskKvStore>(sc.disk_kv_dir,total_block,cfg.max_disk_blocks,total_tail,cfg.max_disk_tail_slots);
+    host_pool.init(total_tail,cfg.max_cpu_tail_slots+(disk?4:2),total_block,cfg.max_cpu_blocks+(disk?4096:64));
+    host_pool.before_free=[&](void* p){x.wait_host_ready(p);};
     struct PhaseStats {
         double prefill_fwd_s = 0, prefill_ingest_s = 0;
         uint64_t prefill_fwd_tokens = 0, prefill_fwd_calls = 0;
@@ -369,14 +541,35 @@ int run_serve_daemon(const ServeConfig& sc) {
     op.tail_h2d=[&](int s,const void* p,int n){ auto t0=Clock::now(); x.tail_h2d(s,p,n); ph.tail_h2d_s+=seconds(t0,Clock::now()); ++ph.tail_h2d_calls; };
     op.tail_d2d=[&](int d,int s){x.tail_d2d(d,s);};
     op.reset_slot=[](int){};
-    op.set_block_table=[&](int slot,const int32_t* blocks,int n){std::vector<int32_t> v; if(n) v.assign(blocks,blocks+n); for(int r=0;r<x.tp;++r) engine.worker(r).sync_block_table_slot(slot,v); x.sync();};
+    op.set_block_table=[&](int slot,const int32_t* blocks,int n){std::vector<int32_t> v; if(n) v.assign(blocks,blocks+n); for(int r=0;r<x.tp;++r) engine.worker(r).sync_block_table_slot(slot,v);};
     if(disk) {
         op.disk_alloc_block=[&]{return disk->alloc_block_slot();}; op.disk_free_block=[&](int i){disk->free_block_slot(i);};
         op.disk_alloc_tail=[&]{return disk->alloc_tail_slot();}; op.disk_free_tail=[&](int i){disk->free_tail_slot(i);};
-        op.disk_write_block_async=[&](int i,void* p,auto release){disk->write_block_async(i,p,std::move(release));};
-        op.disk_write_tail_async=[&](int i,void* p,void* part,auto release){disk->write_tail_async(i,p,part,std::move(release));};
-        op.blocks_disk_to_gpu_batch=[&](const std::vector<std::pair<int,int>>& jobs){ std::vector<std::unique_ptr<Pinned>> bufs; std::vector<std::pair<int,void*>> reads; for(auto [gpu,id]:jobs){(void)gpu; bufs.push_back(std::make_unique<Pinned>(total_block)); reads.emplace_back(id,bufs.back()->p);} if(!disk->read_blocks_batch(reads))return false; for(size_t i=0;i<jobs.size();++i)x.block_h2d(jobs[i].first,bufs[i]->p); return true; };
-        op.tail_disk_to_gpu=[&](int slot,int id,int partial,int n,int len){Pinned tail(total_tail),part(partial>=0?total_block:0); if(!disk->read_tail(id,tail.p,part.p))return false; if(partial>=0)x.partial(partial,0,part.p,n); x.tail_h2d(slot,tail.p,len); return true;};
+        op.disk_write_block_async=[&](int i,void* p,auto release){x.wait_host_ready(p);disk->write_block_async(i,p,std::move(release));};
+        op.disk_write_tail_async=[&](int i,void* p,void* part,auto release){x.wait_host_ready(p);x.wait_host_ready(part);disk->write_tail_async(i,p,part,std::move(release));};
+        op.blocks_disk_to_gpu_batch=[&](const std::vector<std::pair<int,int>>& jobs){
+            Transfers::Sources sources;
+            std::vector<std::pair<int,void*>> reads;
+            for(auto [gpu,id]:jobs) {
+                auto ptr=host_pool.alloc(total_block);
+                reads.emplace_back(id,ptr); sources.emplace_back(gpu,ptr);
+            }
+            bool ok=disk->read_blocks_batch(reads);
+            if(ok) x.batch_h2d(sources);
+            for(auto [id,ptr]:reads) host_pool.free(ptr);
+            return ok;
+        };
+        op.tail_disk_to_gpu=[&](int slot,int id,int partial,int n,int len){
+            auto tail=host_pool.alloc(total_tail);
+            auto part=partial>=0?host_pool.alloc(total_block):nullptr;
+            bool ok=disk->read_tail(id,tail,part);
+            if(ok) {
+                if(part) x.partial(partial,0,part,n);
+                x.tail_h2d(slot,tail,len);
+            }
+            host_pool.free(tail); host_pool.free(part);
+            return ok;
+        };
     }
     KvPrefixCacheManager kv(cfg,std::move(op));
     ServerIpc ipc; IpcReadyInfo ready; ready.model=sc.model_dir; ready.max_batch=cfg.max_batch; ready.max_context=cfg.max_context; ready.gpu_kv_blocks=cfg.num_gpu_blocks; ready.gpu_kv_tokens=int64_t(cfg.num_gpu_blocks)*kGlobalBlockTokens; ready.cpu_kv_blocks=cfg.max_cpu_blocks; ipc.start(sc.socket_path,ready);
@@ -386,20 +579,52 @@ int run_serve_daemon(const ServeConfig& sc) {
     auto done=[&](const Req& r,const char* reason){ph.last_work=Clock::now();ipc.send_done(r->cmd.id,reason,int(r->cmd.tokens.size()),r->cached,r->emitted,r->decode_s>0?r->decode_steps/r->decode_s:0);};
     auto release=[&](const Req& r,bool save){if(r->slot>=0){kv.release_slot(r->slot,r->committed,int(r->committed.size()),save);r->slot=-1;}};
     auto remove=[&](const Req& r){active.erase(std::remove(active.begin(),active.end(),r),active.end());};
+    struct RestoringReq {
+        Req request;
+        KvRestoreJob job;
+        bool cancelled=false, transferring=false;
+        std::shared_ptr<DiskReadHandle> blocks_h,tail_h;
+        Transfers::Sources staged;
+        void *tail=nullptr,*part=nullptr;
+    };
+    std::vector<RestoringReq> restoring;
+    // An exception can bypass normal disconnect cleanup. Drain asynchronous
+    // reads of cache-owned host memory before the manager releases it.
+    struct TransferGuard {
+        Transfers& x;
+        ~TransferGuard() {
+            try { x.sync_xfer(); } catch(...) {}
+        }
+    } transfer_guard{x};
+    auto free_staged=[&](RestoringReq& rr) {
+        for(auto [b,p]:rr.staged) host_pool.free(const_cast<void*>(p));
+        host_pool.free(rr.tail); host_pool.free(rr.part);
+    };
+    auto drain_restores=[&] {
+        for(auto& rr:restoring) {
+            if(rr.blocks_h) rr.blocks_h->wait();
+            if(rr.tail_h) rr.tail_h->wait();
+            if(rr.transferring) x.wait_restore_h2d(rr.job.slot);
+            free_staged(rr);
+            kv.cancel_acquire_slot(rr.job);
+        }
+        restoring.clear();
+        x.sync_xfer();
+    };
     bool shutdown=false;
-    auto handle=[&](bool idle){ std::vector<IpcCommand> cmds; if(idle){auto ti=Clock::now();ipc.wait_for_commands(cmds,50);ph.idle_s+=seconds(ti,Clock::now());}else ipc.drain_commands(cmds);
+    auto handle=[&](bool idle){ std::vector<IpcCommand> cmds; if(idle&&!restoring.empty()) ipc.wait_for_commands(cmds,1); else if(idle){auto ti=Clock::now();ipc.wait_for_commands(cmds,50);ph.idle_s+=seconds(ti,Clock::now());}else ipc.drain_commands(cmds);
         for(auto& c:cmds){
             if(c.type==IpcCommandType::Shutdown){shutdown=true;break;}
-            if(c.type==IpcCommandType::ClientDisconnected){for(auto& r:active)release(r,false);active.clear();waiting.clear();preempted.clear();continue;}
-            if(c.type==IpcCommandType::Cancel){for(auto* q:{&waiting,&preempted})for(auto it=q->begin();it!=q->end();)if((*it)->cmd.id==c.id){done(*it,"cancelled");it=q->erase(it);}else ++it; for(size_t i=0;i<active.size();)if(active[i]->cmd.id==c.id){auto r=active[i];release(r,false);done(r,"cancelled");active.erase(active.begin()+i);}else ++i;continue;}
-            if(c.type==IpcCommandType::Stats){auto s=kv.stats();IpcStatsPayload p;for(auto& r:active)(r->decoding?p.active_decode:p.active_prefill)++;p.waiting=int(waiting.size()+preempted.size());p.gpu_blocks_active=s.gpu_blocks_active;p.gpu_blocks_cached=s.gpu_blocks_cached;p.gpu_blocks_free=s.gpu_blocks_free;p.gpu_blocks_total=s.gpu_blocks_total;p.cpu_blocks_cached=s.cpu_blocks_cached;p.cpu_blocks_max=s.cpu_blocks_max;p.cpu_tails_cached=s.cpu_tails_cached;p.cpu_tails_max=s.cpu_tails_max;p.disk_blocks_cached=s.disk_blocks_cached;p.disk_blocks_max=s.disk_blocks_max;p.disk_tails_cached=s.disk_tails_cached;p.disk_tails_max=s.disk_tails_max;p.disk_block_restores=s.disk_block_restores;p.disk_tail_restores=s.disk_tail_restores;p.disk_evictions=s.disk_evictions;p.prefix_hits=s.prefix_hits;p.prefix_misses=s.prefix_misses;p.cpu_block_restores=s.cpu_block_restores;p.cpu_tail_restores=s.cpu_tail_restores;p.cached_tokens_total=s.total_matched_tokens;p.prompt_tokens_total=s.total_prompt_tokens;p.gen_tokens_total=generated;p.mean_accept_len=verify_steps_total?double(verify_tokens_total)/double(verify_steps_total):1.0;p.prefill_fwd_s=ph.prefill_fwd_s;p.prefill_ingest_s=ph.prefill_ingest_s;p.prefill_fwd_tokens=ph.prefill_fwd_tokens;p.prefill_fwd_calls=ph.prefill_fwd_calls;p.draft_s=ph.draft_s;p.verify_fwd_s=ph.verify_fwd_s;p.verify_post_s=ph.verify_post_s;p.verify_steps=ph.verify_steps;p.verify_rows=ph.verify_rows;p.plain_dec_s=ph.plain_dec_s;p.plain_dec_steps=ph.plain_dec_steps;{auto [as,fs]=host_pool.timings();p.tail_alloc_s=as;p.tail_free_s=fs;}p.tail_d2h_s=ph.tail_d2h_s;p.tail_h2d_s=ph.tail_h2d_s;p.tail_d2h_calls=ph.tail_d2h_calls;p.tail_h2d_calls=ph.tail_h2d_calls;for(int r=0;r<engine.tp_size();++r){p.cublas_tune_s+=engine.worker(r).cublas.nvfp4_tune_s;p.cublas_tune_calls+=engine.worker(r).cublas.nvfp4_tune_calls;}p.idle_s=ph.idle_s;p.active_span_s=ph.has_work?seconds(ph.first_work,ph.last_work):0.0;ipc.send_stats(p);continue;}
+            if(c.type==IpcCommandType::ClientDisconnected){drain_restores();for(auto& r:active)release(r,false);active.clear();waiting.clear();preempted.clear();continue;}
+            if(c.type==IpcCommandType::Cancel){for(auto& rr:restoring) if(rr.request->cmd.id==c.id) rr.cancelled=true; for(auto* q:{&waiting,&preempted})for(auto it=q->begin();it!=q->end();)if((*it)->cmd.id==c.id){done(*it,"cancelled");it=q->erase(it);}else ++it; for(size_t i=0;i<active.size();)if(active[i]->cmd.id==c.id){auto r=active[i];release(r,false);done(r,"cancelled");active.erase(active.begin()+i);}else ++i;continue;}
+            if(c.type==IpcCommandType::Stats){auto s=kv.stats();IpcStatsPayload p;p.active_prefill=int(restoring.size());for(auto& r:active)(r->decoding?p.active_decode:p.active_prefill)++;p.waiting=int(waiting.size()+preempted.size());p.gpu_blocks_active=s.gpu_blocks_active;p.gpu_blocks_cached=s.gpu_blocks_cached;p.gpu_blocks_free=s.gpu_blocks_free;p.gpu_blocks_total=s.gpu_blocks_total;p.cpu_blocks_cached=s.cpu_blocks_cached;p.cpu_blocks_max=s.cpu_blocks_max;p.cpu_tails_cached=s.cpu_tails_cached;p.cpu_tails_max=s.cpu_tails_max;p.disk_blocks_cached=s.disk_blocks_cached;p.disk_blocks_max=s.disk_blocks_max;p.disk_tails_cached=s.disk_tails_cached;p.disk_tails_max=s.disk_tails_max;p.disk_block_restores=s.disk_block_restores;p.disk_tail_restores=s.disk_tail_restores;p.disk_evictions=s.disk_evictions;p.prefix_hits=s.prefix_hits;p.prefix_misses=s.prefix_misses;p.cpu_block_restores=s.cpu_block_restores;p.cpu_tail_restores=s.cpu_tail_restores;p.cached_tokens_total=s.total_matched_tokens;p.prompt_tokens_total=s.total_prompt_tokens;p.gen_tokens_total=generated;p.mean_accept_len=verify_steps_total?double(verify_tokens_total)/double(verify_steps_total):1.0;p.prefill_fwd_s=ph.prefill_fwd_s;p.prefill_ingest_s=ph.prefill_ingest_s;p.prefill_fwd_tokens=ph.prefill_fwd_tokens;p.prefill_fwd_calls=ph.prefill_fwd_calls;p.draft_s=ph.draft_s;p.verify_fwd_s=ph.verify_fwd_s;p.verify_post_s=ph.verify_post_s;p.verify_steps=ph.verify_steps;p.verify_rows=ph.verify_rows;p.plain_dec_s=ph.plain_dec_s;p.plain_dec_steps=ph.plain_dec_steps;{auto [as,fs]=host_pool.timings();p.tail_alloc_s=as;p.tail_free_s=fs;}p.tail_d2h_s=ph.tail_d2h_s;p.tail_h2d_s=ph.tail_h2d_s;p.tail_d2h_calls=ph.tail_d2h_calls;p.tail_h2d_calls=ph.tail_h2d_calls;for(int r=0;r<engine.tp_size();++r){p.cublas_tune_s+=engine.worker(r).cublas.nvfp4_tune_s;p.cublas_tune_calls+=engine.worker(r).cublas.nvfp4_tune_calls;}p.idle_s=ph.idle_s;p.active_span_s=ph.has_work?seconds(ph.first_work,ph.last_work):0.0;ipc.send_stats(p);continue;}
             if(c.type!=IpcCommandType::Submit)continue;
-            bool duplicate=std::any_of(active.begin(),active.end(),[&](auto& r){return r->cmd.id==c.id;})||std::any_of(waiting.begin(),waiting.end(),[&](auto& r){return r->cmd.id==c.id;})||std::any_of(preempted.begin(),preempted.end(),[&](auto& r){return r->cmd.id==c.id;});
+            bool duplicate=std::any_of(restoring.begin(),restoring.end(),[&](auto& rr){return rr.request->cmd.id==c.id;})||std::any_of(active.begin(),active.end(),[&](auto& r){return r->cmd.id==c.id;})||std::any_of(waiting.begin(),waiting.end(),[&](auto& r){return r->cmd.id==c.id;})||std::any_of(preempted.begin(),preempted.end(),[&](auto& r){return r->cmd.id==c.id;});
             if(!c.parse_error.empty() || duplicate || c.tokens.empty() || c.tokens.size()>=size_t(cfg.max_context) || c.max_tokens<1 || !std::isfinite(c.temperature) || c.temperature<0 || !std::isfinite(c.top_p) || c.top_p<=0 || c.top_p>1 || std::any_of(c.tokens.begin(),c.tokens.end(),[&](int t){return t<0||t>=engine.config().vocab_size;})){ipc.send_error(c.id,c.parse_error.empty()?"invalid request parameters":c.parse_error);continue;}
             auto r=std::make_shared<Request>();r->cmd=std::move(c);r->target=r->cmd.tokens;r->submitted_at=Clock::now();if(!ph.has_work){ph.has_work=true;ph.first_work=ph.last_work=Clock::now();}waiting.push_back(r);
         }
     };
-    auto capacity=[&](const Req& r,int need){while(!kv.ensure_slot_capacity(r->slot,need)){Req victim;for(auto& v:active)if(v!=r&&(!victim || (victim->decoding&&!v->decoding) || (v->decoding==victim->decoding && v->cmd.id>victim->cmd.id)))victim=v;if(!victim)return false;kv.preempt_slot_to_cpu(victim->slot,victim->committed,int(victim->committed.size()));victim->slot=-1;remove(victim);if(victim->decoding){victim->target=victim->committed;victim->target.push_back(victim->pending);victim->decoding=false;}victim->pos=0;victim->draft_ctx_len=0;victim->draft_valid_from=0;victim->draft_ready=false;victim->committed.clear();preempted.push_back(victim);}return true;};
+    auto capacity=[&](const Req& r,int need){while(!kv.ensure_slot_capacity(r->slot,need)){Req victim;for(auto& v:active)if(v!=r&&(!victim || (victim->decoding&&!v->decoding) || (v->decoding==victim->decoding && v->cmd.id>victim->cmd.id)))victim=v;if(!victim)return false;kv.preempt_slot_to_cpu(victim->slot,victim->committed,int(victim->committed.size()));victim->slot=-1;remove(victim);if(victim->decoding){victim->hashes.clear();victim->target=victim->committed;victim->target.push_back(victim->pending);victim->decoding=false;}victim->pos=0;victim->draft_ctx_len=0;victim->draft_valid_from=0;victim->draft_ready=false;victim->committed.clear();preempted.push_back(victim);}return true;};
     auto sample=[&](const Req& r,uint64_t pos){return ServeSampleParams{r->cmd.temperature,r->cmd.top_p,r->cmd.top_k,r->cmd.seed,pos};};
     auto emit=[&](const Req& r,int32_t token){ipc.send_tokens(r->cmd.id,{token});++r->emitted;++generated;bool stop=std::find(r->cmd.stop_token_ids.begin(),r->cmd.stop_token_ids.end(),token)!=r->cmd.stop_token_ids.end();if(stop||r->emitted>=r->cmd.max_tokens || int(r->committed.size())>=cfg.max_context){release(r,true);done(r,stop?"stop":"length");remove(r);return;}r->pending=token;r->decoding=true;};
     auto mark_returning_warm=[&](const Req& r){ if(r->pos>0 && r->pos>find_system_checkpoint_pos(r->target)) r->is_returning_warm=true; };
@@ -1038,37 +1263,108 @@ int run_serve_daemon(const ServeConfig& sc) {
         verified=std::move(vb.group);
         return true;
     };
+    auto activate=[&](const Req& r,const AcquireResult& acquired) {
+        r->slot=acquired.slot;r->pos=acquired.matched_tokens;
+        r->sys_ckpt_pos=sys_disabled?0:find_system_checkpoint_pos(r->target);r->is_returning_warm=false;mark_returning_warm(r);
+        if(r->sys_ckpt_pos<=r->pos) r->sys_ckpt_pos=0;
+        r->next_interval_ckpt=ckpt_interval>=64 && r->pos/ckpt_interval < (2147483647/ckpt_interval)-1 ? (r->pos/ckpt_interval+1)*ckpt_interval : 0;
+        if(engine.has_dflash2()){engine.dflash2_set_ctx_len(r->slot,r->pos);r->draft_ctx_len=r->pos;r->draft_valid_from=std::max(0,r->pos-kSlidingWindow);}
+        if(!r->prefill_reported)r->cached=acquired.matched_tokens;
+        r->committed.assign(r->target.begin(),r->target.begin()+r->pos);
+        active.push_back(r);
+    };
+    auto start_h2d=[&](RestoringReq& rr) {
+        auto& j=rr.job;
+        auto t0=Clock::now();
+        x.start_restore_h2d(j.slot,j.cpu_blocks,rr.staged,j.partial_gpu_block,
+                            rr.part?rr.part:j.cpu_part_ptr,j.partial_len,
+                            rr.tail?rr.tail:j.cpu_tail_ptr,j.matched_tokens);
+        if(!j.idle_gpu_hit) {
+            ph.tail_h2d_s+=seconds(t0,Clock::now());
+            ++ph.tail_h2d_calls;
+        }
+        rr.transferring=true;
+    };
+    auto poll_restores=[&] {
+        for(auto it=restoring.begin();it!=restoring.end();) {
+            auto& rr=*it;
+            if(!rr.transferring) {
+                if((rr.blocks_h&&!rr.blocks_h->is_done())||(rr.tail_h&&!rr.tail_h->is_done())) { ++it; continue; }
+                if(!rr.cancelled&&(!rr.blocks_h||rr.blocks_h->ok())&&(!rr.tail_h||rr.tail_h->ok())) start_h2d(rr);
+            }
+            if(rr.transferring&&!x.poll_restore_h2d(rr.job.slot)) { ++it; continue; }
+            free_staged(rr);
+            auto r=rr.request;
+            if(rr.cancelled) {
+                kv.cancel_acquire_slot(rr.job);
+                done(r,"cancelled");
+            } else {
+                auto res=kv.finish_acquire_slot(rr.job,rr.transferring);
+                if(res.ok) activate(r,res);
+                else ipc.send_error(r->cmd.id,"insufficient KV capacity");
+            }
+            it=restoring.erase(it);
+        }
+    };
     while(!shutdown && !stop_requested) {
         handle(active.empty() && waiting.empty() && preempted.empty());
         if(shutdown||stop_requested)break;
-        int projected=0; for(auto& r:active)projected+=(int(r->decoding?r->committed.size()+1:r->target.size())+31)/32;
-        while(active.size()<size_t(cfg.max_batch) && (!preempted.empty()||!waiting.empty())) {
+        poll_restores();
+        int projected=0, inflight_disk=0;
+        for(auto& r:active) projected+=(int(r->decoding?r->committed.size()+1:r->target.size())+31)/32;
+        for(auto& rr:restoring) {
+            projected+=(int(rr.request->target.size())+31)/32;
+            if(rr.tail_h||rr.blocks_h) ++inflight_disk;
+        }
+        while(active.size()+restoring.size()<size_t(cfg.max_batch) && (!preempted.empty()||!waiting.empty())) {
             auto& q=preempted.empty()?waiting:preempted;
             size_t pick=q.size(); int best=-1;
             for(size_t i=0;i<q.size() && i<96;++i) {
-                int blocks=(int(q[i]->target.size())+31)/32;
-                if(!active.empty() && projected+blocks>watermark)continue;
-                int match=kv.peek_match_length(q[i]->target);
+                auto& r=q[i];
+                int blocks=(int(r->target.size())+31)/32;
+                if((!active.empty()||!restoring.empty())&&projected+blocks>watermark) continue;
+                if(r->hashes.empty()) kv.compute_prefix_hashes(r->target,r->hashes);
+                if(!restoring.empty()&&kv.is_prefix_restoring(r->target,r->hashes)) continue;
+                int match=kv.peek_match_length_hashed(r->target,r->hashes);
+                if(inflight_disk>=2&&match&&kv.prefix_needs_disk(r->target,r->hashes,match)) continue;
+                if(i==0&&head_skips>=16) { pick=0; break; }
                 if(pick==q.size() || match>best){pick=i;best=match;}
-            }
-            if(head_skips>=16 && pick!=0) {
-                int first_blocks=(int(q.front()->target.size())+31)/32;
-                if(!active.empty() && projected+first_blocks>watermark) break;
-                pick=0;
             }
             if(pick==q.size())break;
             if(pick==0) head_skips=0; else ++head_skips;
             Req r=q[pick]; int initial=std::min(int(r->target.size()),sc.prefill_chunk);
-            auto acquired=kv.acquire_slot_for_prompt(r->target,initial);
-            if(!acquired.ok){if(active.empty()){ipc.send_error(r->cmd.id,"insufficient KV capacity");q.erase(q.begin()+pick);continue;}break;}
-            q.erase(q.begin()+pick);r->slot=acquired.slot;r->pos=acquired.matched_tokens;
-            r->sys_ckpt_pos=sys_disabled?0:find_system_checkpoint_pos(r->target);r->is_returning_warm=false;mark_returning_warm(r);
-            if(r->sys_ckpt_pos<=r->pos) r->sys_ckpt_pos=0;
-            r->next_interval_ckpt=ckpt_interval>=64 && r->pos/ckpt_interval < (2147483647/ckpt_interval)-1 ? (r->pos/ckpt_interval+1)*ckpt_interval : 0;
-            if(engine.has_dflash2() && r->pos>0){engine.dflash2_set_ctx_len(r->slot,r->pos);r->draft_ctx_len=r->pos;r->draft_valid_from=std::max(0,r->pos-kSlidingWindow);}
-            if(!r->prefill_reported)r->cached=acquired.matched_tokens;
-            r->committed.assign(r->target.begin(),r->target.begin()+r->pos);
-            active.push_back(r);projected+=(int(r->target.size())+31)/32;
+            BeginAcquireResult begin;
+            AcquireResult acquired;
+            if(x.async_disabled) acquired=kv.acquire_slot_for_prompt_hashed(r->target,r->hashes,initial);
+            else {
+                begin=kv.begin_acquire_slot_for_prompt_hashed(r->target,r->hashes,initial);
+                acquired={begin.ok,begin.slot,begin.matched_tokens,std::move(begin.gpu_blocks)};
+            }
+            if(!acquired.ok) {
+                if(active.empty()&&restoring.empty()) { ipc.send_error(r->cmd.id,"insufficient KV capacity"); q.erase(q.begin()+pick); continue; }
+                break;
+            }
+            q.erase(q.begin()+pick);
+            projected+=(int(r->target.size())+31)/32;
+            if(!begin.needs_async_restore) { activate(r,acquired); continue; }
+            auto& rr=restoring.emplace_back();
+            rr.request=r; rr.job=std::move(begin.job);
+            auto& j=rr.job;
+            if(!j.disk_blocks.empty()) {
+                std::vector<std::pair<int,void*>> reads;
+                for(auto [gpu,id]:j.disk_blocks) {
+                    auto ptr=host_pool.alloc(total_block);
+                    reads.emplace_back(id,ptr); rr.staged.emplace_back(gpu,ptr);
+                }
+                rr.blocks_h=disk->read_blocks_batch_async(reads);
+            }
+            if(j.disk_tail_slot>=0) {
+                rr.tail=host_pool.alloc(total_tail);
+                if(j.partial_gpu_block>=0) rr.part=host_pool.alloc(total_block);
+                rr.tail_h=disk->read_tail_async(j.disk_tail_slot,rr.tail,rr.part);
+            }
+            if(rr.blocks_h||rr.tail_h) ++inflight_disk;
+            else start_h2d(rr);
         }
         Req prefill; for(auto& r:active)if(!r->decoding){prefill=r;break;}
         // Try one forward over prefill chunks + tree-verify rows before the separate paths.
@@ -1179,6 +1475,7 @@ int run_serve_daemon(const ServeConfig& sc) {
         run_plain(dp.plain_group);
     }
     for(auto& r:active)release(r,false);
+    drain_restores();
     ipc.stop();
     return 0;
  } catch(const std::exception& e) { std::cerr<<"serve: "<<e.what()<<'\n'; return 1; }

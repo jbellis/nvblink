@@ -7,6 +7,12 @@
 #include <vector>
 
 namespace nvb {
+struct DiskReadHandle {
+ virtual ~DiskReadHandle() = default;
+ virtual bool is_done() const = 0;
+ virtual bool ok() const = 0;
+ virtual bool wait() = 0;
+};
 // Fixed-size, private scratch slabs. Slots must not be reused until freed.
 class DiskKvStore {
 public:
@@ -24,6 +30,9 @@ public:
  void write_tail_async(int slot, void* tail_buf, void* part_buf, std::function<void(void*)> release_fn);
  void wait_block(int slot);
  void wait_tail(int slot);
+ // Keep slots and destination buffers alive until completion.
+ std::shared_ptr<DiskReadHandle> read_blocks_batch_async(const std::vector<std::pair<int,void*>>& jobs);
+ std::shared_ptr<DiskReadHandle> read_tail_async(int slot,void* tail_dst,void* part_dst);
  bool read_blocks_batch(const std::vector<std::pair<int, void*>>& jobs);
  bool read_tail(int slot, void* tail_dst, void* part_dst);
 private:

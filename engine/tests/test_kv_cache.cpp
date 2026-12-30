@@ -1,3 +1,5 @@
+#include <thread>
+#include <chrono>
 #include "../src/target_kv_layout.hpp"
 static_assert(nvb::global_block_bytes(2)==425984);
 static_assert(nvb::global_block_bytes(1)==212992);
@@ -212,7 +214,128 @@ void intermediate_preserves_lineage() {
  f.write(x.slot,t,192,193); cache.save_intermediate_checkpoint(x.slot,t,true);
  assert(!cache.has_checkpoint_prefix(t,96)); assert(cache.has_checkpoint_prefix(t,64)); cache.release_slot(x.slot,t,193,false);
 }
+void split_restore(bool disk,bool success,bool idle) {
+ Fake f(5,3); FakeDisk storage(f);
+ auto c=config(5,3,disk?0:2,disk?0:1);
+ if(disk) { c.max_disk_blocks=2; c.max_disk_tail_slots=1; }
+ auto ops=storage.ops();
+ KvPrefixCacheManager cache(c,ops);
+ std::vector<int32_t> t(66,7),other(160,9);
+ std::vector<uint64_t> hashes;
+ cache.compute_prefix_hashes(t,hashes);
+ auto cold=cache.begin_acquire_slot_for_prompt_hashed(t,hashes,66);
+ assert(cold.ok&&!cold.needs_async_restore);
+ f.write(cold.slot,t,0,65);
+ if(idle) cache.release_slot(cold.slot,t,65,true);
+ else assert(cache.preempt_slot_to_cpu(cold.slot,t,65));
+ auto pressure=cache.acquire_slot_for_prompt(other,128);
+ assert(pressure.ok);
+ cache.release_slot(pressure.slot,other,0,false);
+ assert(cache.prefix_needs_disk(t,hashes,65)==disk);
+ auto begin=cache.begin_acquire_slot_for_prompt_hashed(t,hashes,66);
+ assert(begin.ok&&begin.needs_async_restore&&begin.matched_tokens==65);
+ auto& j=begin.job;
+ assert(j.idle_gpu_hit==idle&&!j.restoring_nodes.empty());
+ assert(cache.is_prefix_restoring(t,hashes));
+ assert(!cache.begin_acquire_slot_for_prompt_hashed(t,hashes,66).ok);
+ assert(bool(j.cpu_tail_ptr)==(!idle&&!disk));
+ assert((j.disk_tail_slot>=0)==(!idle&&disk));
+ // Fill all unreserved GPU slots, compete for the pinned tail, then force eviction.
+ pressure=cache.acquire_slot_for_prompt(other,64);
+ assert(pressure.ok);
+ f.write(pressure.slot,other,0,64);
+ cache.preempt_slot_to_cpu(pressure.slot,other,64);
+ std::vector<int32_t> third(64,99);
+ pressure=cache.acquire_slot_for_prompt(third,64);
+ assert(pressure.ok&&cache.is_prefix_restoring(t,hashes));
+ cache.release_slot(pressure.slot,third,0,false);
+ if(success) {
+  for(auto [b,p]:j.cpu_blocks) ops.block_h2d(b,p);
+  assert(ops.blocks_disk_to_gpu_batch(j.disk_blocks));
+  if(j.disk_tail_slot>=0) assert(ops.tail_disk_to_gpu(j.slot,j.disk_tail_slot,j.partial_gpu_block,1,65));
+  if(j.cpu_tail_ptr) { ops.tail_h2d(j.slot,j.cpu_tail_ptr,65); ops.block_partial_h2d(j.partial_gpu_block,j.cpu_part_ptr,1); }
+ }
+ auto r=cache.finish_acquire_slot(j,success);
+ assert(r.ok&&r.matched_tokens==(success?65:0)&&!cache.is_prefix_restoring(t,hashes));
+ if(success) f.check(r.slot,t,65);
+ else assert(cache.peek_match_length(t)==0);
+ cache.release_slot(r.slot,t,0,false);
+ assert(cache.stats().active_slots==0);
+}
+void overlapping_commit(bool success) {
+ Fake f(4,2);
+ KvPrefixCacheManager cache(config(4,2,2,1),f.ops());
+ std::vector<int32_t> t(65,7),other(128,9);
+ auto source=cache.acquire_slot_for_prompt(t,64);
+ f.write(source.slot,t,0,64);
+ assert(cache.preempt_slot_to_cpu(source.slot,t,64));
+ auto pressure=cache.acquire_slot_for_prompt(other,128);
+ cache.release_slot(pressure.slot,other,0,false);
+ std::vector<uint64_t> hashes;
+ cache.compute_prefix_hashes(t,hashes);
+ auto begin=cache.begin_acquire_slot_for_prompt_hashed(t,hashes,64);
+ assert(begin.needs_async_restore&&begin.job.cpu_blocks.size()==2);
+ // A different prompt can commit exactly the prefix being restored.
+ std::vector<int32_t> prefix(64,7);
+ auto peer=cache.acquire_slot_for_prompt(prefix,64);
+ assert(peer.ok);
+ f.write(peer.slot,prefix,0,64);
+ cache.commit_full_blocks(peer.slot,prefix,64);
+ cache.release_slot(peer.slot,prefix,64,false);
+ assert(cache.stats().cpu_blocks_cached==2);
+ auto ops=f.ops();
+ for(auto [b,p]:begin.job.cpu_blocks) ops.block_h2d(b,p);
+ ops.tail_h2d(begin.slot,begin.job.cpu_tail_ptr,64);
+ auto res=cache.finish_acquire_slot(begin.job,success);
+ assert(res.ok&&cache.stats().cpu_blocks_cached==0);
+ if(success) f.check(res.slot,t,64);
+ cache.release_slot(res.slot,t,0,false);
+ assert(cache.stats().gpu_blocks_active==0);
+}
+void block_priority() {
+ Fake f(8,1); auto ops=f.ops();
+ std::vector<int> copied;
+ auto copy=ops.block_d2h;
+ ops.block_d2h=[&](int b,void* p){copied.push_back(b);copy(b,p);};
+ KvPrefixCacheManager cache(config(8,1,8,4),ops);
+ std::vector<int> ids;
+ for(int k=0;k<4;++k) {
+  std::vector<int32_t> t(64,k);
+  auto x=cache.acquire_slot_for_prompt(t,64); assert(x.ok);
+  ids.push_back(x.gpu_blocks.front());
+  f.write(x.slot,t,0,64);
+  if(k==1) cache.save_prefill_checkpoint(x.slot,t);
+  else if(k==3) cache.commit_full_blocks(x.slot,t,64);
+  else cache.save_intermediate_checkpoint(x.slot,t,k==0);
+  cache.release_slot(x.slot,t,64,false);
+ }
+ auto x=cache.acquire_slot_for_prompt(std::vector<int32_t>(256,88),64);
+ assert(x.ok&&copied.empty());
+ assert(cache.ensure_slot_capacity(x.slot,256));
+ assert(copied.size()==6&&copied[0]==ids[2]&&copied[2]==ids[1]&&copied[4]==ids[0]);
+ cache.release_slot(x.slot,{},0,false);
+}
+void hold_priority(bool expire) {
+ Fake f(8,1); auto c=config(8,1,8,2); c.tool_hold_ms=expire?100:30000;
+ KvPrefixCacheManager cache(c,f.ops());
+ std::vector<int32_t> a(65,1),b(65,2),d(65,3);
+ auto save=[&](auto& t){
+  auto x=cache.acquire_slot_for_prompt(t,64); assert(x.ok);
+  f.write(x.slot,t,0,64); assert(cache.preempt_slot_to_cpu(x.slot,t,64));
+ };
+ save(a);
+ if(expire) std::this_thread::sleep_for(std::chrono::milliseconds(120));
+ save(b);
+ auto hit=cache.acquire_slot_for_prompt(a,64); assert(hit.matched_tokens==64);
+ cache.release_slot(hit.slot,a,64,false);
+ save(d);
+ assert(cache.peek_match_length(a)==(expire?0:64));
+ assert(cache.peek_match_length(b)==(expire?64:0));
+}
 int main() {
+ for(bool disk:{true,false}) for(bool success:{true,false}) for(bool idle:{true,false}) split_restore(disk,success,idle);
+ overlapping_commit(true); overlapping_commit(false);
+ block_priority(); hold_priority(true); hold_priority(false);
  intermediate_and_upgrade(); intermediate_keeps_matched_checkpoint_hot(); intermediate_preserves_lineage();
  superseded_tail_eviction(); superseded_disk_tail_eviction(); disk_pressure(); disk_commit(); disk_idle_failure(); disk_shared_prefix_cold_oom(); disk_failed_block_cascades_gc(); disk_tail_cascade(); disk_randomized();
  disk_roundtrip(0,0,false,false); disk_roundtrip(1,1,false,false); disk_roundtrip(0,0,true,false); disk_roundtrip(0,0,false,true);
@@ -295,6 +418,30 @@ int main() {
   for(int n=1;n<=96;++n) { cache.commit_full_blocks(x.slot,t,n); cache.commit_full_blocks(y.slot,t,n); }
   assert(cache.stats().gpu_blocks_active==3); cache.release_slot(x.slot,t,96,false); assert(cache.stats().gpu_blocks_active==3);
   cache.release_slot(y.slot,t,96,false); assert(cache.stats().gpu_blocks_cached==3); assert(cache.stats().gpu_blocks_free==5);
+ }
+ // Cancelling an in-flight restore preserves healthy disk/idle checkpoints for the next caller.
+ for(bool idle : {false, true}) {
+  Fake f2(5,3); FakeDisk storage(f2);
+  auto c=config(5,3,0,0); c.max_disk_blocks=2; c.max_disk_tail_slots=1;
+  auto ops=storage.ops();
+  KvPrefixCacheManager cache(c,ops);
+  std::vector<int32_t> t(66,13), other(160,29);
+  std::vector<uint64_t> hashes; cache.compute_prefix_hashes(t,hashes);
+  auto cold=cache.acquire_slot_for_prompt_hashed(t,hashes,66); assert(cold.ok);
+  f2.write(cold.slot,t,0,65);
+  if(idle) cache.release_slot(cold.slot,t,65,true);
+  else assert(cache.preempt_slot_to_cpu(cold.slot,t,65));
+  auto pressure=cache.acquire_slot_for_prompt(other,128); assert(pressure.ok);
+  cache.release_slot(pressure.slot,other,0,false);
+  auto begin=cache.begin_acquire_slot_for_prompt_hashed(t,hashes,66);
+  assert(begin.ok&&begin.needs_async_restore&&begin.job.idle_gpu_hit==idle);
+  cache.cancel_acquire_slot(begin.job);
+  assert(!cache.is_prefix_restoring(t,hashes));
+  assert(cache.peek_match_length_hashed(t,hashes)==65);
+  assert(cache.stats().active_slots==0 && cache.stats().idle_cached_slots==(idle?1:0));
+  auto retry=cache.acquire_slot_for_prompt_hashed(t,hashes,66);
+  assert(retry.ok&&retry.matched_tokens==65); f2.check(retry.slot,t,65);
+  cache.release_slot(retry.slot,t,65,false);
  }
  assert(m.stats().active_slots==0); std::cout<<"kv cache tests passed\n";
 }

@@ -45,8 +45,12 @@ static void run(const char* dir, bool require_direct=false, bool require_buffere
   store.write_block_async(b,alloc(5000,43),release);
   store.write_tail_async(t,alloc(7000,44),alloc(5000,45),release);
   std::vector<char> x(5000),y(5000),tail(7000),part(5000);
-  assert(store.read_blocks_batch({{a,x.data()},{b,y.data()}}));
-  assert(store.read_tail(t,tail.data(),part.data()));
+  assert(!store.read_blocks_batch_async({{-1,x.data()}})->wait());
+  assert(!store.read_tail_async(-1,tail.data(),nullptr)->wait());
+  auto batch=store.read_blocks_batch_async({{a,x.data()},{b,y.data()}});
+  auto stripe=store.read_tail_async(t,tail.data(),part.data());
+  assert(batch->wait()&&stripe->wait());
+
   for(char v:x) assert(v==42);
   for(char v:y) assert(v==43);
   for(char v:tail) assert(v==44);
@@ -82,9 +86,12 @@ static void bounded(const char* dir) {
   {std::unique_lock lock(mu); assert(cv.wait_for(lock,std::chrono::seconds(10),[&]{return entered;}));}
   std::thread writer([&]{if(tail) store.write_tail_async(tails[1],make(8192,12),nullptr,release); else store.write_block_async(blocks[1],make(4096,12),release); submitted=true;});
   std::vector<char> first(tail?8192:4096),second(tail?8192:4096);
-  std::thread reader([&]{if(tail) assert(store.read_tail(tails[0],first.data(),nullptr)); else assert(store.read_blocks_batch({{blocks[0],first.data()}}));});
+  auto empty=store.read_blocks_batch_async({});
+  assert(empty->is_done()&&empty->ok()&&empty->wait());
+  auto h=tail?store.read_tail_async(tails[0],first.data(),nullptr):store.read_blocks_batch_async({{blocks[0],first.data()}});
+  assert(!h->is_done()&&!h->ok());
   std::this_thread::sleep_for(std::chrono::milliseconds(10)); assert(!submitted);
-  {std::lock_guard lock(mu); allow=true;} cv.notify_all(); writer.join(); reader.join(); assert(submitted);
+  {std::lock_guard lock(mu); allow=true;} cv.notify_all(); writer.join(); assert(h->wait()&&h->is_done()&&h->ok()); assert(submitted);
   if(tail) assert(store.read_tail(tails[1],second.data(),nullptr)); else assert(store.read_blocks_batch({{blocks[0],first.data()},{blocks[1],second.data()}}));
   for(char c:first) assert(c==11);
   for(char c:second) assert(c==12);

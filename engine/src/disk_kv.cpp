@@ -86,14 +86,26 @@ struct DiskKvStore::Impl {
   if(part) v.push_back({part,block_bytes,aligned(tail_bytes)});
   return v;
  }
- struct BatchState {
-  std::atomic<size_t> left; std::atomic<bool> ok{true}; std::mutex done_mu; std::condition_variable done_cv;
+ struct BatchState final : DiskReadHandle {
+  std::atomic<size_t> left; std::atomic<bool> success_{true}; std::mutex done_mu; std::condition_variable done_cv;
   explicit BatchState(size_t n):left(n) {}
-  void finish(bool success) { std::lock_guard lock(done_mu); if(!success) ok=false; if(--left==0) done_cv.notify_one(); }
-  bool wait() { std::unique_lock lock(done_mu); done_cv.wait(lock,[&]{return left==0;}); return ok; }
+  void finish(bool success) { std::lock_guard lock(done_mu); if(!success) success_=false; if(--left==0) done_cv.notify_all(); }
+  bool is_done() const override { return left==0; }
+  bool ok() const override { return is_done()&&success_; }
+  static auto failed() { auto h=std::make_shared<BatchState>(0); h->success_=false; return h; }
+  bool wait() override { std::unique_lock lock(done_mu); done_cv.wait(lock,[&]{return left==0;}); return ok(); }
  };
  static void publish(std::deque<std::function<void()>>& queue,std::vector<std::function<void()>>& tasks) {
   size_t orig=queue.size(); try { for(auto& task:tasks) queue.push_back(std::move(task)); } catch(...) { queue.resize(orig); throw; }
+ }
+ // Waiting readers must not starve the writes they depend on. Promote
+ // already queued writes first, including every stripe of a pending tail.
+ void publish_reads(bool pending,std::vector<std::function<void()>>& tasks) {
+  if(pending) while(!write_queue.empty()) {
+   read_queue.push_back(std::move(write_queue.front()));
+   write_queue.pop_front();
+  }
+  publish(read_queue,tasks);
  }
  void write_tail(int id,void* tail,void* part,std::function<void(void*)> release_fn) {
   auto v=pieces(tail,part);
@@ -111,12 +123,17 @@ struct DiskKvStore::Impl {
   std::unique_lock lock(mu); if(!valid(tails,id)||tails.pending[id]) throw std::invalid_argument("invalid or busy disk KV slot"); cv.wait(lock,[&]{return tails.active<max_inflight_tails_;}); if(!valid(tails,id)||tails.pending[id]) throw std::invalid_argument("invalid or busy disk KV slot");
   publish(write_queue,tasks); tails.pending[id]=true; ++tails.active; lock.unlock(); cv.notify_all();
  }
- bool read_tail(int id,void* tail,void* part) {
+ std::shared_ptr<DiskReadHandle> read_tail(int id,void* tail,void* part) {
   auto v=pieces(tail,part); auto state=std::make_shared<BatchState>(v.size());
   std::vector<std::function<void()>> tasks; tasks.reserve(v.size());
-  for(auto piece:v) tasks.emplace_back([this,id,piece,state]{bool ok=false; try {ok=region(tails,false,id,piece.ptr,piece.size,piece.offset);}catch(...) {} state->finish(ok);});
-  {std::unique_lock lock(mu); if(!valid(tails,id)) return false; cv.wait(lock,[&]{return !tails.pending[id];}); if(tails.failed[id]) return false; publish(read_queue,tasks);}
-  cv.notify_all(); return state->wait();
+  for(auto piece:v) tasks.emplace_back([this,id,piece,state]{bool ok=false; try {
+   std::unique_lock lock(mu);
+   cv.wait(lock,[&]{return !tails.pending[id];});
+   bool ready=!tails.failed[id]; lock.unlock();
+   ok=ready&&region(tails,false,id,piece.ptr,piece.size,piece.offset);}catch(...) {} state->finish(ok);});
+  {std::unique_lock lock(mu); if(!valid(tails,id)) return BatchState::failed();
+   publish_reads(tails.pending[id],tasks);}
+  cv.notify_all(); return state;
  }
  void enqueue_write(Slab& s,int id,void* a,void* b,std::function<void(void*)> release,size_t limit,bool tail) {
   std::vector<std::function<void()>> tasks;
@@ -141,17 +158,21 @@ void DiskKvStore::write_block_async(int s,void* b,std::function<void(void*)> f){
 void DiskKvStore::write_tail_async(int s,void* t,void* b,std::function<void(void*)> f){p_->write_tail(s,t,b,std::move(f));}
 void DiskKvStore::wait_block(int s){std::unique_lock lock(p_->mu); if(p_->valid(p_->blocks,s)) p_->cv.wait(lock,[&]{return !p_->blocks.pending[s];});}
 void DiskKvStore::wait_tail(int s){std::unique_lock lock(p_->mu); if(p_->valid(p_->tails,s)) p_->cv.wait(lock,[&]{return !p_->tails.pending[s];});}
-bool DiskKvStore::read_blocks_batch(const std::vector<std::pair<int,void*>>& jobs){
+std::shared_ptr<DiskReadHandle> DiskKvStore::read_blocks_batch_async(const std::vector<std::pair<int,void*>>& jobs){
  auto state=std::make_shared<Impl::BatchState>(jobs.size());
  std::vector<std::function<void()>> tasks; tasks.reserve(jobs.size());
  for(auto [slot,dst]:jobs) tasks.emplace_back([this,slot,dst,state] { bool ok=p_->read(p_->blocks,slot,dst,nullptr,false); state->finish(ok); });
  {std::unique_lock lock(p_->mu);
-  for(auto [slot,dst]:jobs) { (void)dst; if(!p_->valid(p_->blocks,slot)) return false; }
-  p_->cv.wait(lock,[&]{for(auto [slot,dst]:jobs) { (void)dst; if(p_->blocks.pending[slot]) return false; } return true;});
-  for(auto [slot,dst]:jobs) { (void)dst; if(p_->blocks.failed[slot]) return false; }
-  Impl::publish(p_->read_queue,tasks);
+  bool pending=false;
+  for(auto [slot,dst]:jobs) {
+   if(!p_->valid(p_->blocks,slot)) return Impl::BatchState::failed();
+   pending |= p_->blocks.pending[slot];
+  }
+  p_->publish_reads(pending,tasks);
  }
- p_->cv.notify_all(); return state->wait();
+ p_->cv.notify_all(); return state;
 }
-bool DiskKvStore::read_tail(int s,void* t,void* b){return p_->read_tail(s,t,b);}
+bool DiskKvStore::read_blocks_batch(const std::vector<std::pair<int,void*>>& jobs){return read_blocks_batch_async(jobs)->wait();}
+bool DiskKvStore::read_tail(int s,void* t,void* b){return read_tail_async(s,t,b)->wait();}
+std::shared_ptr<DiskReadHandle> DiskKvStore::read_tail_async(int s,void* t,void* b){return p_->read_tail(s,t,b);}
 }
