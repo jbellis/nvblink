@@ -290,24 +290,81 @@ Interleaved cold-server paired runs (`base, tip, base, tip, base, tip`; all runs
 
 ---
 
-## Permanent Multi-GPU Topology Comparison (`6896c92` / `campaign5`)
+## Campaign 6 — Mixed Prefill+Verify v3, `M=128` Mixed 16/8 Verify & Warm-TTFT Quantum (`1× B5000`, `fb5e330` → `campaign6`)
+
+After Campaign 5's `+0.89%` `sat45` throughput lift, we audited remaining single-Blackwell headroom via a targeted PCI 3 diagnostic probe bundle (`1× RTX PRO 5000 Blackwell`, 48.9 GiB, 110 SMs, 300W TDP) to separate real structural wins from dead ends before writing engine code.
+
+### Oracle-Guided PCI 3 Probe Scorecard
+
+| Hypothesis | PCI 3 Measurement | Verdict |
+|---|---|---|
+| **Mixed Prefill+Verify v3** (`T_pre + T_dec <= 4096` + sparse `L=51`) | Verify OLS `13.14 ms + 0.091 ms/row` (`sat45`), `16.33 ms + 0.055 ms/row` (`inter12`); `277/408` (`67.9%`) `sat45` verify steps immediately follow prefill (`~3.65s` theoretical bound) | **GREEN — SHIPPED** |
+| **`T=128 → 136` standalone verify cliff** (`M=128` mixed `16/8` + `N>=16` `width=8`) | Standalone verify jumps `22.72 → 27.92 ms` (`+5.20 ms`, `+23%` second 128-row cuBLASLt M-tile), hitting `248/403` (`61.5%`) of `sat45` verify steps (`~1.34s` bound) | **GREEN — SHIPPED** |
+| **Warm-TTFT `p95/max` returning-warm tail** (`>4096` uncached tokens + light-load `>=2s` age quantum) | 6 returning warm requests (`4.5K–15K` uncached) waited `44–74s` on `sat45`; 2 warm requests (`2.1K–3.3K` uncached) waited `12–19s` on `inter12` | **GREEN — SHIPPED** |
+| **E4M3 `P==0` PV-MMA tile skip** | Real-trace global prefill half-tile skip rate only `0.14–0.26%` (`0.05–0.09%` global tree) across 13.6B half-tiles (16 GQA heads share each warp) | **DEAD** |
+| **110-SM wave-tail shape sweep (`4224/3456`) + Top-32 cuBLASLt + MLP graphs** | True-random 300W sweep + `nsys` confirmed winning `nvjet` kernels use 256-row M tiles (`256×128`/`128×256`): `4096/S12(1664)` (`1.2755 µs/tok`, `758.8 TF`, `26 MiB` L2-resident) beat `S8 (+1.86%)`, `S6 (+1.98%)`, `S1 (+2.14%)`, `4224/S6 (+1.37%)`, `4224/S12 (+4.89%)`, `3456/S13 (+6.87%)`; top-32 vs top-4 = `0.00%`; inter-slice GPU gap = `0.29 µs` median; GPU is 100% `SwPowerCap` (`299.6–299.9W`, clocks drop `2,112 → 1,989 MHz` from `61.5 → 86.6 °C`) | **DEAD** |
+
+### Slice-by-Slice PCI 3 Ablation (`sat45`, 45a × 3t, `T=1.0`)
+
+Every shipped slice improved `sat45` monotonically (`0` failed requests, `100.0%` valid tool calls across all runs):
+
+| Stage | `turns/min` | Wall | `pre_fwd` | `ver_fwd` (`steps`) | `pre + ver` | `tail_d2h` / `unacct` | Warm p50 / p90 / p95 / max | Summary |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `s0_base` (`fb5e330` toggles off) | 72.96 | 111.02s | 97.20s | 10.79s (`428`) | 107.99s | 0.41s / 0.23s | 1.15 / 5.88 / 45.55 / 73.15s | Campaign 5 baseline |
+| `+ Slice 1` (warm-TTFT quantum + ckpt partial-fill fix) | 73.46 *(+0.69%)* | 110.27s | 97.31s | 9.97s (`407`) | 107.27s | 0.40s / 0.23s | 1.10 / **3.76 / 4.86 / 13.09s** | 1:1 bounded 4K quantum for multi-chunk returning-warm + `>=2s` light-load cut-in |
+| `+ Slice 2` (`M=128` mixed `16/8` + `N>=16` `width=8`) | 74.00 *(+1.43%)* | 109.46s | 97.37s | 9.03s (`403`) | 106.40s | 0.41s / 0.24s | 1.12 / 4.10 / 4.58 / 15.92s | Ranks `N=9..15` lanes by `sum(exp(node_logp[8..15]))` into one shared `T=128` CUDA Graph |
+| `+ Slice 3` (Mixed Forward v3 + sparse `L=51`) | 75.92 *(+4.06%)* | 106.69s | 97.26s | **6.05s** (`396`) | **103.31s** | 0.72s / 0.38s | 1.44 / 5.14 / 6.65 / 11.29s | `T_pre + T_dec <= 4096` exact `16×256` M-tile + sparse `L=51` (`d2h` exposed `>2K` ingest bug) |
+| **`+ >2K` batched draft ingest fix** (`dflash2.cu`, cool start) | **76.28** *(+4.55%)* | **106.18s** | **96.75s** | 6.48s (`409`, `22.8Kt`) | 103.23s | **0.38s / 0.19s** | 1.53 / 4.73 / 5.50 / 27.52s | Removed legacy `if (total > WINDOW)` bailout in `ingest_context_batch` (`-0.54s` pure overhead) |
+
+### Final 3-Trial Thermally-Matched ABBAAB Confirmation (`c5-ship @ fb5e330` vs `campaign6`, Single PCI 3 B5000)
+
+Preceded by a 30s `inter12` thermal pre-warmup so all 6 interleaved cold-server runs (`c5, c6, c6, c5, c5, c6`) ran at matched steady-state GPU temperature (all runs `0` failures, `100.0%` valid tool calls; `--verify-ref` `prompts=4 failures=0 min_prefix=32 mean_prefix=32.0`; 29K needle `3/3` needles at `11,295 tok/s` hot; new unit tests verify 8-node ZE truncation lossless parity over 500 seeded rollouts and `sample_topk_gumbel_host`):
+
+| Workload (1× B5000) | Metric | `campaign5 @ fb5e330` (3-run med) | `campaign6` (3-run med) | Delta |
+|---|---|---:|---:|---:|
+| **`sat45`** (45a × 3t, `T=1.0`) | **`turns/min`** *(3 hot trials)* | **73.19** `[73.23, 62.67*, 73.19]` | **74.97** `[75.05, 74.97, 74.73]` *(cool peak **76.28**)* | **+2.43%** *(3/3 wins; **+3.22%** vs `master`)* |
+| | `wall_seconds` / `gpu_active` | 110.67s / 110.45s | **108.04s / 107.82s** *(peak **106.18s**)* | **−2.63s (−2.38%)** |
+| | `pre_fwd` + `ver_fwd` (`ver_fwd`) | 107.74s (`10.50s`) | **105.06s (`6.64s`)** | **−2.68s (−36.8% ver)** |
+| | `uncached_tok/s` / `out_tok/s` | 9,754 / 198.2 tok/s | **9,986 / 199.1 tok/s** *(peak **10,161 / 214.8**)* | **+2.38% / +0.48%** |
+| | `tail_d2h` / `draft` / `accept` | 0.40s / 1.70s / 5.33 | **0.38s / 1.66s** / 5.26 | **−5.0% / −2.4%** |
+| | **`TTFT warm(T1+) p90 / p95 / max`** | 5.86s / 45.96s / 73.87s | **4.63s / 5.50s / 26.80s** *(t3: **11.65s**)* | **−21.0% / −88.0% (8.36×) / −63.7% (2.76×)** |
+| **`inter12`** (12a × 3t, `T=1.0`) | `pre_fwd` + `ver_fwd` (`ver_fwd`) | 32.13s (`6.77s`) | **31.18s (`5.54s`)** | **−0.95s (−18.2% ver)** |
+| | `gpu_active` / `out_tok/s` / `accept` | 33.50s / 170.0 / 4.78 | **32.48s / 174.7 / 5.11** | **−3.06% gpu / +2.82% out** |
+| | **`TTFT warm(T1+) p95 / max`** | 12.51s / 19.20s | **3.47s / 3.68s** | **−72.3% (3.61×) / −80.8% (5.22×)** |
+| | `turns/min` *(wall / `idle_s`)* | 63.12 (`34.22s / 0.68s`) | **63.12** *(t2 **64.65**; `34.22s / 1.40s`)* | *(faster GPU exposed `+0.72s` straggler think pause)* |
+| **`inter12` greedy** (`T=0.0`) | `gpu_active` / `ver_fwd` / active `out/s` | 32.39s / 5.80s / 153.4 tok/s (`4,968t`) | **31.93s / 5.06s / 161.7 tok/s** (`5,164t`) | **−1.4% gpu / −12.8% ver / +5.4% active out/s** |
+| | **`TTFT warm(T1+) p95 / max`** | 11.90s / 19.34s | **3.80s / 4.55s** | **3.13× / 4.25× faster** *(9/12 agents faster; `a=8` `idle=1.36s`)* |
+
+*(Note: `c5 t2` experienced a transient external workstation stall during `ver_fwd` (`29.24s`), and `c6 t1 inter12` during `draft` (`5.40s`); 3-trial medians (`c5=73.19`, `c6=74.97`) are unaffected and match all prior runs. On `inter12`, cutting active GPU time `-1.0s` while letting overdue returning-warm requests cut in ahead of cold Turn-0 tails finishes 9–11 of 12 agents significantly earlier, exposing the last straggler agent's 2.0s client think pause as GPU idle time.)*
+
+### Campaign 6 Engineering Postmortems
+
+1. **Why Mixed Prefill+Verify v3 Succeeded Where C3 #7 (`5717392`) Failed**: C3 #7 let `T_pre + T_dec` exceed `4096` (breaking `M=4096` `16×256` `nvjet` alignment and L2-sliced MLP sizing) and disabled sparse final-layer `L=51` (`+1.4s` dead `L=51` compute). Mixed Forward v3 budgets `T_pre <= prefill_chunk - T_est` so full chunks stay on exact `M=4096` (`0` extra `max_T` VRAM) and extends sparse `L=51` to mixed forwards (`T_pre` runs only `kv_last_slice` 5.9%; only `num_logits = pre_logits + T_dec` runs full `L=51`, disabling layer-50 `pre_amax` fusion for `kv_last_slice`).
+2. **Proportional Splits Inside Mixed Verify (`prop_dec`, REVERTED)**: Applying `prop_splits` to the `T_dec` verify tail of a mixed forward regressed `pre_fwd` by `+0.86s` (`75.92 → 74.71 t/m`) due to host planning overhead and extra `attn_merge_prop_kernel` launches across 13 global layers when `splits_dec_global` already saturated SMs. Reverting `prop_dec` recovered the full win.
+3. **`eff_budget = 128` Collapse at `N >= 17` (FIXED)**: Falling through to uniform `{16, 8, 4}` against `128` collapsed all `N=17..18` standalone lanes to `width=4` (`accept 5.02 → 4.84`, `+41` extra verify steps, `+0.64s`). Explicitly round-robining `N*8 >= mixed_cap` at `16 × width=8 = 128` restored `accept` and step count while keeping every standalone verify step `<= 128`.
+4. **Legacy `total > WINDOW` Serial-Ingest Bailout in `DFlash2Worker::ingest_context_batch` (FIXED, `-0.54s`)**: Mixed forwards capturing `2048` prefill rows plus `~50` single-token verify commits had `total > 2048`, triggering a legacy fallback to ~50 serial `M=1` `ingest_context()` calls (which also skipped `cudaStreamSynchronize`, inflating `tail_d2h` `0.40 → 0.73s` and `unacct` `0.21 → 0.38s`). Because `ingest_context_batch` already chunks in 256-row tiles over `>=256`-sized scratch buffers, removing the 5-line bailout immediately cut `tail_d2h` to `0.38s` and `unacct` to `0.19s`, recovering `-0.54s` per `sat45` run.
+
+---
+
+## Permanent Multi-GPU Topology Comparison (`6896c92` / `campaign6`)
 
 Apples-to-apples comparison on the exact same 45-agent × 3-turn = 135-turn mixed TB2.1 workload (all runs: `0` failed requests, `100.0%` valid tool calls, `0` CPU/disk block restores):
 
 | Topology | GPUs Used | `turns/min` | Wall | Uncached Prefill | Out Tok/s | TTFT p50 / p99 | Cache Hit | Accept | Scaling vs 1× B5000 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **`muse-inference 0.1.0rc5` 1× B5000** *(DFlash)* | 1× B5000 | 13.23 | 612.4s | 4,935/s | 37.3/s | — | 6.1% | — | 0.18× |
-| **`muse-inference 0.1.0rc5` 2× B5000** *(sticky proxy)* | 2× B5000 | 26.05 | 310.9s | 9,704/s | 74.7/s | 85.4s / 108.4s | 6.1% | — | 0.36× |
-| **`nvblink` 1× Blackwell TP1** (`campaign5`, 3-run med) | 1× B5000 | **73.28 med** *(peak **74.03**)* | **110.5s** *(**109.4s**)* | **9,760/s** *(**9,860/s**)* | **199.3/s** *(**206.8/s**)* | **1.45s** / 98.8s | **66.2%** | **5.34** | 1.00× |
-| **`nvblink` Blackwell TP2 + Ada/A4000 TP2** (`1,3\|0,2`, `71ce634`) | 4 GPUs (2 replicas) | **73.26** | 110.6s | 10,389/s | 204.4/s | 15.0s / 88.4s | 63.9% | 6.04 | 1.00× |
-| **`nvblink` 2× Blackwell DP** (`--replicas "1\|3"`, `6896c92`) | 2× B5000 | **121.94** | 66.4s | 16,350/s | 345.1/s | **1.52s** / 48.7s | 66.0% | 4.54 | 1.66× |
-| **`nvblink` 4-GPU Hetero Auto** (`1\|3\|0,2`, `6896c92`) | **All 4 GPUs (3 replicas)** | **135.00 med** *(peak **143.81**)* | **60.0s** *(peak **56.3s**)* | **18,300/s** *(peak **19,470**)* | **371.6/s** *(peak **387.0**)* | **1.55s** / 46.8s | **65.6%** | **5.42** | **1.84×** *(peak **1.96×**)* |
+| **`muse-inference 0.1.0rc5` 2× B5000** *(sticky proxy)* | 2× B5000 | 26.05 | 310.9s | 9,704/s | 74.7/s | 85.4s / 108.4s | 6.1% | — | 0.35× |
+| **`nvblink` 1× Blackwell TP1** (`campaign6`, 3-run med) | 1× B5000 | **74.97 med** *(peak **76.28**)* | **108.0s** *(**106.2s**)* | **9,986/s** *(**10,161/s**)* | **199.1/s** *(**214.8/s**)* | **1.63s** / 100.3s | **66.2%** | **5.26** | 1.00× |
+| **`nvblink` Blackwell TP2 + Ada/A4000 TP2** (`1,3\|0,2`, `71ce634`) | 4 GPUs (2 replicas) | **73.26** | 110.6s | 10,389/s | 204.4/s | 15.0s / 88.4s | 63.9% | 6.04 | 0.98× |
+| **`nvblink` 2× Blackwell DP** (`--replicas "1\|3"`, `6896c92`) | 2× B5000 | **121.94** | 66.4s | 16,350/s | 345.1/s | **1.52s** / 48.7s | 66.0% | 4.54 | 1.63× |
+| **`nvblink` 4-GPU Hetero Auto** (`1\|3\|0,2`, `6896c92`) | **All 4 GPUs (3 replicas)** | **135.00 med** *(peak **143.81**)* | **60.0s** *(peak **56.3s**)* | **18,300/s** *(peak **19,470/s**)* | **371.6/s** *(peak **387.0/s**)* | **1.55s** / 46.8s | **65.6%** | **5.42** | **1.80×** *(peak **1.92×**)* |
 
 ### Key Takeaways
 1. **Independent DP beats PCIe TP2 for concurrent coding agents (+66%)**: `1|3` (`121.94 turns/min`) vastly outperforms `1,3|0,2` (`73.26 turns/min`) because speculative verification behaves like a narrow prefill whose 104 AllReduces per step add communication tax without doubling aggregate throughput.
 2. **Older heterogeneous cards earn their keep when given INT4 W4A8, verify-row budgeting, and pull-based cold dispatch**: Running Meta's QAT INT4-g256 W4A8 natively on Ada + A4000 (`0,2`) with a `64`-row shared verify budget and calibrated shortest-eligible pull dispatch (`1.25× + 9.5s`) adds **+10.7% median (+17.9% peak)** throughput on top of 2× Blackwell DP (`1.90×` median / `2.02×` peak single Blackwell `71.09`).
 3. **Measure wall-clock phases before declaring a silicon ceiling**: Campaign 2 appeared to be at 92–95% of peak until Phase X-Ray exposed `1.7–3.5s` of synchronous `cudaHostAlloc` tail allocations, `0.35–0.54s` of one-off remainder autotuning, and `2–5s` of Turn-0 push-routing imbalance — unlocking another **+7.2% median (+14.2% peak)** on 4 GPUs and **+9.2%** on 1× Blackwell (`65.10 → 71.09 turns/min`).
-4. **Lossless Zero Entropy Speculative Decoding (`arXiv:2612.25280`) + vectorized `topk64` + sparse `L=51` are pure exact wins**: Zero Entropy lifted stochastic `mean_accept_len` `+17.1%` with zero extra drafter passes; vectorized zero-`tanhf` pigeonhole `topk64` hit `108 µs/launch` on Blackwell (`0` exact mismatches across `sm_86/89/120`, lifting 29K decode to `322–324 tok/s`); and zero-copy `[K, V]` slicing + logit-row-only `L=51` eliminated nearly all dead final-layer compute across both intermediate and packed/finishing prefill chunks.
-5. **Packed prefill + shared system-prompt checkpoints + late-binding pull dispatch dominate serving latency**: Together they lifted `nvblink` from `100.35 → 135.00` 6-run median (`143.81` peak) `turns/min`, cut median TTFT **4.3×** (`6.64s → 1.55s`), and slashed warm Turn-1+ p90 TTFT **2.5–4×** (`10.59s → 2.61–4.38s`) — whereas mixed prefill+tree-verify (`C2 #6`, `C3 #7`) consistently lost on Blackwell because standalone `T=192` verify is already compute-saturated, CUDA-graphed, and 1024-aligned with `L=51` skipping intact on pure prefill.
+4. **Lossless Zero Entropy Speculative Decoding (`arXiv:2612.25280`) + vectorized `topk64` + sparse `L=51` are pure exact wins**: Zero Entropy lifted stochastic `mean_accept_len` `+17.1%` with zero extra drafter passes; vectorized zero-`tanhf` pigeonhole `topk64` hit `108 µs/launch` on Blackwell (`0` exact mismatches across `sm_86/89/120`, lifting 29K decode to `322–324 tok/s`); and zero-copy `[K, V]` slicing + logit-row-only `L=51` eliminated nearly all dead final-layer compute across intermediate, packed/finishing, and mixed prefill+verify chunks.
+5. **Packed prefill + shared system-prompt checkpoints + late-binding pull dispatch dominate serving latency**: Together they lifted `nvblink` from `100.35 → 135.00` 6-run median (`143.81` peak) `turns/min`, cut median TTFT **4.3×** (`6.64s → 1.55s`), and slashed warm Turn-1+ p90 TTFT **2.5–4×** (`10.59s → 2.61–4.38s`) — while early mixed prefill+verify (`C2 #6`, `C3 #7`) lost only because it exceeded `M=4096` alignment and broke sparse `L=51` skipping.
 6. **Eliminate mid-batch dispatch cliffs and L2 spills before adding speculation complexity (Campaign 4)**: Profiling `T = 16..192` exposed a `4.1×` SM120 verify cliff at `M = 17..64` (`launch_gemv_m64` vs cuBLASLt NVFP4), while bit-exact L2-sliced `gate_up → SwiGLU → NVFP4` (`26 MiB` L2-resident slices) and parallelized DFlash-2 `selector_kernel` (warp-shuffle reductions + parallel ZE race/argmax, preserving lossless speculation and golden parity) delivered clean gains (`+3.6%` median / `+5.3%` peak 45-agent saturated, **`+11.3%`** 12-agent interactive, `11,613 tok/s` 29K prefill) without the verify-latency tax of 32-node trees or the complexity of n-gram copy indices (which only added `0.10–0.47%` extra accepted tokens on top of DFlash-2 + ZE).
 7. **Respect the 300W TDP power wall and fix non-power-capped kernel + scheduler cliffs (Campaign 5)**: On a 300W Blackwell, custom fused TMA MLPs throttle `+17.9%` into the same watts-per-FLOP ceiling as L2-sliced cuBLASLt, and >48 KiB attention kernels lose critical 2-CTA/SM occupancy. The real end-to-end wins came from eliminating 29M `powf` calls in FP8 QK-RoPE (`-66%`), eliminating 59% idle threads in `swiglu_slice_to_nvfp4` (`-29%`), `FMA-softmax`, fixed-grid proportional global attention splits, zero-spill 512-thread pigeonhole DFlash-2 `top64_kernel` (`5.7×–9.3×`), 110-SM `M<=16` W4A16 GEMV occupancy, and backlog-gated fair 1:1 warm-TTFT cut-in (`sat45` median `72.63 → 73.28 turns/min`, peak `74.03`, **warm p90 TTFT `37.4s → 6.15s`**, **median TTFT `3.48s → 1.45s`**, greedy `inter12` **`+2.29%`**).
+8. **Amortize cold-weight verify sweeps into fixed-`M=4096` prefill and cap standalone verify at the `T=128` M-tile boundary (Campaign 6)**: Once prefill is pinned at 300W TDP (`~759 TFLOP/s` GEMM), the largest remaining throughput sink is standalone speculative verification's `13.1 ms` weight-streaming intercept and `+5.2 ms` `T=128→136` cuBLASLt M-tile cliff. Mixed Prefill+Verify v3 (`T_pre + T_dec <= 4096` with sparse `L=51` preserved and `>2K` batched draft ingest) plus `M=128` mixed `16/8` / `N>=16` `width=8` standalone verify and a bounded returning-warm quantum lifted `sat45` another **`+2.43%` (`73.19 → 74.97` med, peak `76.28`; `+3.22%` / `+5.03%` over `master`)**, cut `ver_fwd` `-36.8%`, and slashed warm `p95` TTFT **`8.36×`** (`45.96s → 5.50s` on `sat45`) and **`3.61×`** (`12.51s → 3.47s` on `inter12`).
