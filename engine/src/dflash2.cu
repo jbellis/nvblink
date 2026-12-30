@@ -1856,8 +1856,6 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
         const bool want_audit = d_int4 && std::getenv("NVBLINK_SCREEN_AUDIT") != nullptr;
         w.audit = want_audit;
         w.conv_i4 = d_int4 && std::getenv("NVBLINK_ENABLE_INT4_CONV_PROJ") != nullptr;
-        const bool alloc_screen = d_int4 && std::getenv("NVBLINK_DISABLE_SCREENED_DRAFT") == nullptr &&
-                                  w.lv % 64 == 0 && w.lv / 64 <= kInt4ScreenMaxGroups;
         if (d_int4) {
             uint64_t mark = 0, at = 0;
             bool ok = true;
@@ -1869,6 +1867,12 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
             w.mark_valid = ok;
             w.mark = mark;
         }
+        const DraftBasis* basis = d_int4 ? draft_basis() : nullptr;
+        const bool basis_matches = basis && basis->rank == kScreenRank && basis->width == H &&
+                                   w.mark_valid && basis->drafter == w.mark;
+        const bool alloc_screen = d_int4 && basis_matches &&
+                                  std::getenv("NVBLINK_DISABLE_SCREENED_DRAFT") == nullptr &&
+                                  w.lv % 64 == 0 && w.lv / 64 <= kInt4ScreenMaxGroups;
         w.want = w.tp == 1 ? 256 : 224;  // QEngine pick_of(cards): scaled to the card count, not the slice
         if (const char* e = std::getenv("NVBLINK_SCREEN_CANDS")) w.want = std::clamp(std::atoi(e), 16, kInt4ScreenList);  // diagnostic
         double conv_cos = 1.0, conv_rel = 0.0;

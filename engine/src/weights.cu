@@ -364,8 +364,15 @@ std::unique_ptr<HostEmbedTable> HostEmbedTable::create(const std::string& model_
     CUDA_CHECK(cudaGetDevice(&prev));
     CUDA_CHECK(cudaSetDevice(dev));  // do not create a stray context on another card
     const cudaError_t alloc_err = cudaHostAlloc(reinterpret_cast<void**>(&t->base), t->bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (alloc_err != cudaSuccess) cudaGetLastError();
     CUDA_CHECK(cudaSetDevice(prev));  // restore the caller's device even when the allocation failed
-    CUDA_CHECK(alloc_err);
+    if (alloc_err != cudaSuccess) {
+        if (verbose) {
+            std::fprintf(stderr, "[weights] pinned host embed_tokens (%.1f MB) unavailable (%s); falling back to device VRAM\n",
+                         t->bytes / 1e6, cudaGetErrorString(alloc_err));
+        }
+        return nullptr;
+    }
     t->weight = t->base;
     t->scale = t->base + align_up(wb);
     t->offset = t->scale + align_up(sb);
