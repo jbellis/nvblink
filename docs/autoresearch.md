@@ -370,6 +370,51 @@ All runs passed with `0` failed requests and `100.0%` valid tool calls (`--verif
 
 ---
 
+## Campaign 7: Full-Length Multi-Turn Trace Optimization (`autoresearch-c7-full-traces`, 2026-12-30)
+
+**Target:** Optimize single-GPU Blackwell (`1× RTX PRO 5000 48 GB`) for full-length multi-turn coding-agent conversations (`full45`: 45 real agents × full histories = `1,462` turns, `2K–98.4K` prompts, `39.5M` prompt / `37.5M` cached / `1.95M` uncached / `~480K` completion tokens, `think_pause=2000ms`, `max_completion_tokens=1024`) while preserving or improving classic 3-turn `sat45`, `inter12`, and all quality/correctness gates (`--verify-ref 4/4 min_prefix=32`, 29K needle `3/3`, `0` failed requests, `100.0%` valid tool calls).
+
+**Methodology:** Started from `master @ e44a63e` with `nsys` kernel profiling + standalone `cuBLASLt` heuristic probing + a 22s GPU microbenchmark suite (`bench_c7_micro`: prefill `T=256..4096` at `kv=0/32K`, verify `1×16..48×8` at `kv=2K/32K`, DFlash-2 `B=1..48` at `nd=7/15`) paired with a dual-GPU simultaneous `proxy10` workload (`2 × 450 = 900` turns across PCI 1 & PCI 3 in ~2 min to halve single-straggler `T=1.0` variance), followed by paired `full45`, `sat45`, `inter12`, 29K needle validation, and a 2-oracle blind code/performance audit.
+
+### Campaign 7 Experiment Ledger (`proxy10` Primary Metric + Microbenchmarks)
+
+| Run | Commit | Status | `proxy10` `turns/min` *(norm)* | Wall | Out Tok/s | `pre` / `ver` / `draft` | `accept` | Warm p99 / max | `draft B=32 nd=7` | Description & Key Finding |
+|---:|---|---|---:|---:|---:|---|---:|---:|---:|---|
+| 1 | `e44a63e` | **keep (base)** | 210.43 | 128.31s | 1,086.6 | 62.3 / 51.3 / 11.7s | 4.10 | 25.06 / 29.88s | 7.073 ms | Baseline (`master @ e44a63e`) |
+| 2 | `194b1c5` | **keep** | 215.32 *(+2.3%)* | 125.40s | 1,121.2 | 62.5 / 49.0 / 11.6s | 4.07 | 25.54 / 27.21s | 6.901 ms | Bucketed `cuBLASLt` NVFP4 autotune (`M>=64`), `T<=512` verify CUDA graphs, `131072` global KV cap (`8.3s` odd-M tune tax) |
+| 3 | `9dfbf93` | **keep** | 222.61 *(+5.8%)* | 121.29s | 1,140.4 | 61.8 / 46.8 / 10.9s | 4.01 | 22.34 / 28.33s | 6.889 ms | Coarsened `bucket_m` (`64/128/256` multiples): cut odd-M tune `8.30s → 1.61s` (`778 → 99` calls) |
+| 4 | *(discard)* | discard | 216.88 | 124.49s | 1,150.5 | 59.6 / 51.2 / 11.5s | 4.62 | **6.36 / 14.11s** | 6.917 ms | `max_batch=48` + `mixed_cap=256` + `row_budget=256`: `max_batch=48` cut `pre` `-2.2s` & warm p99 `3.5×`, but `mixed_cap=256` crossed `T=128` tile cliff at `N=9..16` |
+| 5 | *(discard)* | discard | 221.43 | 121.94s | 1,176.5 | 59.3 / 47.5 / 11.2s | 4.41 | **4.78 / 8.02s** | 6.809 ms | Piecewise verify (`N<=15` on `T=128`; `N>=16` up to `row_budget=384`): eliminated `N=9..16` cliff while keeping `max_batch=48` TTFT wins |
+| 6–8 | *(crash/disc)* | discard | 221.19 *(227.43 norm)* | 122.07s | 1,190.1 | 60.8 / 49.1 / 10.1s | 4.40 | 6.01 / 11.30s | **4.915 ms** | Added DFlash-2 Stage A (`block_n=8` at `nd<=7` [paired A/B `4.81 vs 4.80` accept, `-27%` draft], `splits` up to `B<=16`, async `2K` ingest); upgraded harness to dual-GPU 900-turn mean |
+| 9 | `3a91623` | **keep** | 225.94 *(226.02 norm)* | 119.50s | 1,148.9 | 59.1 / 48.9 / 9.3s | 4.45 | 5.36 / 7.66s | **4.545 ms** | Added SM120 DFlash-2 FP8 E4M3 ring KV (`kDfTileBK=64` double-buffered `mma_e4m3_m16n8k32`, 126 regs / 0 spills, saves `1.022 GB` [`~0.952 GiB`] VRAM at `B=48` & halves `tb_draft`) + fused pre-amax (`conv`, `draft_swiglu`) + Stage A + `max_batch=48` |
+| 10 | `14b0118` | **keep** | 238.35 *(239.80 norm)* | 113.50s | 1,238.7 | 59.5 / 43.9 / 8.6s | 4.40 | 6.46 / 8.93s | 4.578 ms | Lowered L2-sliced MLP threshold `M>=1536 → M>=1024` (`+3.6%` to `+4.9%` microbench) + capped SM120 `row_budget=256` (`32×8` graphed) + kept standalone `N=17..19` on `16×8` (`T=128`) |
+| 11 | `4b2d6b7` | **keep (final)** | **249.17** *(**247.92** norm, **+18.4%**)* | **108.37s** | **1,273.2** *(+17.2%)* | **59.2 / 40.1 / 8.1s** | **4.42** | **5.06 / 7.19s** *(**5.0× / 4.2×**)* | **4.581 ms** *(-35.2%)* | Post-oracle hardening: fixed ragged-tree `ng > fixed_graph_grid` (`220`) dropped-row bug in `model.cu:759`, made `cuBLASLt` autotune cold-aware (skipping L2-hot `<96 MB` weights at `M<=128`, recovering `-0.30 ms/step` on `16×8` verify: `22.56 → 22.26 ms`, adding `NVBLINK_DISABLE_NVFP4_AUTOTUNE=1`), scoped `max_batch=48` & FP8 draft ring strictly to `sm_120+`, removed inactive `extract_kernel` pre-amax on TP1 `lm_head` |
+
+### Paired End-to-End Validation (`master @ e44a63e` vs Campaign 7, Single B5000 + Apple M5 Max `Splash` Reference)
+
+All `nvblink` runs passed with `0` failed requests, `100.0%` valid tool calls, `--verify-ref` `prompts=4 failures=0 min_prefix=32` (default FP8 draft ring, `NVBLINK_DISABLE_DFLASH_FP8_KV=1`, and `NVBLINK_DISABLE_NVFP4_AUTOTUNE=1`), 29K needle `3/3` (`11,526 tok/s` prefill, `320.8 tok/s` decode, `2.94s`), synthetic ragged-tree `T=221 / 253 / 256` exact match (`0` ID mismatches, `0.000000` max logit diff vs `NVBLINK_DISABLE_PROP_SPLITS=1`), all 4 C++ unit tests, and `10/10` pytest:
+
+| Workload | Metric | `master @ e44a63e` (1× B5000) | **Campaign 7** (1× B5000) | `Splash 1.9.3` (Apple M5 Max) | Delta (`C7` vs `master`) |
+|---|---|---:|---:|---:|---|
+| **`proxy10`** (900t dual-GPU mean) | `turns/min` / wall | 210.43 / 128.31s | **249.17** *(247.92 norm)* / **108.37s** | — | **+18.4%** *(+17.8% norm)*, `-20.0s` |
+| | `ver_fwd` / `draft` / warm p99 | 51.25s / 11.69s / 25.06s | **40.07s / 8.10s / 5.06s** | — | **−21.8% ver / −30.7% draft / 4.95× p99** |
+| **`full45`** (1,462t, `2K–98K`, `2000ms` think) | `turns/min` / wall *(GPU active)* | 183.58 / 477.8s *(469.9s)* `[P3: 179.54 / 488.6s]` | **184.79 / 474.7s *(454.2s)*** | 41.01 / 2,138.9s | **−3.3% to −5.4% GPU active** *(wall floored by 70-turn Agent 0's 138s think pause; **4.51×** vs Splash)* |
+| | Agent span p50 / p75 / p90 | 281.2 / 372.8 / 407.7s | **250.8 / 322.6 / 383.2s** | — | **−10.8% p50 / −13.5% p75 / −6.0% p90** |
+| | `sum req dec_s` / `ITL p50` | 8,454s / 15.07 ms | **7,431s / 12.47 ms** | — / 52.3 ms | **−12.1%** *(−13.1% vs P3)* / **−17.3% ITL** |
+| | Warm TTFT p90 / p99 / max | 2.84 / 9.38 / 19.52s | **2.42 / 5.21 / 6.99s** | 103.2 / 193.4 / 279.5s | **−15% p90 / 1.80× p99 / 2.79× max** |
+| | `pre` / `draft` / `global_kv` peak | 204.3s / 42.5s / `65,383/65,536` | **195.6s / 36.8s / `75,645/110,728`** | — | **−4.3% pre / −13.4% draft / 0 GPU KV evictions** |
+| **`sat45`** (135t, cold server) | `turns/min` / wall / warm p90 / max | 75.69 / 107.02s / 4.26s / 8.43s | **76.12–76.34 / 106.1–106.4s / 3.32s / 5.59–6.94s** | 11.18 / 724.6s | **+0.6–0.9%** *(incl. 1.0s cold tune)*, **−22% warm p90** |
+| **`inter12`** (36t, warm server) | `turns/min` / `ver_fwd` / `ITL p50` | 68.06 / 6.51s / 9.7 ms | **71.24 / 4.97s / 7.7 ms** | 10.98 / — / 11.4 ms | **+4.7% t/m / −23.7% ver / −20.6% ITL** |
+
+### Campaign 7 Engineering Postmortems & Dead Ends Ruled Out
+
+1. **`BQ=16` FP8 FlashAttention (RULED OUT, `−19%` to `−23%`):** Isolated PCI 3 microbenchmark proved `BQ=16` (1 CTA/SM, 64 KB SMEM, 0 spills) loses `−19%` to `−23%` on 32K prefill and `−6%` on 32K verify vs `BQ=8` (2 CTAs/SM, 48 KB SMEM) because 1 CTA/SM loses inter-CTA `__syncthreads()` barrier hiding while L2 already shares KV across paired `BQ=8` CTAs. Isolated SM120 FP8 MMA `f16` vs `f32` accumulate measured `572.5` vs `571.8 TFLOPS` (`1.00×`).
+2. **L2-Hot `cuBLASLt` Autotune Trap on `<96 MB` Matrices (`down_proj` `M=128`):** Cold-rotating 16-layer probing proved all 8 `cuBLASLt` NVFP4 candidate algorithms are bit-exact (`hash=EXACT`) and every cold winner is in `results[0..3]`, but timing `down_proj` (`74.8 MB < 96 MB L2`) on a single L2-warm layer at `M=128` mis-selected a split-K algorithm (`56 µs` hot / `75 µs` cold) over cold-optimal `results[0]` (`70 µs` cold), costing `+0.30 ms/step`. Gating `M=128` tuning to `N*K >= 200M` (`gate_up`, `lm_head`, `fc`) and `M >= 192` for smaller weights immediately recovered the predicted `-0.30 ms` on `16×8` verify (`22.56 → 22.26 ms`).
+3. **Target vs. Draft Precision & Timer Attribution:** Target precision (NVFP4 weights, FP8 KV, lossless ZE acceptance rule) is unchanged; DFlash-2 short-block (`block_n=8` at `nd <= 7`, `NVBLINK_DISABLE_DFLASH_SHORT_BLOCK=1`) and SM120 FP8 E4M3 ring KV (`NVBLINK_DISABLE_DFLASH_FP8_KV=1`) modify draft proposals only while preserving exact target distribution and `4/4 min_prefix=32` golden parity. Removing the blocking `cudaStreamSynchronize` from `ingest_context_batch` genuinely eliminates 256-row sync bubbles while shifting part of async ingest GPU execution time into the subsequent synchronizing phase timer (`pre_ing 2.39 → 0.79s`, `ver_post 2.76 → 1.10s`).
+4. **Tail-Regime Audits (`nsys`, `NVBLINK_ZE_BETA`, `nd=7 vs 15`, 90K Tokenization):** `nsys --cuda-graph-trace=node` on standalone `1×16 / 2×16 / 4×16` verified that sustained HBM bandwidth (`~1,150–1,190 GB/s`) accounts for `13.6–14.4 ms` of the `17.0–17.8 ms` floor (`2×16` `17.04 ms` is actually faster than `2×8` `17.51 ms`, and `4×16` is only `+3.8%` over `4×8` for `+21%` higher accept, confirming `W=16` is optimal for `B <= 8`). Sweeping `NVBLINK_ZE_BETA ∈ {0.06, 0.125, 0.25, 0.5, 1.0}` confirmed `0.25` maximizes `proxy10` acceptance (`4.42` vs `4.26` at `0.125` and `4.16` at `0.06`), and Rust 110K-token prompt encoding measured `4.6 ms` (`24.1M tok/s`, non-bottleneck).
+
+---
+
 ## Permanent Multi-GPU Topology Comparison (`6896c92` / `campaign6`)
 
 Apples-to-apples comparison on the exact same 45-agent × 3-turn = 135-turn mixed TB2.1 workload (all runs: `0` failed requests, `100.0%` valid tool calls, `0` CPU/disk block restores):
