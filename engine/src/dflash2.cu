@@ -570,107 +570,221 @@ __device__ __forceinline__ bool df_better(float a, int ai, float b, int bi) {
     return ai >= 0 && (bi < 0 || a > b || (a == b && ai < bi));
 }
 
-__device__ __forceinline__ void df_insert_top16(float (&lv)[16], int (&li)[16], float v, int id) {
-    if (v < lv[15]) return;
-    #pragma unroll
-    for (int k = 0; k < 16; ++k) {
-        if (df_better(v, id, lv[k], li[k])) {
-            const float tv = lv[k];
-            const int ti = li[k];
-            lv[k] = v;
-            li[k] = id;
-            v = tv;
-            id = ti;
-        }
-    }
+__device__ __forceinline__ bool df_bf16_is_nan(uint16_t u) { return (u & 0x7fffu) > 0x7f80u; }
+__device__ __forceinline__ uint16_t df_bf16_to_ord(uint16_t u) {
+    if (u == 0x8000u) u = 0;
+    return (u & 0x8000u) ? uint16_t(~u) : uint16_t(u | 0x8000u);
 }
 
-__global__ void top64_kernel(const bf16* logits, float* vals, int32_t* ids, int vocab, int start) {
-    const int row = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    float lv[16];
-    int li[16];
-    #pragma unroll
-    for (int k = 0; k < 16; ++k) {
-        lv[k] = -CUDART_INF_F;
-        li[k] = -1;
-    }
+// Exact zero-spill 2-pass bf16_to_ord pigeonhole top-16 (with exact radix fallback for >1024 ties).
+__global__ void __launch_bounds__(512)
+top64_kernel(const bf16* __restrict__ logits, float* __restrict__ vals, int32_t* __restrict__ ids, int vocab, int start) {
+    constexpr int kThreads = 512;
+    constexpr int kWarps = kThreads >> 5;
+    constexpr int kMaxCand = 1024;
+    __shared__ float cv[kMaxCand];
+    __shared__ int32_t ci[kMaxCand];
+    __shared__ int s_ord[kThreads];
+    __shared__ uint32_t hist[256];
+    __shared__ int wcnt[kWarps];
+    __shared__ uint32_t cand_count;
+    __shared__ int s_hi_cut, s_exact_cut, s_above, s_eq_found;
+
+    const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const bf16* src = logits + size_t(row) * vocab;
-    if (vocab % 8 == 0) {
-        const int vectors = vocab / 8;
-        const uint4* src4 = reinterpret_cast<const uint4*>(src);
-        for (int i = t; i < vectors; i += 512) {
-            const uint4 packed = src4[i];
-            const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-            #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                const float v0 = __uint_as_float(words[w] << 16);
-                const float v1 = __uint_as_float(words[w] & 0xffff0000u);
-                const int id = start + i * 8 + w * 2;
-                if (!isnan(v0)) df_insert_top16(lv, li, v0, id);
-                if (!isnan(v1)) df_insert_top16(lv, li, v1, id + 1);
+    const bool aligned = (reinterpret_cast<uintptr_t>(src) & 15u) == 0 && vocab >= 8;
+    const int nvec = aligned ? (vocab >> 3) : 0;
+    const uint4* src4 = reinterpret_cast<const uint4*>(src);
+
+    int local_max = -1;
+    for (int v = tid; v < nvec; v += kThreads) {
+        const uint4 q = src4[v];
+        const uint32_t words[4] = {q.x, q.y, q.z, q.w};
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint16_t u0 = uint16_t(words[w] & 0xffffu);
+            const uint16_t u1 = uint16_t(words[w] >> 16);
+            if (!df_bf16_is_nan(u0)) local_max = max(local_max, int(df_bf16_to_ord(u0)));
+            if (!df_bf16_is_nan(u1)) local_max = max(local_max, int(df_bf16_to_ord(u1)));
+        }
+    }
+    for (int j = nvec * 8 + tid; j < vocab; j += kThreads) {
+        const uint16_t u = __bfloat16_as_ushort(src[j]);
+        if (!df_bf16_is_nan(u)) local_max = max(local_max, int(df_bf16_to_ord(u)));
+    }
+    s_ord[tid] = local_max;
+    __syncthreads();
+
+    for (int k = 2; k <= kThreads; k <<= 1) {
+        for (int d = k >> 1; d > 0; d >>= 1) {
+            const int other = tid ^ d;
+            if (other > tid) {
+                const int a = s_ord[tid], b = s_ord[other];
+                const bool desc = (tid & k) == 0;
+                if ((desc && a < b) || (!desc && a > b)) { s_ord[tid] = b; s_ord[other] = a; }
+            }
+            __syncthreads();
+        }
+    }
+    const int threshold = max(0, s_ord[15]);
+    if (tid == 0) cand_count = 0;
+    __syncthreads();
+
+    for (int v = tid; v < nvec; v += kThreads) {
+        const uint4 q = src4[v];
+        const uint32_t words[4] = {q.x, q.y, q.z, q.w};
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint16_t u0 = uint16_t(words[w] & 0xffffu);
+            const uint16_t u1 = uint16_t(words[w] >> 16);
+            if (!df_bf16_is_nan(u0) && int(df_bf16_to_ord(u0)) >= threshold) {
+                const uint32_t pos = atomicAdd(&cand_count, 1u);
+                if (pos < kMaxCand) { cv[pos] = __uint_as_float(uint32_t(u0) << 16); ci[pos] = start + v * 8 + w * 2; }
+            }
+            if (!df_bf16_is_nan(u1) && int(df_bf16_to_ord(u1)) >= threshold) {
+                const uint32_t pos = atomicAdd(&cand_count, 1u);
+                if (pos < kMaxCand) { cv[pos] = __uint_as_float(uint32_t(u1) << 16); ci[pos] = start + v * 8 + w * 2 + 1; }
             }
         }
-    } else {
-        for (int i = t; i < vocab; i += 512) {
-            const float v = __bfloat162float(src[i]);
-            if (!isnan(v)) df_insert_top16(lv, li, v, start + i);
+    }
+    for (int j = nvec * 8 + tid; j < vocab; j += kThreads) {
+        const uint16_t u = __bfloat16_as_ushort(src[j]);
+        if (!df_bf16_is_nan(u) && int(df_bf16_to_ord(u)) >= threshold) {
+            const uint32_t pos = atomicAdd(&cand_count, 1u);
+            if (pos < kMaxCand) { cv[pos] = __uint_as_float(uint32_t(u) << 16); ci[pos] = start + j; }
         }
+    }
+    __syncthreads();
+
+    if (cand_count <= kMaxCand) {
+        int p = 16;
+        while (p < int(cand_count)) p <<= 1;
+        for (int i = int(cand_count) + tid; i < p; i += kThreads) { cv[i] = -CUDART_INF_F; ci[i] = -1; }
+        __syncthreads();
+        for (int k = 2; k <= p; k <<= 1) {
+            for (int d = k >> 1; d > 0; d >>= 1) {
+                for (int i = tid; i < p; i += kThreads) {
+                    const int j = i ^ d;
+                    if (j > i) {
+                        const float a = cv[i], b = cv[j];
+                        const int ai = ci[i], bi = ci[j];
+                        const bool swap = (i & k) == 0 ? df_better(b, bi, a, ai) : df_better(a, ai, b, bi);
+                        if (swap) { cv[i] = b; ci[i] = bi; cv[j] = a; ci[j] = ai; }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        if (tid < 16) { vals[row * 64 + tid] = cv[tid]; ids[row * 64 + tid] = ci[tid]; }
+        else if (tid < 64) { vals[row * 64 + tid] = -CUDART_INF_F; ids[row * 64 + tid] = -1; }
+        return;
     }
 
-    __shared__ float warp_vals[16];
-    __shared__ int warp_ids[16];
-    __shared__ int best_id;
-    int head = 0;
-    for (int k = 0; k < 16; ++k) {
-        float cv = -CUDART_INF_F;
-        int ci = -1;
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            if (head == j) {
-                cv = lv[j];
-                ci = li[j];
-            }
+    if (tid < 256) hist[tid] = 0;
+    __syncthreads();
+    for (int j = tid; j < vocab; j += kThreads) {
+        const uint16_t u = __bfloat16_as_ushort(src[j]);
+        if (!df_bf16_is_nan(u)) atomicAdd(&hist[df_bf16_to_ord(u) >> 8], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int acc = 0, hc = 0;
+        for (int b = 255; b >= 0; --b) {
+            if (acc + int(hist[b]) >= 16) { hc = b; break; }
+            acc += int(hist[b]);
         }
-        const int local_id = ci;
-        #pragma unroll
-        for (int d = 16; d > 0; d >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, cv, d);
-            const int oi = __shfl_xor_sync(0xffffffffu, ci, d);
-            if (df_better(ov, oi, cv, ci)) {
-                cv = ov;
-                ci = oi;
-            }
+        s_hi_cut = hc;
+        s_above = acc;
+    }
+    __syncthreads();
+    const int hi_cut = s_hi_cut;
+    if (tid < 256) hist[tid] = 0;
+    __syncthreads();
+    for (int j = tid; j < vocab; j += kThreads) {
+        const uint16_t u = __bfloat16_as_ushort(src[j]);
+        if (!df_bf16_is_nan(u)) {
+            const uint16_t o = df_bf16_to_ord(u);
+            if ((o >> 8) == hi_cut) atomicAdd(&hist[o & 0xffu], 1u);
         }
-        if (lane == 0) {
-            warp_vals[warp] = cv;
-            warp_ids[warp] = ci;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int acc = s_above, lc = 0;
+        for (int b = 255; b >= 0; --b) {
+            if (acc + int(hist[b]) >= 16) { lc = b; break; }
+            acc += int(hist[b]);
+        }
+        s_exact_cut = (hi_cut << 8) | lc;
+        s_above = acc;
+        cand_count = 0;
+        s_eq_found = 0;
+    }
+    __syncthreads();
+
+    const int exact_cut = s_exact_cut;
+    const int above = s_above;
+    const int need = 16 - above;
+    if (above > 0) {
+        for (int j = tid; j < vocab; j += kThreads) {
+            const uint16_t u = __bfloat16_as_ushort(src[j]);
+            if (!df_bf16_is_nan(u) && int(df_bf16_to_ord(u)) > exact_cut) {
+                const uint32_t pos = atomicAdd(&cand_count, 1u);
+                if (pos < 16u) { cv[pos] = __uint_as_float(uint32_t(u) << 16); ci[pos] = start + j; }
+            }
         }
         __syncthreads();
-        if (warp == 0) {
-            float gv = lane < 16 ? warp_vals[lane] : -CUDART_INF_F;
-            int gi = lane < 16 ? warp_ids[lane] : -1;
-            #pragma unroll
-            for (int d = 8; d > 0; d >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, gv, d);
-                const int oi = __shfl_xor_sync(0xffffffffu, gi, d);
-                if (df_better(ov, oi, gv, gi)) {
-                    gv = ov;
-                    gi = oi;
+        if (tid < 16 && tid >= above) { cv[tid] = -CUDART_INF_F; ci[tid] = -1; }
+        __syncthreads();
+        for (int k = 2; k <= 16; k <<= 1) {
+            for (int d = k >> 1; d > 0; d >>= 1) {
+                if (tid < 16) {
+                    const int j = tid ^ d;
+                    if (j > tid) {
+                        const float a = cv[tid], b = cv[j];
+                        const int ai = ci[tid], bi = ci[j];
+                        const bool swap = (tid & k) == 0 ? df_better(b, bi, a, ai) : df_better(a, ai, b, bi);
+                        if (swap) { cv[tid] = b; ci[tid] = bi; cv[j] = a; ci[j] = ai; }
+                    }
                 }
-            }
-            if (lane == 0) {
-                vals[row * 64 + k] = gv;
-                ids[row * 64 + k] = gi;
-                best_id = gi;
+                __syncthreads();
             }
         }
+    }
+    for (int base = 0; base < vocab; base += kThreads) {
+        const int prev_found = s_eq_found;
+        if (prev_found >= need) break;
+        const int j = base + tid;
+        uint16_t u = 0;
+        bool hit = false;
+        if (j < vocab) {
+            u = __bfloat16_as_ushort(src[j]);
+            hit = !df_bf16_is_nan(u) && int(df_bf16_to_ord(u)) == exact_cut;
+        }
+        const uint32_t mask = __ballot_sync(0xffffffffu, hit);
+        if (lane == 0) wcnt[warp] = __popc(mask);
         __syncthreads();
-        if (local_id >= 0 && local_id == best_id) ++head;
+        int warp_off = 0;
+        #pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            if (w < warp) warp_off += wcnt[w];
+        }
+        if (hit) {
+            const int rank = prev_found + warp_off + __popc(mask & ((1u << lane) - 1u));
+            if (rank < need) {
+                cv[above + rank] = __uint_as_float(uint32_t(u) << 16);
+                ci[above + rank] = start + j;
+            }
+        }
+        if (tid == 0) {
+            int tot = 0;
+            #pragma unroll
+            for (int w = 0; w < kWarps; ++w) tot += wcnt[w];
+            s_eq_found = prev_found + tot;
+        }
+        __syncthreads();
     }
-    if (t >= 16 && t < 64) {
-        vals[row * 64 + t] = -CUDART_INF_F;
-        ids[row * 64 + t] = -1;
-    }
+    if (tid < 16) { vals[row * 64 + tid] = cv[tid]; ids[row * 64 + tid] = ci[tid]; }
+    else if (tid < 64) { vals[row * 64 + tid] = -CUDART_INF_F; ids[row * 64 + tid] = -1; }
 }
 
 __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* succ,

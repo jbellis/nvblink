@@ -1688,7 +1688,12 @@ void launch_nvfp4_linear(const Nvfp4Matrix& w, const __nv_bfloat16* x, __nv_bflo
             return;
         }
         if (M <= 16) {
-            launch_gemv_cfg<2, 4, 1, 8>(w, x, y, M, stream);
+            if (N <= 65536) {
+                if (K >= 16384) launch_gemv_cfg<2, 1, 2, 8>(w, x, y, M, stream);
+                else launch_gemv_cfg<2, 1, 1, 8>(w, x, y, M, stream);
+            } else {
+                launch_gemv_cfg<2, 4, 1, 8>(w, x, y, M, stream);
+            }
             return;
         }
         const size_t cublaslt_required_bytes = cublaslt_nvfp4_scratch_bytes(M, K);
