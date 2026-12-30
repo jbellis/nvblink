@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cuda/atomic>
 #include <stdexcept>
 #include <string>
 
@@ -426,7 +427,10 @@ nvfp4_tensor_amax_kernel(const __nv_bfloat16* __restrict__ x, size_t total,
 #pragma unroll
         for (int i = 1; i < 8; ++i) amax = fmaxf(amax, warp_max[i]);
         const uint32_t u = __float_as_uint(amax);
-        if (u > __ldcg(d_amax_u32)) atomicMax(d_amax_u32, u);
+        cuda::atomic_ref<uint32_t, cuda::thread_scope_device> amax_ref(*d_amax_u32);
+        if (u > amax_ref.load(cuda::memory_order_relaxed)) {
+            amax_ref.fetch_max(u, cuda::memory_order_relaxed);
+        }
     }
 }
 

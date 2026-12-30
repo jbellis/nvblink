@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cuda/atomic>
 namespace nvb {
 __global__ void copy_capture_layer_indexed_kernel(const bf16* src, const int32_t* indices,
                                                 bf16* dst, int H, int layer_slot, int num_layers) {
@@ -35,7 +36,8 @@ __device__ __forceinline__ void block_amax(float v,uint32_t* d_amax_u32) {
   #pragma unroll
   for(int i=1;i<8;++i)v=fmaxf(v,partial[i]);
   const uint32_t u=__float_as_uint(v);
-  if(u>__ldcg(d_amax_u32))atomicMax(d_amax_u32,u);
+  cuda::atomic_ref<uint32_t,cuda::thread_scope_device> amax_ref(*d_amax_u32);
+  if(u>amax_ref.load(cuda::memory_order_relaxed))amax_ref.fetch_max(u,cuda::memory_order_relaxed);
  }
 }
 __device__ __forceinline__ void track_amax(bf16 v,float& amax) {

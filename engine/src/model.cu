@@ -147,7 +147,8 @@ void GlimmerWorker::init(
     size_t total_mem = 0, free_mem = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
     const bool small_gpu = (total_mem < 24ULL * 1024 * 1024 * 1024);
-    max_capture_T = small_gpu ? std::min(max_T, kSlidingWindow) : max_T;
+    const bool has_draft = !draft_model_dir.empty();
+    max_capture_T = (has_draft && !small_gpu) ? max_T : std::min(max_T, kSlidingWindow);
     dequant_scratch_elems = small_gpu ? (32ULL * 1024 * 1024) : (64ULL * 1024 * 1024); // 64 MB or 128 MB BF16
     attn_scratch_elems = 16ULL * 1024 * 1024; // 64 MB FP32
 
