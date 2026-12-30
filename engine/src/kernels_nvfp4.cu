@@ -1573,7 +1573,7 @@ bool launch_l2_sliced_mlp_nvfp4(
     int M, int H, int I, float eps_post, float eps_pre,
     __nv_bfloat16* dequant_scratch, size_t scratch_elems,
     CublasLtRunner& cublas, cudaStream_t stream) {
-    if (l2_sliced_mlp_disabled() || M < 1536 || static_input_scale_disabled() ||
+    if (l2_sliced_mlp_disabled() || M < 1024 || static_input_scale_disabled() ||
         w_gu.input_scale <= 0.0f || w_down.input_scale <= 0.0f ||
         !nvfp4_can_cublaslt_preamax(w_gu, M, scratch_elems) ||
         !nvfp4_can_cublaslt_preamax(w_down, M, scratch_elems) ||

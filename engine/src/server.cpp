@@ -114,7 +114,7 @@ struct Transfers {
     std::shared_ptr<D2hPool> pool=std::make_shared<D2hPool>();
     std::mutex mu;
     std::unordered_map<const void*,std::shared_ptr<D2hEvent>> pending_d2h;
-    Transfers(GlimmerEngine& e) : engine(e), tp(e.tp_size()), fp8(e.use_fp8_kv()), bb(e.global_block_bytes_active()), tb_target(fp8 ? e.local_slot_bytes_active() : local_tail_elements(kSlidingWindow,e.worker(0).shard.local_kv_heads)*sizeof(__half)), tb_draft(e.has_dflash2()?draft_slot_bytes(e.worker(0).dflash->local_kv_heads()):0), tb(tb_target+tb_draft), stage(tp,nullptr), ranks(tp) {
+    Transfers(GlimmerEngine& e) : engine(e), tp(e.tp_size()), fp8(e.use_fp8_kv()), bb(e.global_block_bytes_active()), tb_target(fp8 ? e.local_slot_bytes_active() : local_tail_elements(kSlidingWindow,e.worker(0).shard.local_kv_heads)*sizeof(__half)), tb_draft(e.has_dflash2()?e.worker(0).dflash->ring_slot_bytes():0), tb(tb_target+tb_draft), stage(tp,nullptr), ranks(tp) {
         CUDA_CHECK(cudaSetDevice(e.worker(0).device_id));
         size_t avail,total;
         CUDA_CHECK(cudaMemGetInfo(&avail,&total));
@@ -125,7 +125,7 @@ struct Transfers {
                 auto& w=engine.worker(r);
                 const size_t rank_bb = fp8 ? global_block_bytes_fp8(w.shard.local_kv_heads) : global_block_bytes(w.shard.local_kv_heads);
                 const size_t rank_tb = fp8 ? local_slot_bytes_fp8(w.shard.local_kv_heads) : local_tail_elements(kSlidingWindow,w.shard.local_kv_heads)*sizeof(__half);
-                if (rank_bb!=bb || rank_tb!=tb_target || (engine.has_dflash2() && draft_slot_bytes(w.dflash->local_kv_heads())!=tb_draft))
+                if (rank_bb!=bb || rank_tb!=tb_target || (engine.has_dflash2() && w.dflash->ring_slot_bytes()!=tb_draft))
                     throw std::runtime_error("unequal KV shards are not supported");
                 CUDA_CHECK(cudaSetDevice(w.device_id));
                 if(!fp8) CUDA_CHECK(cudaMalloc(&stage[r],tb_target));
@@ -344,7 +344,7 @@ struct Transfers {
     }
     void tail_d2d(int d,int s) { if(d==s)return;for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id));
         size_t n=tb_target;CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<char*>(w.d_local_ring)+size_t(d)*n,reinterpret_cast<char*>(w.d_local_ring)+size_t(s)*n,n,cudaMemcpyDeviceToDevice,w.stream));
-        if(tb_draft){n=draft_slot_bytes(w.dflash->local_kv_heads());auto* ring=reinterpret_cast<char*>(w.dflash->ring_ptr());CUDA_CHECK(cudaMemcpyAsync(ring+size_t(d)*n,ring+size_t(s)*n,n,cudaMemcpyDeviceToDevice,w.stream));}
+        if(tb_draft){n=w.dflash->ring_slot_bytes();auto* ring=reinterpret_cast<char*>(w.dflash->ring_ptr());CUDA_CHECK(cudaMemcpyAsync(ring+size_t(d)*n,ring+size_t(s)*n,n,cudaMemcpyDeviceToDevice,w.stream));}
     } sync(); }
 
 };
@@ -476,9 +476,9 @@ int run_serve_daemon(const ServeConfig& sc) {
     opts.dflash_n_draft=std::clamp(sc.dflash_n_draft, 1, 15);
     opts.devices=sc.devices; opts.tp_split=sc.tp_split; opts.max_batch=sc.max_batch; opts.max_context=sc.max_context; opts.prefill_chunk=sc.prefill_chunk; opts.gpu_mem_util=sc.gpu_mem_util; opts.gpu_reserve_gb=sc.gpu_reserve_gb; opts.ar_blocks=sc.ar_blocks;
     GlimmerEngine engine; engine.init(opts);
-    if(row_budget<=0) row_budget = sc.dflash_max_verify_rows>0 ? sc.dflash_max_verify_rows : (engine.all_sm120() ? 192 : 64);
-    // Standalone verify batches of 9..16 lanes are shaped to exactly this many rows (lanes of 16 and 8 nodes) to
-    // stay on the single M-tile T=128 graph; 0 disables. Never above the verify-row budget.
+    if(row_budget<=0) row_budget = sc.dflash_max_verify_rows>0 ? sc.dflash_max_verify_rows : (engine.all_sm120() ? 256 : 64);
+    // Standalone/mixed verify batches of 9..15 lanes are shaped to exactly this many rows (lanes of 16 and 8 nodes)
+    // to stay on the single M-tile T=128 graph; >=16 lanes step at width=8 up to row_budget (256 = 32x8). 0 disables.
     int mixed_cap = engine.all_sm120() ? 128 : 0;
     if (const char* mc_env = std::getenv("NVBLINK_DFLASH_MIXED_WIDTH_CAP")) {
         char* end = nullptr;
@@ -928,7 +928,7 @@ int run_serve_daemon(const ServeConfig& sc) {
     // Classifies decoding requests, selects the DFlash-2 verify group (uniform {16,8,4} width against row_budget, or
     // the standalone-verify 16/8 mix that lands exactly on mixed_cap rows) and optionally reserves KV capacity.
     // Requests in `skip` already stepped this iteration.
-    auto plan_decode=[&](bool want_df,bool want_plain,bool mix_width,bool do_reserve,const std::vector<Req>& skip)->DecodePlan {
+    auto plan_decode=[&](bool want_df,bool want_plain,bool mix_width,bool do_reserve,const std::vector<Req>& skip,bool avoid_cliff=false)->DecodePlan {
         DecodePlan dp;
         std::vector<Req> candidates; for(auto& r:active) if(r->decoding) candidates.push_back(r);
         std::vector<Req> df_eligible, plain_only;
@@ -951,11 +951,12 @@ int run_serve_daemon(const ServeConfig& sc) {
                 dp.step_nd = 15; dp.mix_cap = mixed_cap;
                 df_selected = df_eligible;
             } else if(mix_width && mixed_cap>=16 && mixed_cap%8==0 && max_nd>=7 && N*8>=mixed_cap) {
-                // >=16 lanes under mixed_cap: round-robin up to mixed_cap/8 lanes at width=8 (T=128)
-                // rather than collapsing every lane to width=4 or crossing the T=128 M-tile cliff.
+                // >=16 lanes: step at width=8 up to row_budget (256 = 32x8 graphed). For standalone verify,
+                // keep 17..19 lanes on T=128 (16x8) so we don't cross the M=128 tile cliff for 1-3 extra lanes.
                 const int width = 8;
                 dp.step_nd = 7;
-                const int max_in_step = std::max(1, mixed_cap / width);
+                const int cap_lanes = (avoid_cliff && mixed_cap == 128 && N > 16 && N < 20) ? 16 : std::max(1, row_budget / width);
+                const int max_in_step = std::max(1, cap_lanes);
                 const int take = std::min(N, max_in_step);
                 const size_t start = df_rr_cursor % size_t(N);
                 for(int i=0;i<N;++i){
@@ -966,8 +967,9 @@ int run_serve_daemon(const ServeConfig& sc) {
                 if(N > max_in_step) df_rr_cursor = (start + size_t(max_in_step)) % size_t(N);
             } else {
                 // Uniform quantized draft width {16,8,4} chosen against the shared verify-row budget.
-                int width = std::min(4, max_nd + 1);
+                int width = (row_budget >= 128 && max_nd >= 7) ? 8 : std::min(4, max_nd + 1);
                 for(const int cand : {16, 8, 4}){
+                    if(cand < width) break;
                     if(cand <= max_nd + 1 && N * cand <= row_budget){ width = cand; break; }
                 }
                 dp.step_nd = std::max(1, width - 1);
@@ -1325,10 +1327,10 @@ int run_serve_daemon(const ServeConfig& sc) {
         if(mixed_disabled || packed_disabled || !engine.has_dflash2() || cap_budget<=kSlidingWindow) return false;
         const size_t saved_cursor=df_rr_cursor; const int saved_streak=warm_full_streak;
         auto fallback=[&]()->bool { df_rr_cursor=saved_cursor; warm_full_streak=saved_streak; return false; };
-        DecodePlan dp=plan_decode(true,false,false,false,{});
+        DecodePlan dp=plan_decode(true,false,true,false,{});
         if(dp.df_group.empty()) return fallback();
         if(ze_disabled && std::any_of(dp.df_group.begin(),dp.df_group.end(),[](const Req& r){return r->cmd.temperature>0.0f;})) return fallback();
-        const int T_est=int(dp.df_group.size())*(dp.step_nd+1);
+        const int T_est=dp.mix_cap>0 ? dp.mix_cap : int(dp.df_group.size())*(dp.step_nd+1);
         // The prefill half keeps enough capture rows for a full draft window.
         if(T_est>=sc.prefill_chunk || cap_budget-T_est<kSlidingWindow) return fallback();
         std::vector<Pick> picked=plan_prefill(sc.prefill_chunk-T_est,cap_budget-T_est,true);
@@ -1339,7 +1341,7 @@ int run_serve_daemon(const ServeConfig& sc) {
         picked.erase(std::remove_if(picked.begin(),picked.end(),[](const Pick& p){return p.r->slot<0 || p.r->decoding;}),picked.end());
         if(picked.empty() || dp.df_group.empty()) return fallback();
 
-        VerifyBatch vb=draft_batch(dp.df_group,dp.step_nd,true,0);
+        VerifyBatch vb=draft_batch(dp.df_group,dp.step_nd,true,dp.mix_cap);
         PackedBuild pb=build_packed(picked);
         const int T_pre=int(pb.tokens.size()), T_dec=int(vb.tokens.size());
         if(T_dec>T_est || T_pre+T_dec>sc.prefill_chunk) return fallback();
@@ -1575,7 +1577,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                 }
             }
         }
-        DecodePlan dp=plan_decode(true,true,true,true,{});
+        DecodePlan dp=plan_decode(true,true,true,true,{},true);
         // DFlash-2 speculative batched draft + verify (lossless greedy & stochastic!)
         if(!dp.df_group.empty()){
             VerifyBatch vb=draft_batch(dp.df_group,dp.step_nd,false,dp.mix_cap);

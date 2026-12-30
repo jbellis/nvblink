@@ -105,6 +105,7 @@ struct CublasLtRunner {
     cudaEvent_t ev1 = nullptr;
     mutable std::unordered_map<GemmCacheKey, CachedLtPlan, GemmCacheHash> plan_cache;
     mutable std::unordered_map<Nvfp4LtKey, CachedNvfp4LtPlan, Nvfp4LtHash> nvfp4_plan_cache;
+    mutable std::unordered_map<Nvfp4LtKey, cublasLtMatmulAlgo_t, Nvfp4LtHash> nvfp4_algo_cache;
     mutable double nvfp4_tune_s = 0.0;
     mutable uint64_t nvfp4_tune_calls = 0;
 
@@ -136,6 +137,7 @@ struct CublasLtRunner {
             if (kv.second.c_desc) cublasLtMatrixLayoutDestroy(kv.second.c_desc);
         }
         nvfp4_plan_cache.clear();
+        nvfp4_algo_cache.clear();
         if (ev0) cudaEventDestroy(ev0);
         if (ev1) cudaEventDestroy(ev1);
         ev0 = ev1 = nullptr;
@@ -340,9 +342,32 @@ struct CublasLtRunner {
 
             plan.algo = results[0].algo;
             plan.valid = true;
+            static const bool nvfp4_autotune_disabled = []() {
+                const char* v = std::getenv("NVBLINK_DISABLE_NVFP4_AUTOTUNE");
+                return v != nullptr && v[0] == '1';
+            }();
             cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
             CUDA_CHECK(cudaStreamIsCapturing(s, &cap_status));
-            if (M >= 1024 && (M & 1023) == 0 && cap_status == cudaStreamCaptureStatusNone && returned > 1) {
+            const int bucket_m = (M <= 256) ? ((M + 63) & ~63)
+                               : (M <= 512) ? ((M + 127) & ~127)
+                                            : ((M + 255) & ~255);
+            const Nvfp4LtKey algo_key{bucket_m, N, K};
+            auto algo_it = nvfp4_algo_cache.find(algo_key);
+            // Skip online single-matrix timing for small (<96 MB L2-resident) weights at M <= 128 where
+            // L2-hot timing mis-selects split-K algos over cold-optimal results[0], and avoid poisoning
+            // canonical 128/192/256 buckets from odd remainders.
+            const bool cold_tune_eligible =
+                !nvfp4_autotune_disabled && M >= 128 &&
+                (M >= 192 || size_t(N) * size_t(K) >= 200000000ULL) &&
+                (M >= 256 || (M & 63) == 0);
+            if (!nvfp4_autotune_disabled && algo_it != nvfp4_algo_cache.end()) {
+                cublasLtMatmulHeuristicResult_t chk{};
+                if (cublasLtMatmulAlgoCheck(lt_handle, plan.op_desc, plan.a_desc, plan.b_desc,
+                                            plan.c_desc, plan.c_desc, &algo_it->second, &chk) == CUBLAS_STATUS_SUCCESS &&
+                    chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= workspace_size) {
+                    plan.algo = algo_it->second;
+                }
+            } else if (cold_tune_eligible && cap_status == cudaStreamCaptureStatusNone && returned > 1) {
                 const double t_tune0 = now_ms();
                 ++nvfp4_tune_calls;
                 float best_ms = 1e30f;
@@ -372,6 +397,7 @@ struct CublasLtRunner {
                         plan.algo = results[i].algo;
                     }
                 }
+                nvfp4_algo_cache.emplace(algo_key, plan.algo);
                 nvfp4_tune_s += (now_ms() - t_tune0) * 1e-3;
             }
             auto [inserted, unused] = nvfp4_plan_cache.emplace(key, plan);

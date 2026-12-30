@@ -62,12 +62,16 @@ public:
     DFlash2Worker& operator=(const DFlash2Worker&) = delete;
     void init(const std::string& draft_dir, const GlimmerConfig& target_cfg,
               const RankShard& target_shard, int dev, int max_batch,
-              cudaStream_t stream, CublasLtRunner* cublas_ptr, bool verbose);
+              cudaStream_t stream, CublasLtRunner* cublas_ptr, bool verbose,
+              bool enable_fp8_kv = false);
     void destroy();
     const DFlash2Config& config() const { return config_; }
     void ingest_context(int slot, const bf16* d_feats_cat, int start_pos, int T,
                         bf16* d_dequant_scratch, size_t scratch_elems);
     __half* ring_ptr() const;
+    bool use_fp8_kv() const;
+    // Bytes per slot in ring_ptr(): FP8 E4M3 when use_fp8_kv(), FP16 otherwise.
+    size_t ring_slot_bytes() const;
     int local_kv_heads() const;
     void set_ctx_len(int slot,int len);
     void ingest_context_batch(const std::vector<DFlash2IngestItem>& items,const bf16* feats,bf16* scratch,size_t scratch_elems);

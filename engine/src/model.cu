@@ -269,7 +269,7 @@ void GlimmerWorker::init(
     // Load optional DFlash-2 draft model BEFORE sizing global KV pool so VRAM budget accounts for it!
     if (!draft_model_dir.empty()) {
         dflash = std::make_unique<DFlash2Worker>();
-        dflash->init(draft_model_dir, cfg, shard, dev, max_batch, stream, &cublas, verbose);
+        dflash->init(draft_model_dir, cfg, shard, dev, max_batch, stream, &cublas, verbose, use_fp8_kv);
     }
 
     // Size global paged KV pool from remaining free VRAM
@@ -281,8 +281,8 @@ void GlimmerWorker::init(
     } else {
         const size_t reserve_bytes = static_cast<size_t>(gpu_reserve_gb * 1024.0 * 1024.0 * 1024.0);
         const size_t usable = (free_mem > reserve_bytes) ? static_cast<size_t>((free_mem - reserve_bytes) * gpu_mem_util) : 0;
-        // Cap global blocks at a sensible ceiling (e.g. max_batch * max_blocks_per_slot or 65536 blocks = 2M tokens)
-        size_t max_useful = std::min<size_t>(65536, size_t(max_batch) * max_blocks_per_slot);
+        // Cap global blocks at a sensible ceiling (up to 131072 blocks = 4M tokens on 48GB+ GPUs)
+        size_t max_useful = std::min<size_t>(131072, size_t(max_batch) * max_blocks_per_slot);
         num_global_blocks = static_cast<int>(std::min(usable / block_bytes, max_useful));
         if (num_global_blocks < 64) {
             throw std::runtime_error("Insufficient VRAM on GPU " + std::to_string(dev) +
@@ -722,7 +722,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
 
     const bool graph_eligible = use_cuda_graphs && num_logits > 0 && !req.use_sliding_chunk && !req.num_chunks && !indexed_capture &&
                                 !sparse_last_layer && (req.trace == nullptr) && !req.return_top10 &&
-                                (T <= 192) && (sample_mode != 2);
+                                (T <= 512) && (sample_mode != 2);
 
     // Outshine Exp 225 proportional per-group global attention splits:
     // - In graph_eligible (verify) mode, always emit into a single fixed grid (2*sm_count) so DecodeGraphKey
@@ -753,10 +753,10 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         const int wave_ctas = std::max(1, sm_count * (use_fp8_kv && attn_bq == 8 ? 2 : 1));
         const int fixed_graph_grid = std::min(max_prop_tasks, std::max(sm_count * 2, 220));
         const int task_limit = graph_eligible ? fixed_graph_grid : max_prop_tasks;
-        const bool want_search = (max_kv_len >= 128) && (graph_eligible ? (longest > shortest + 4) : (longest >= 2 * shortest && longest >= 16));
+        const bool want_search = (ng <= task_limit) && (max_kv_len >= 128) && (graph_eligible ? (longest > shortest + 4) : (longest >= 2 * shortest && longest >= 16));
 
         std::vector<int> best_sp;
-        if (graph_eligible) {
+        if (graph_eligible && ng <= task_limit) {
             const int u_sp = std::max(1, std::min(splits_global, task_limit / ng));
             size_t u_slots = (u_sp > 1) ? size_t(T) * u_sp : 0;
             if (u_slots <= max_slots) best_sp.assign(ng, u_sp);
@@ -862,6 +862,9 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 }
             }
             prop_task_grid_x = graph_eligible ? fixed_graph_grid : actual_tasks;
+            if (actual_tasks > prop_task_grid_x || prop_task_grid_x > max_prop_tasks) {
+                throw std::runtime_error("proportional global attention task overflow");
+            }
             for (int k = actual_tasks; k < prop_task_grid_x; ++k) {
                 h_pinned_prop_tasks[k] = {0, 0, 0, 1, 0};
             }
@@ -1202,7 +1205,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         ++entry.hits;
         if (entry.exec != nullptr) {
             CUDA_CHECK(cudaGraphLaunch(entry.exec, stream));
-        } else if (entry.hits >= 2 && decode_graphs.size() <= 128) {
+        } else if (entry.hits >= 2 && decode_graphs.size() <= 256) {
             // Capture on 2nd hit (1st hit warmed cuBLASLt plan cache)
             bool prev_tune = cublas.enable_autotune;
             cublas.enable_autotune = false;

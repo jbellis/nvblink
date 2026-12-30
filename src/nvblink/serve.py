@@ -1108,7 +1108,8 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
         weight_gib = (16.3 if tp == 1 else 8.5) if use_int4 else (17.6 if tp == 1 else 9.2)
         head = max(.8, vram * util - reserve - weight_gib)
         slot = .0812 if tp == 1 else .0406
-        batch = max(4, min(32 if head >= 20 else 24, math.ceil(head * .30 / slot / 2) * 2))
+        all_sm120 = min(g.compute_cap for g in group) >= 12.0
+        batch = max(4, min(48 if (all_sm120 and head >= 24) else 32 if head >= 20 else 24, math.ceil(head * .30 / slot / 2) * 2))
         estimates.append(int(max(.5, head - batch * slot) * 1024 / (0.40625 if tp == 1 else 0.203125) * 32))
         scores = [factors(g, use_int4) for g in group]
         pw, dw = min(x[0] for x in scores), min(x[1] for x in scores)
