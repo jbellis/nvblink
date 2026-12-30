@@ -116,7 +116,8 @@ void GlimmerWorker::init(
     float gpu_reserve_gb,
     bool enable_fp8_kv,
     bool enable_cuda_graphs,
-    bool verbose) {
+    bool verbose,
+    bool enable_dflash_fp8_kv) {
     use_fp8_kv = enable_fp8_kv;
     cfg = config;
     shard = rank_shard;
@@ -269,7 +270,7 @@ void GlimmerWorker::init(
     // Load optional DFlash-2 draft model BEFORE sizing global KV pool so VRAM budget accounts for it!
     if (!draft_model_dir.empty()) {
         dflash = std::make_unique<DFlash2Worker>();
-        dflash->init(draft_model_dir, cfg, shard, dev, max_batch, stream, &cublas, verbose, use_fp8_kv);
+        dflash->init(draft_model_dir, cfg, shard, dev, max_batch, stream, &cublas, verbose, enable_dflash_fp8_kv);
     }
 
     // Size global paged KV pool from remaining free VRAM
@@ -1332,11 +1333,13 @@ void GlimmerEngine::init(const EngineOptions& opts) {
     cfg_ = GlimmerConfig::load(opts_.model_dir);
     max_context_ = std::min(opts_.max_context, cfg_.max_position_embeddings);
     bool enable_fp8_kv = std::getenv("NVBLINK_DISABLE_FP8_KV") == nullptr;
+    bool enable_dflash_fp8_kv = enable_fp8_kv;
     for (int dev : opts_.devices) {
         int major = 0, minor = 0;
         CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
         CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
         enable_fp8_kv = enable_fp8_kv && (major > 8 || (major == 8 && minor >= 9));
+        enable_dflash_fp8_kv = enable_dflash_fp8_kv && (major >= 12);
     }
 
     // Determine TP=2 rank0 split fraction (heterogeneous bandwidth-weighted when auto!)
@@ -1386,7 +1389,7 @@ void GlimmerEngine::init(const EngineOptions& opts) {
     if (tp_size_ == 1) {
         RankShard s = make_rank_shard(cfg_, 1, 0, 1.0f);
         workers_[0]->init(cfg_, s, opts_.model_dir, opts_.draft_model_dir, opts_.devices[0], opts_.max_batch, max_context_,
-                          opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose);
+                          opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, enable_dflash_fp8_kv);
         num_global_blocks_ = workers_[0]->num_global_blocks;
     } else {
         // Probe uniform global block count across both TP2 ranks (min of both cards' capacity)
@@ -1397,13 +1400,13 @@ void GlimmerEngine::init(const EngineOptions& opts) {
         std::thread t0([&] {
             try {
                 workers_[0]->init(cfg_, s0, opts_.model_dir, opts_.draft_model_dir, opts_.devices[0], opts_.max_batch, max_context_,
-                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose);
+                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, enable_dflash_fp8_kv);
             } catch (...) { e0 = std::current_exception(); }
         });
         std::thread t1([&] {
             try {
                 workers_[1]->init(cfg_, s1, opts_.model_dir, opts_.draft_model_dir, opts_.devices[1], opts_.max_batch, max_context_,
-                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose);
+                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, enable_dflash_fp8_kv);
             } catch (...) { e1 = std::current_exception(); }
         });
         t0.join();

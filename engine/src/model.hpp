@@ -261,7 +261,8 @@ struct GlimmerWorker {
               float gpu_reserve_gb,
               bool enable_fp8_kv,
               bool enable_cuda_graphs,
-              bool verbose);
+              bool verbose,
+              bool enable_dflash_fp8_kv = false);
 
     void destroy();
 
