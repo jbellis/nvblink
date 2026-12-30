@@ -576,7 +576,10 @@ int run_serve_daemon(const ServeConfig& sc) {
     if(auto env=std::getenv("NVBLINK_KV_TOOL_HOLD_MS")) cfg.tool_hold_ms=std::stoull(env);
     std::unique_ptr<DiskKvStore> disk;
     if(cfg.max_disk_blocks || cfg.max_disk_tail_slots) disk=std::make_unique<DiskKvStore>(sc.disk_kv_dir,total_block,cfg.max_disk_blocks,total_tail,cfg.max_disk_tail_slots);
-    host_pool.init(total_tail,cfg.max_cpu_tail_slots+(disk?4:2),total_block,cfg.max_cpu_blocks+(disk?4096:64));
+    const size_t max_ctx_blocks = size_t(cfg.max_context / 32) + (cfg.max_context % 32 != 0);
+    const size_t disk_block_slack = std::max<size_t>(4096, max_ctx_blocks + 512);
+    const size_t max_inflight_disk_blocks = disk_block_slack - 512;
+    host_pool.init(total_tail,cfg.max_cpu_tail_slots+(disk?6:2),total_block,cfg.max_cpu_blocks+(disk?disk_block_slack:64));
     host_pool.before_free=[&](void* p){if(auto ev=x.take_host_event(p)) ev->wait();};
     struct PhaseStats {
         double prefill_fwd_s = 0, prefill_ingest_s = 0;
@@ -1426,10 +1429,14 @@ int run_serve_daemon(const ServeConfig& sc) {
         if(shutdown||stop_requested)break;
         poll_restores();
         int projected=0, inflight_disk=0;
+        size_t inflight_disk_blocks=0;
         for(auto& r:active) projected+=(int(r->decoding?r->committed.size()+1:r->target.size())+31)/32;
         for(auto& rr:restoring) {
             projected+=(int(rr.request->target.size())+31)/32;
-            if(rr.tail_h||rr.blocks_h) ++inflight_disk;
+            if(rr.tail_h||rr.blocks_h) {
+                ++inflight_disk;
+                inflight_disk_blocks+=rr.staged.size()+(rr.part?1:0);
+            }
         }
         while(active.size()+restoring.size()<size_t(cfg.max_batch) && (!preempted.empty()||!waiting.empty())) {
             auto& q=preempted.empty()?waiting:preempted;
@@ -1442,7 +1449,13 @@ int run_serve_daemon(const ServeConfig& sc) {
                 if(r->hashes.empty()) kv.compute_prefix_hashes(r->target,r->hashes);
                 if(!restoring.empty()&&kv.is_prefix_restoring(r->target,r->hashes)) { if(force_head) break; continue; }
                 int match=kv.peek_match_length_hashed(r->target,r->hashes);
-                if(inflight_disk>=2&&match&&kv.prefix_needs_disk(r->target,r->hashes,match)) { if(force_head) break; continue; }
+                if(match&&kv.prefix_needs_disk(r->target,r->hashes,match)) {
+                    const size_t est_disk_blocks=size_t(match/32)+(match%32!=0);
+                    if(inflight_disk>=2||(inflight_disk>0&&inflight_disk_blocks+est_disk_blocks>max_inflight_disk_blocks)) {
+                        if(force_head) break;
+                        continue;
+                    }
+                }
                 if(force_head) { pick=0; break; }
                 if(pick==q.size() || match>best){pick=i;best=match;}
             }
@@ -1479,8 +1492,10 @@ int run_serve_daemon(const ServeConfig& sc) {
                 if(j.partial_gpu_block>=0) rr.part=host_pool.alloc(total_block);
                 rr.tail_h=disk->read_tail_async(j.disk_tail_slot,rr.tail,rr.part);
             }
-            if(rr.blocks_h||rr.tail_h) ++inflight_disk;
-            else start_h2d(rr);
+            if(rr.blocks_h||rr.tail_h) {
+                ++inflight_disk;
+                inflight_disk_blocks+=rr.staged.size()+(rr.part?1:0);
+            } else start_h2d(rr);
         }
         if(active.empty()) {
             stalled=!restoring.empty();
