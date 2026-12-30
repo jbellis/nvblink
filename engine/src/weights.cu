@@ -1,3 +1,4 @@
+#include "kernels_int4.cuh"
 #include "weights.hpp"
 
 #include "kernels_nvfp4.cuh"
@@ -411,14 +412,15 @@ void GlimmerWeights::load(const std::string& model_dir, const GlimmerConfig& cfg
         }
     }
     up.sync();
-    auto swizzle_scales = [](Nvfp4Matrix& m) {
+    auto swizzle_scales = [](Nvfp4Matrix& m, bool glu = false) {
+        if (m.quant == WeightQuant::INT4_G256) pack_int4_arena_matrix(m, 0, glu);
         if (m.scale_swizzled) launch_nvfp4_swizzle_scales(m.scale, m.scale_swizzled, m.N, m.K, 0);
     };
     swizzle_scales(lm_head);
     for (LayerWeights& lw : layers) {
         swizzle_scales(lw.qkvg_proj);
         swizzle_scales(lw.o_proj);
-        swizzle_scales(lw.mlp_gate_up);
+        swizzle_scales(lw.mlp_gate_up, true);
         swizzle_scales(lw.mlp_down);
     }
     CUDA_CHECK(cudaDeviceSynchronize());

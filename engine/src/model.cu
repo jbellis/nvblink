@@ -1,3 +1,4 @@
+#include "kernels_int4.cuh"
 #include "model.hpp"
 
 #include <algorithm>
@@ -71,33 +72,6 @@ void launch_copy_capture_layer(
     if (cap_T > 0) {
         copy_capture_layer_bf16_kernel<<<cap_T, 256, 0, s>>>(src, dst, src_row_start, cap_T, H, slot_idx, num_slots);
     }
-}
-
-// Zero-copy view of the contiguous [K, V] rows [qd .. qd + 2*kd) inside fused qkvg_proj.
-Nvfp4Matrix slice_qkvg_to_kv(const Nvfp4Matrix& qkvg, int qd, int kd) {
-    Nvfp4Matrix kv{};
-    kv.quant = qkvg.quant;
-    kv.N = 2 * kd;
-    kv.K = qkvg.K;
-    kv.weight = qkvg.weight + size_t(qd) * (size_t(qkvg.K) >> 1);
-    kv.num_segments = 2;
-    kv.seg_ends[0] = kd;
-    kv.seg_ends[1] = 2 * kd;
-    if (qkvg.quant == WeightQuant::INT4_G256) {
-        const size_t s_row = size_t(qkvg.K) / 256;
-        kv.scale = qkvg.scale + size_t(qd) * s_row * sizeof(__half);
-        kv.offset = qkvg.offset + size_t(qd) * s_row;
-    } else {
-        kv.scale = qkvg.scale + size_t(qd) * (size_t(qkvg.K) >> 4);
-        if (qkvg.scale_swizzled && (qd % 128 == 0) && ((2 * kd) % 128 == 0)) {
-            const size_t k_tiles = ((size_t(qkvg.K) >> 4) + 3) >> 2;
-            kv.scale_swizzled = qkvg.scale_swizzled + (size_t(qd) >> 7) * k_tiles * 512;
-        }
-        kv.seg_scale2[0] = qkvg.seg_scale2[1];
-        kv.seg_scale2[1] = qkvg.seg_scale2[2];
-        kv.input_scale = qkvg.input_scale;
-    }
-    return kv;
 }
 
 } // namespace
@@ -901,6 +875,32 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         } else {
             launch_rmsnorm(d_x, weights.layers[0].in_norm, d_h, T, H, cfg.rms_norm_eps, true, stream);
         }
+        const char* disable = std::getenv("NVBLINK_DISABLE_FUSED_INT4");
+        const bool fuse_int4 = !trace_on && !(disable && std::strcmp(disable, "1") == 0);
+        const auto& first = weights.layers.front();
+        int T0 = 0;
+        // Use the same eligibility bounds on both ranks even for asymmetric shards.
+        int other_inter = cfg.intermediate_size - inter;
+        bool use_ce_pov = shard.tp_size == 2 && comm && comm->ce_enabled && fuse_int4 &&
+            !req.is_tree && req.mixed_prefill_T == 0 && !graph_eligible && T >= 256 &&
+            first.qkvg_proj.quant == WeightQuant::INT4_G256 && first.qkvg_proj.int4_so &&
+            first.mlp_gate_up.int4_glu_packed && 2 * std::min(inter, other_inter) >= H;
+        if (use_ce_pov) {
+            cudaStreamCaptureStatus capture;
+            CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+            const char* pct = std::getenv("NVBLINK_POV_SPLIT_PCT");
+            int split = pct ? std::clamp(std::atoi(pct), 25, 75) : 50;
+            // Align T0 to the 128-row prefill MMA token tile (256..2048 -> 128..1024).
+            T0 = std::clamp((T * split / 100 + 64) & ~127, 128, T - 128);
+            // Reserve the smaller device's 64 MiB budget for either shard's
+            // largest activation, FP32 group sums, scales, maxima and padding.
+            size_t rows = (std::max(T0, T - T0) + 7) & ~7;
+            size_t k = std::max({H, qd, inter, other_inter});
+            use_ce_pov = capture == cudaStreamCaptureStatusNone && H <= 8192 && H % 256 == 0 &&
+                qd <= 8192 && qd % 256 == 0 && kd % 4 == 0 &&
+                rows * (k + k / 64 + 8) + 1024 <= (64ULL << 20);
+        }
+        bool next_qkvg_int4_ready = false;
         bool next_qkvg_has_amax = pre0;
         bool last_layer_gathered = false;
         for (int i = 0; i < cfg.num_hidden_layers; ++i) {
@@ -913,7 +913,10 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             if (sparse_last_layer && i == last_layer_idx) {
                 // K/V of the T_pre prefill rows (T_pre == T unless mixed). Mixed verify rows are all logit
                 // rows, so their K/V come from the full qkvg projection on the gathered rows below.
-                if (next_qkvg_has_amax) {
+                if (next_qkvg_int4_ready) {
+                    // Previous layer already projected directly into d_qkvg (never set for a mixed forward:
+                    // the sparse layer needs the gathered normalized d_h whenever num_logits > 0).
+                } else if (next_qkvg_has_amax) {
                     launch_cublaslt_nvfp4_preamax(kv_last_slice, d_h, d_qkvg, T_pre, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
                 } else {
                     launch_nvfp4_linear(kv_last_slice, d_h, d_qkvg, T_pre, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
@@ -986,7 +989,9 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 break;
             }
 
-            if (next_qkvg_has_amax) {
+            if (next_qkvg_int4_ready) {
+                // Previous layer already projected directly into d_qkvg.
+            } else if (next_qkvg_has_amax) {
                 launch_cublaslt_nvfp4_preamax(L.qkvg_proj, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
             } else {
                 launch_nvfp4_linear(L.qkvg_proj, d_h, d_qkvg, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
@@ -1054,75 +1059,150 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                     sliding ? nullptr : dec_global_groups_ptr, sliding ? 0 : num_dec_global_groups);
             }
 
-            if (!trace_on && nvfp4_can_cublaslt_preamax(L.o_proj, T, dequant_scratch_elems)) {
-                uint32_t* amax_ptr = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, qd);
-                CUDA_CHECK(cudaMemsetAsync(amax_ptr, 0, sizeof(uint32_t), stream));
-                launch_attention_gate(d_qkvg, d_attn_out, d_gated, T, qd, kd, stream, amax_ptr);
-                launch_cublaslt_nvfp4_preamax(L.o_proj, d_gated, d_o_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
-            } else {
-                launch_attention_gate(d_qkvg, d_attn_out, d_gated, T, qd, kd, stream);
-                launch_nvfp4_linear(L.o_proj, d_gated, d_o_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
-            }
-            if (shard.tp_size == 2) {
-                launch_allreduce_bf16_2gpu(*comm, shard.rank, d_o_out, d_o_out, T * H, stream);
-            }
-
-            if (!trace_on && launch_l2_sliced_mlp_nvfp4(
-                    L.mlp_gate_up, L.mlp_down, d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm,
-                    d_gate_up, d_mlp_out, T, H, inter, cfg.post_norm_eps, cfg.rms_norm_eps,
-                    d_dequant_scratch, dequant_scratch_elems, cublas, stream)) {
-            } else {
-                if (!trace_on && launch_post_norm_res_pre_norm_nvfp4_linear(
-                        L.mlp_gate_up, d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_gate_up,
-                        T, H, cfg.post_norm_eps, cfg.rms_norm_eps, d_dequant_scratch,
-                        dequant_scratch_elems, cublas, stream)) {
-                } else if (!trace_on && nvfp4_can_cublaslt_preamax(L.mlp_gate_up, T, dequant_scratch_elems)) {
-                    uint32_t* amax_ptr = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, H);
-                    CUDA_CHECK(cudaMemsetAsync(amax_ptr, 0, sizeof(uint32_t), stream));
-                    launch_post_norm_res_pre_norm(
-                        d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_h,
-                        T, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream, amax_ptr);
-                    launch_cublaslt_nvfp4_preamax(L.mlp_gate_up, d_h, d_gate_up, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
-                } else {
-                    launch_post_norm_res_pre_norm(
-                        d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_h,
-                        T, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream);
-                    launch_nvfp4_linear(L.mlp_gate_up, d_h, d_gate_up, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
-                }
-
-                if (!trace_on && launch_swiglu_nvfp4_linear(
-                        L.mlp_down, d_gate_up, d_mlp_out, T, inter, d_dequant_scratch,
-                        dequant_scratch_elems, cublas, stream)) {
-                } else {
-                    launch_swiglu(d_gate_up, d_mlp_mid, T, inter, stream);
-                    launch_nvfp4_linear(L.mlp_down, d_mlp_mid, d_mlp_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
-                }
-            }
-            if (shard.tp_size == 2) {
-                launch_allreduce_bf16_2gpu(*comm, shard.rank, d_mlp_out, d_mlp_out, T * H, stream);
-            }
-
             bool trace_next_norm = false;
-            if (!trace_on && i + 1 < cfg.num_hidden_layers) {
-                const Nvfp4Matrix& next_qkvg = (sparse_last_layer && i + 1 == last_layer_idx)
-                    ? kv_last_slice
-                    : weights.layers[i + 1].qkvg_proj;
-                // A mixed sparse-final-layer slice projects only T_pre rows, so its amax cannot be fused here.
-                const bool mixed_sparse_next = is_mixed && sparse_last_layer && i + 1 == last_layer_idx;
-                const bool pre_next = !mixed_sparse_next && nvfp4_can_cublaslt_preamax(next_qkvg, T, dequant_scratch_elems);
-                uint32_t* next_amax = nullptr;
-                if (pre_next) {
-                    next_amax = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, H);
-                    CUDA_CHECK(cudaMemsetAsync(next_amax, 0, sizeof(uint32_t), stream));
+            if (use_ce_pov) {
+                // The fused MLP never materializes gate/up. Both exchanges reuse
+                // its storage, with disjoint row ranges for the two parts.
+                bf16* peer = d_gate_up;
+                CeArHandle oh[2], mh[2];
+                for (int p = 0; p < 2; ++p) {
+                    int row = p ? T0 : 0, len = p ? T - T0 : T0;
+                    size_t off = size_t(row) * H;
+                    if (!launch_attention_gate_int4_linear(
+                            L.o_proj, d_qkvg + size_t(row) * (2 * qd + 2 * kd),
+                            d_attn_out + size_t(row) * qd, d_o_out + off, len, qd, kd,
+                            d_dequant_scratch, dequant_scratch_elems, stream))
+                        throw std::runtime_error("overlapped prefill requires fused attention projection");
+                    oh[p] = launch_ce_allreduce_start(*comm, shard.rank, d_o_out + off, peer + off,
+                                                       size_t(len) * H * sizeof(bf16), stream);
                 }
-                launch_post_norm_res_pre_norm(
-                    d_x, d_mlp_out, L.post_ff_norm, weights.layers[i + 1].in_norm, d_h,
-                    T, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream, next_amax);
-                next_qkvg_has_amax = pre_next;
-            } else {
-                launch_post_norm_res(d_x, d_mlp_out, L.post_ff_norm, T, H, cfg.post_norm_eps, stream);
-                trace_next_norm = trace_on && i + 1 < cfg.num_hidden_layers;
+                for (int p = 0; p < 2; ++p) {
+                    int row = p ? T0 : 0, len = p ? T - T0 : T0;
+                    size_t off = size_t(row) * H;
+                    finish_ce_allreduce_parts(oh[p], stream);
+                    if (!launch_fused_mlp_int4(
+                            L.mlp_gate_up, L.mlp_down, d_x + off, d_o_out + off, L.post_attn_norm, L.pre_ff_norm,
+                            d_mlp_mid + size_t(row) * inter, d_mlp_out + off, len, H, inter,
+                            cfg.post_norm_eps, cfg.rms_norm_eps, d_dequant_scratch, dequant_scratch_elems,
+                            stream, nullptr, peer + off))
+                        throw std::runtime_error("overlapped prefill requires fused MLP");
+                    // The ready event follows the last read of this part's peer buffer.
+                    mh[p] = launch_ce_allreduce_start(*comm, shard.rank, d_mlp_out + off, peer + off,
+                                                       size_t(len) * H * sizeof(bf16), stream);
+                }
+                next_qkvg_int4_ready = false;
                 next_qkvg_has_amax = false;
+                for (int p = 0; p < 2; ++p) {
+                    int row = p ? T0 : 0, len = p ? T - T0 : T0;
+                    size_t off = size_t(row) * H;
+                    finish_ce_allreduce_parts(mh[p], stream);
+                    if (i == last_layer_idx) {
+                        launch_post_norm_res_peer(d_x + off, d_mlp_out + off, peer + off,
+                                                  L.post_ff_norm, len, H, cfg.post_norm_eps, stream);
+                        continue;
+                    }
+                    const auto& next = weights.layers[i + 1];
+                    bool sparse = sparse_last_layer && i + 1 == last_layer_idx;
+                    if (sparse && num_logits > 0) {
+                        launch_post_norm_res_pre_norm_peer(
+                            d_x + off, d_mlp_out + off, peer + off, L.post_ff_norm, next.in_norm, d_h + off,
+                            len, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream);
+                    } else {
+                        const auto& proj = sparse ? kv_last_slice : next.qkvg_proj;
+                        if (!launch_post_norm_res_pre_norm_int4_linear(
+                                proj, d_x + off, d_mlp_out + off, L.post_ff_norm, next.in_norm,
+                                d_qkvg + size_t(row) * proj.N, len, H, cfg.post_norm_eps, cfg.rms_norm_eps,
+                                d_dequant_scratch, dequant_scratch_elems, stream, peer + off))
+                            throw std::runtime_error("overlapped prefill requires fused QKVG projection");
+                        next_qkvg_int4_ready = true;
+                    }
+                }
+            } else {
+                if (fuse_int4 && launch_attention_gate_int4_linear(
+                        L.o_proj, d_qkvg, d_attn_out, d_o_out, T, qd, kd,
+                        d_dequant_scratch, dequant_scratch_elems, stream)) {
+                } else if (!trace_on && nvfp4_can_cublaslt_preamax(L.o_proj, T, dequant_scratch_elems)) {
+                    uint32_t* amax_ptr = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, qd);
+                    CUDA_CHECK(cudaMemsetAsync(amax_ptr, 0, sizeof(uint32_t), stream));
+                    launch_attention_gate(d_qkvg, d_attn_out, d_gated, T, qd, kd, stream, amax_ptr);
+                    launch_cublaslt_nvfp4_preamax(L.o_proj, d_gated, d_o_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                } else {
+                    launch_attention_gate(d_qkvg, d_attn_out, d_gated, T, qd, kd, stream);
+                    launch_nvfp4_linear(L.o_proj, d_gated, d_o_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                }
+                if (shard.tp_size == 2) {
+                    launch_allreduce_bf16_2gpu(*comm, shard.rank, d_o_out, d_o_out, T * H, stream);
+                }
+
+                if (fuse_int4 && launch_fused_mlp_int4(
+                        L.mlp_gate_up, L.mlp_down, d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm,
+                        d_mlp_mid, d_mlp_out, T, H, inter, cfg.post_norm_eps, cfg.rms_norm_eps,
+                        d_dequant_scratch, dequant_scratch_elems, stream)) {
+                } else if (!trace_on && launch_l2_sliced_mlp_nvfp4(
+                        L.mlp_gate_up, L.mlp_down, d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm,
+                        d_gate_up, d_mlp_out, T, H, inter, cfg.post_norm_eps, cfg.rms_norm_eps,
+                        d_dequant_scratch, dequant_scratch_elems, cublas, stream)) {
+                } else {
+                    if (!trace_on && launch_post_norm_res_pre_norm_nvfp4_linear(
+                            L.mlp_gate_up, d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_gate_up,
+                            T, H, cfg.post_norm_eps, cfg.rms_norm_eps, d_dequant_scratch,
+                            dequant_scratch_elems, cublas, stream)) {
+                    } else if (!trace_on && nvfp4_can_cublaslt_preamax(L.mlp_gate_up, T, dequant_scratch_elems)) {
+                        uint32_t* amax_ptr = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, H);
+                        CUDA_CHECK(cudaMemsetAsync(amax_ptr, 0, sizeof(uint32_t), stream));
+                        launch_post_norm_res_pre_norm(
+                            d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_h,
+                            T, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream, amax_ptr);
+                        launch_cublaslt_nvfp4_preamax(L.mlp_gate_up, d_h, d_gate_up, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                    } else {
+                        launch_post_norm_res_pre_norm(
+                            d_x, d_o_out, L.post_attn_norm, L.pre_ff_norm, d_h,
+                            T, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream);
+                        launch_nvfp4_linear(L.mlp_gate_up, d_h, d_gate_up, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                    }
+
+                    if (!trace_on && launch_swiglu_nvfp4_linear(
+                            L.mlp_down, d_gate_up, d_mlp_out, T, inter, d_dequant_scratch,
+                            dequant_scratch_elems, cublas, stream)) {
+                    } else {
+                        launch_swiglu(d_gate_up, d_mlp_mid, T, inter, stream);
+                        launch_nvfp4_linear(L.mlp_down, d_mlp_mid, d_mlp_out, T, d_dequant_scratch, dequant_scratch_elems, cublas, stream);
+                    }
+                }
+                if (shard.tp_size == 2) {
+                    launch_allreduce_bf16_2gpu(*comm, shard.rank, d_mlp_out, d_mlp_out, T * H, stream);
+                }
+
+                if (!trace_on && i + 1 < cfg.num_hidden_layers) {
+                    const Nvfp4Matrix& next_qkvg = (sparse_last_layer && i + 1 == last_layer_idx)
+                        ? kv_last_slice
+                        : weights.layers[i + 1].qkvg_proj;
+                    // A mixed sparse-final-layer slice projects only T_pre rows, so its amax cannot be fused here.
+                    const bool mixed_sparse_next = is_mixed && sparse_last_layer && i + 1 == last_layer_idx;
+                    const bool pre_next = !mixed_sparse_next && nvfp4_can_cublaslt_preamax(next_qkvg, T, dequant_scratch_elems);
+                    uint32_t* next_amax = nullptr;
+                    if (pre_next) {
+                        next_amax = nvfp4_cublaslt_amax_ptr(d_dequant_scratch, T, H);
+                        CUDA_CHECK(cudaMemsetAsync(next_amax, 0, sizeof(uint32_t), stream));
+                    }
+                    // Sparse logits gather normalized d_h again after storing KV. Otherwise
+                    // d_qkvg is dead here and capture only reads the updated residual d_x.
+                    next_qkvg_int4_ready = fuse_int4 &&
+                        !(sparse_last_layer && i + 1 == last_layer_idx && num_logits > 0) &&
+                        launch_post_norm_res_pre_norm_int4_linear(
+                            next_qkvg, d_x, d_mlp_out, L.post_ff_norm, weights.layers[i + 1].in_norm,
+                            d_qkvg, T, H, cfg.post_norm_eps, cfg.rms_norm_eps,
+                            d_dequant_scratch, dequant_scratch_elems, stream);
+                    if (!next_qkvg_int4_ready)
+                        launch_post_norm_res_pre_norm(
+                            d_x, d_mlp_out, L.post_ff_norm, weights.layers[i + 1].in_norm, d_h,
+                            T, H, cfg.post_norm_eps, cfg.rms_norm_eps, stream, next_amax);
+                    next_qkvg_has_amax = pre_next;
+                } else {
+                    launch_post_norm_res(d_x, d_mlp_out, L.post_ff_norm, T, H, cfg.post_norm_eps, stream);
+                    trace_next_norm = trace_on && i + 1 < cfg.num_hidden_layers;
+                    next_qkvg_has_amax = false;
+                }
             }
 
             if (cap_T > 0) {
@@ -1375,9 +1455,9 @@ void GlimmerEngine::init(const EngineOptions& opts) {
         comm_->ar_blocks = opts_.ar_blocks;
         comm_->init(opts_.devices[0], opts_.devices[1], max_ar_bytes);
         if (opts_.verbose) {
-            std::fprintf(stderr, "[nvblink] DualGpuComm(%d, %d): p2p=%s, max_ar_bytes=%.2f MB\n",
+            std::fprintf(stderr, "[nvblink] DualGpuComm(%d, %d): p2p=%s, ce=%s, max_ar_bytes=%.2f MB\n",
                          opts_.devices[0], opts_.devices[1], comm_->p2p_enabled ? "yes" : "no (mapped-host)",
-                         double(max_ar_bytes) / (1024.0 * 1024.0));
+                         comm_->ce_enabled ? "yes" : "no", double(max_ar_bytes) / (1024.0 * 1024.0));
         }
     }
 

@@ -1,11 +1,258 @@
 #include "comm.cuh"
 
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
 namespace nvb {
 
 namespace {
+void check_driver(CUresult result, const char* op) {
+    if (result != CUDA_SUCCESS)
+        throw std::runtime_error(std::string(op) + " failed with CUDA driver error " + std::to_string(result));
+}
+#define CE_CHECK(op) check_driver((op), #op)
+
+// The V1 capability attribute is deprecated and can be zero on drivers that
+// support current stream memory operations. Test the actual mapped allocation.
+bool probe_memops(cudaStream_t stream, CUdeviceptr ptr, uint32_t* host) {
+    constexpr uint32_t sentinel = 0x12345678;
+    auto write = cuStreamWriteValue32(stream, ptr, sentinel, CU_STREAM_WRITE_VALUE_DEFAULT);
+    if (write != CUDA_SUCCESS) return false;
+    auto wait = cuStreamWaitValue32(stream, ptr, sentinel, CU_STREAM_WAIT_VALUE_GEQ);
+    auto sync = cuStreamSynchronize(stream);
+    bool ok = wait == CUDA_SUCCESS && sync == CUDA_SUCCESS && *host == sentinel;
+    *host = 0;
+    return ok;
+}
+} // namespace
+
+void DualGpuComm::init_ce() {
+    const char* disabled = std::getenv("NVBLINK_DISABLE_CE_AR");
+    if (p2p_enabled || (disabled && std::strcmp(disabled, "1") == 0)) return;
+    ce_slot_bytes = max_bytes;
+    if (const char* pieces = std::getenv("NVBLINK_CE_PIECES"))
+        ce_max_pieces = std::clamp(std::atoi(pieces), 2, 32);
+    try {
+        CUDA_CHECK(cudaHostAlloc(&ce_flags_host, 256, cudaHostAllocMapped | cudaHostAllocPortable));
+        std::memset(ce_flags_host, 0, 256);
+        for (int r = 0; r < 2; ++r) {
+            CUDA_CHECK(cudaSetDevice(devices[r]));
+            uint32_t* flags = nullptr;
+            CUDA_CHECK(cudaHostGetDevicePointer(&flags, ce_flags_host, 0));
+            ce_flag_mine[r] = reinterpret_cast<CUdeviceptr>(flags + 32 * r);
+            ce_flag_peer[r] = reinterpret_cast<CUdeviceptr>(flags + 32 * (1 - r));
+            CUDA_CHECK(cudaStreamCreateWithFlags(&ce_send_stream[r], cudaStreamNonBlocking));
+            if (!probe_memops(ce_send_stream[r], ce_flag_mine[r], ce_flags_host + 32 * r)) {
+                destroy_ce();
+                return;
+            }
+        }
+        for (int r = 0; r < 2; ++r) {
+            CUDA_CHECK(cudaSetDevice(devices[r]));
+            CUDA_CHECK(cudaStreamCreateWithFlags(&ce_recv_stream[r], cudaStreamNonBlocking));
+            for (int s = 0; s < kCeSlots; ++s) {
+                CUDA_CHECK(cudaHostAlloc(&ce_buf[r][s], ce_slot_bytes, cudaHostAllocPortable));
+                CUDA_CHECK(cudaEventCreateWithFlags(&ce_ready_ev[r][s], cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventCreateWithFlags(&ce_send_done_ev[r][s], cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventCreateWithFlags(&ce_recv_done_ev[r][s], cudaEventDisableTiming));
+            }
+        }
+        ce_enabled = true;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[comm] copy engine unavailable: %s\n", e.what());
+        cudaGetLastError();
+        destroy_ce();
+    }
+}
+
+void DualGpuComm::destroy_ce() {
+    ce_enabled = false;
+    // Both directions can still reference either rank's staging memory.
+    for (int r = 0; r < 2; ++r) {
+        cudaSetDevice(devices[r]);
+        for (auto* s : {&ce_send_stream[r], &ce_recv_stream[r]}) {
+            if (*s) {
+                cudaStreamSynchronize(*s);
+                cudaStreamDestroy(*s);
+                *s = nullptr;
+            }
+        }
+        for (int i = 0; i < kCeSlots; ++i) {
+            for (auto* e : {&ce_ready_ev[r][i], &ce_send_done_ev[r][i], &ce_recv_done_ev[r][i]}) {
+                if (*e) cudaEventDestroy(*e);
+                *e = nullptr;
+            }
+        }
+        ce_state[r] = {};
+    }
+    for (auto& rank : ce_buf)
+        for (auto& buf : rank) {
+            if (buf) cudaFreeHost(buf);
+            buf = nullptr;
+        }
+    if (ce_flags_host) cudaFreeHost(ce_flags_host);
+    ce_flags_host = nullptr;
+}
+
+CeArHandle launch_ce_allreduce_start(DualGpuComm& comm, int rank, const void* local_src,
+                                     void* peer_dst, size_t nbytes, cudaStream_t compute) {
+    if (!comm.ce_enabled || rank < 0 || rank > 1 || !local_src || !peer_dst ||
+        !nbytes || nbytes > comm.ce_slot_bytes || (nbytes & 15))
+        throw std::runtime_error("invalid copy-engine allreduce");
+    cudaStreamCaptureStatus status;
+    CUDA_CHECK(cudaStreamIsCapturing(compute, &status));
+    if (status != cudaStreamCaptureStatusNone)
+        throw std::runtime_error("copy-engine allreduce during capture");
+    auto& state = comm.ce_state[rank];
+    int slot = state.calls++ % DualGpuComm::kCeSlots;
+    auto send = comm.ce_send_stream[rank], recv = comm.ce_recv_stream[rank];
+    auto ready = comm.ce_ready_ev[rank][slot];
+    CUDA_CHECK(cudaEventRecord(ready, compute));
+    CUDA_CHECK(cudaStreamWaitEvent(send, ready, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(recv, ready, 0));
+    constexpr size_t target = 384 * 1024;
+    size_t pieces = std::clamp<size_t>((nbytes + target - 1) / target, 2, comm.ce_max_pieces);
+    size_t step = align_up((nbytes + pieces - 1) / pieces, 16);
+    for (size_t off = 0; off < nbytes; off += step) {
+        size_t nb = std::min(step, nbytes - off);
+        CE_CHECK(cuMemcpyDtoHAsync(comm.ce_buf[rank][slot] + off,
+                                   reinterpret_cast<CUdeviceptr>(local_src) + off, nb, send));
+        CE_CHECK(cuStreamWriteValue32(send, comm.ce_flag_mine[rank], ++state.sent, CU_STREAM_WRITE_VALUE_DEFAULT));
+        CE_CHECK(cuStreamWaitValue32(recv, comm.ce_flag_peer[rank], ++state.received, CU_STREAM_WAIT_VALUE_GEQ));
+        CE_CHECK(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(peer_dst) + off,
+                                   comm.ce_buf[1-rank][slot] + off, nb, recv));
+    }
+    CeArHandle h{slot, comm.ce_recv_done_ev[rank][slot], comm.ce_send_done_ev[rank][slot]};
+    CUDA_CHECK(cudaEventRecord(h.send_done, send));
+    CUDA_CHECK(cudaEventRecord(h.recv_done, recv));
+    return h;
+}
+#undef CE_CHECK
+
+void finish_ce_allreduce_parts(const CeArHandle& h, cudaStream_t compute) {
+    CUDA_CHECK(cudaStreamWaitEvent(compute, h.recv_done, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(compute, h.send_done, 0));
+}
+
+
+void DualGpuComm::init_p7() {
+    const char* disabled = std::getenv("NVBLINK_DISABLE_HOSTP7");
+    if (p2p_enabled || (disabled && std::strcmp(disabled, "1") == 0)) return;
+    try {
+        CUDA_CHECK(cudaHostAlloc(&p7_arena, kP7Bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+        std::memset(p7_arena, 0, kP7Bytes);
+        for (int rank = 0; rank < 2; ++rank) {
+            CUDA_CHECK(cudaSetDevice(devices[rank]));
+            CUDA_CHECK(cudaHostGetDevicePointer(&p7_mapped[rank], p7_arena, 0));
+            constexpr size_t bytes = kP7MaxSizes * kP7MaxBlocks * sizeof(unsigned);
+            CUDA_CHECK(cudaMalloc(&p7_seq[rank], bytes));
+            CUDA_CHECK(cudaMemset(p7_seq[rank], 0, bytes));
+            CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        }
+        p7_enabled = true;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[comm] packed host allreduce unavailable: %s\n", e.what());
+        cudaGetLastError();
+        destroy_p7();
+    }
+}
+
+void DualGpuComm::destroy_p7() {
+    p7_enabled = false;
+    for (int rank = 0; rank < 2; ++rank) {
+        if (p7_seq[rank]) {
+            cudaSetDevice(devices[rank]);
+            cudaFree(p7_seq[rank]);
+            p7_seq[rank] = nullptr;
+        }
+        p7_mapped[rank] = nullptr;
+    }
+    if (p7_arena) cudaFreeHost(p7_arena);
+    p7_arena = nullptr;
+    p7_regions.clear();
+    p7_used = 0;
+}
+
+// Captured graphs retain fixed pointers. Never evict or recycle a size's
+// slots until the communicator is destroyed, even after reaching capacity.
+bool DualGpuComm::p7_region(int n, P7Region& region) const {
+    std::lock_guard<std::mutex> lock(p7_mutex);
+    auto found = p7_regions.find(n);
+    if (found != p7_regions.end()) {
+        region = found->second;
+        return true;
+    }
+    size_t bytes = align_up(size_t((n + 6) / 7) * sizeof(ulonglong2), 256);
+    if (p7_regions.size() >= kP7MaxSizes || 4 * bytes > kP7Bytes - p7_used) return false;
+    region = {p7_used, bytes, int(p7_regions.size()) * kP7MaxBlocks};
+    p7_regions.emplace(n, region);
+    p7_used += 4 * bytes;
+    return true;
+}
+
+namespace {
+
+__device__ __forceinline__ ulonglong2 p7_load(const ulonglong2* addr) {
+    ulonglong2 v;
+    asm volatile("{ .reg .b128 word; ld.relaxed.sys.global.b128 word, [%2]; mov.b128 {%0,%1}, word; }"
+                 : "=l"(v.x), "=l"(v.y) : "l"(addr) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void p7_store(ulonglong2* addr, ulonglong2 v) {
+    asm volatile("{ .reg .b128 word; mov.b128 word, {%0,%1}; st.relaxed.sys.global.b128 [%2], word; }"
+                 :: "l"(v.x), "l"(v.y), "l"(addr) : "memory");
+}
+
+// One 128-bit system-scope transaction carries payload and tag. The two
+// ranks must enqueue collectives in the same order on their respective
+// streams. Alternating slots keep the previous generation readable until
+// both ranks have observed it, including across 16-bit tag wraparound.
+template<int F, int W>
+__global__ void hostp7_bf16_kernel(const __nv_bfloat16* d, __nv_bfloat16* out, int n,
+                                  ulonglong2* slots, int stride, unsigned* seq, int rank) {
+    constexpr int LO = 5 - F, E = LO + 3;
+    constexpr uint64_t Mask = 0xffff000000000000ull;
+    __shared__ unsigned my;
+    if (!threadIdx.x) my = ++seq[blockIdx.x];
+    __syncthreads();
+    uint64_t fl = uint64_t(my & 0xffffu) << 48;
+    auto* mine = slots + ((my & 1) * 2 + rank) * stride;
+    auto* peer = slots + ((my & 1) * 2 + 1 - rank) * stride;
+    int tid = blockIdx.x * blockDim.x + threadIdx.x, threads = gridDim.x * blockDim.x;
+    int K = (n + E * threads - 1) / (E * threads);
+    for (int k = 0; k < K + W; ++k) {
+        int iw = tid + k * threads, ir = iw - W * threads;
+        int e = ir * E;
+        bool read = k >= W && e < n;
+        ulonglong2 v{};
+        if (read) v = p7_load(peer + ir);
+        if (k < K && iw * E < n) {
+            ulonglong2 packed = make_ulonglong2(F == 2 ? fl : 0, fl);
+#pragma unroll
+            for (int j = 0; j < E; ++j) {
+                int off = iw * E + j;
+                uint64_t bits = off < n ? __bfloat16_as_ushort(d[off]) : 0;
+                if (j < LO) packed.x |= bits << (16 * j);
+                else packed.y |= bits << (16 * (j - LO));
+            }
+            p7_store(mine + iw, packed);
+        }
+        if (read) {
+            while ((v.y & Mask) != fl || (F == 2 && (v.x & Mask) != fl))
+                v = p7_load(peer + ir);
+#pragma unroll
+            for (int j = 0; j < E; ++j) {
+                if (e + j < n) {
+                    unsigned short bits = j < LO ? v.x >> (16 * j) : v.y >> (16 * (j - LO));
+                    auto p = __ushort_as_bfloat16(bits);
+                    out[e + j] = __float2bfloat16_rn(__bfloat162float(d[e + j]) + __bfloat162float(p));
+                }
+            }
+        }
+    }
+}
 
 __device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* ptr) {
     uint32_t val;
@@ -278,6 +525,16 @@ void launch_allreduce_bf16_2gpu(
     if (num_elems % 8 != 0) throw std::runtime_error("allreduce_bf16_2gpu: num_elems must be a multiple of 8");
     if (static_cast<size_t>(num_elems) * sizeof(__nv_bfloat16) > comm.max_bytes) {
         throw std::runtime_error("allreduce_bf16_2gpu: tensor larger than DualGpuComm::max_bytes");
+    }
+    DualGpuComm::P7Region region;
+    if (!comm.p2p_enabled && comm.p7_enabled && num_elems <= DualGpuComm::kP7MaxElems &&
+        comm.p7_region(num_elems, region)) {
+        auto* slots = reinterpret_cast<ulonglong2*>(comm.p7_mapped[rank] + region.offset);
+        hostp7_bf16_kernel<1, 2><<<12, 256, 0, stream>>>(
+            local_in, out, num_elems, slots, int(region.slot_bytes / sizeof(ulonglong2)),
+            comm.p7_seq[rank] + region.seq_idx, rank);
+        CUDA_CHECK(cudaGetLastError());
+        return;
     }
     const int kFixedBlocks = comm.ar_blocks;
     constexpr int kThreads = 256;

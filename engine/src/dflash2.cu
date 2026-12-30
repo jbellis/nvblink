@@ -1,3 +1,4 @@
+#include "kernels_int4.cuh"
 #include "dflash2.hpp"
 
 #include <stdexcept>
@@ -1286,7 +1287,7 @@ __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* su
     const int warp = t >> 5, lane = t & 31;
     __shared__ float warp_sums[16][8], scores[16];
     __shared__ int chosen;
-    if (req[b].use_tree && req[b].temperature > 0.0f) {
+    if (req[b].use_tree) {
         __shared__ float f_score[256], t_logp[16], r_vals[8];
         __shared__ int32_t f_tok[256], t_tok[16], r_ids[8];
         __shared__ int8_t f_parent[256], f_depth[256], t_par[16], t_dep[16];
@@ -1327,7 +1328,8 @@ __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* su
                     float tot = vals[row * 64 + c];
                     #pragma unroll
                     for (int w = 0; w < 8; ++w) tot += warp_sums[c][w];
-                    const float scaled = tot / req[b].temperature;
+                    const bool stochastic = req[b].temperature > 0.0f;
+                    const float scaled = stochastic ? tot / req[b].temperature : tot;
                     float mx = scaled;
                     #pragma unroll
                     for (int d = 8; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffu, mx, d));
@@ -1336,23 +1338,32 @@ __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* su
                     #pragma unroll
                     for (int d = 8; d > 0; d >>= 1) z += __shfl_xor_sync(0xffffu, z, d);
                     const int cid = ids[row * 64 + c];
-                    const double q = double(ex / z);
-                    const uint64_t pos = uint64_t(req[b].start_pos + exp_depth + 1);
-                    const bool valid = (cid >= 0 && q > 1e-8);
-                    const double a = valid ? double(req[b].ze_beta) * log(rng_u01(req[b].seed, pos, uint64_t(cid) + 1ULL)) / q : -1e300;
-                    double amax = a;
-                    #pragma unroll
-                    for (int d = 8; d > 0; d >>= 1) amax = fmax(amax, __shfl_xor_sync(0xffffu, amax, d));
-                    const double phi = valid ? exp(a - amax) : 0.0;
-                    double z_phi = phi;
-                    #pragma unroll
-                    for (int d = 8; d > 0; d >>= 1) z_phi += __shfl_xor_sync(0xffffu, z_phi, d);
+                    bool valid = cid >= 0;
+                    float score;
+                    if (stochastic) {
+                        const double q = double(ex / z);
+                        const uint64_t pos = uint64_t(req[b].start_pos + exp_depth + 1);
+                        valid = valid && q > 1e-8;
+                        const double a = valid ? double(req[b].ze_beta) * log(rng_u01(req[b].seed, pos, uint64_t(cid) + 1ULL)) / q : -1e300;
+                        double amax = a;
+                        #pragma unroll
+                        for (int d = 8; d > 0; d >>= 1) amax = fmax(amax, __shfl_xor_sync(0xffffu, amax, d));
+                        const double phi = valid ? exp(a - amax) : 0.0;
+                        double z_phi = phi;
+                        #pragma unroll
+                        for (int d = 8; d > 0; d >>= 1) z_phi += __shfl_xor_sync(0xffffu, z_phi, d);
+                        valid = valid && z_phi > 0.0;
+                        const double log_z = amax + log(z_phi);
+                        score = float(double(t_logp[parent]) + a - log_z);
+                    } else {
+                        const float log_p = (tot - mx) - logf(z);
+                        score = t_logp[parent] + log_p;
+                    }
                     const int base_f = f_count;
                     const int f = base_f + c;
                     if (f < 256) {
-                        if (valid && z_phi > 0.0) {
-                            const double log_z = amax + log(z_phi);
-                            f_score[f] = float(double(t_logp[parent]) + a - log_z);
+                        if (valid) {
+                            f_score[f] = score;
                             f_tok[f] = cid;
                             f_parent[f] = int8_t(parent);
                             f_depth[f] = int8_t(exp_depth + 1);
@@ -1634,6 +1645,7 @@ struct Layout {
                 m.seg_scale2[i] = st->read_f32_scalar(p.p + ".weight_scale_2");
             }
         }
+        if (loading && is_int4) pack_int4_arena_matrix(m, 0);
         if (loading && m.scale_swizzled)
             launch_nvfp4_swizzle_scales(m.scale, m.scale_swizzled, m.N, klen, 0);
         return m;
@@ -1709,9 +1721,12 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
             w.fc = a.matrix({{"fc", 0, H}}, 5 * H, 0, 5 * H);
             w.hn = a.tensor("hidden_norm.weight", H);
             w.fn = a.tensor("norm.weight", H);
-            w.hp = a.tensor("candidate_selector.hidden_projection.weight", size_t(256) * H);
-            w.pred = a.tensor("candidate_selector.predecessor_codebook", size_t(config_.vocab_size) * 256);
-            w.succ = a.tensor("candidate_selector.successor_codebook", size_t(config_.vocab_size) * 256);
+            // The candidate selector only runs on rank 0 (TP=2) / the sole rank (TP=1).
+            if (w.tp == 1 || w.rank == 0) {
+                w.hp = a.tensor("candidate_selector.hidden_projection.weight", size_t(256) * H);
+                w.pred = a.tensor("candidate_selector.predecessor_codebook", size_t(config_.vocab_size) * 256);
+                w.succ = a.tensor("candidate_selector.successor_codebook", size_t(config_.vocab_size) * 256);
+            }
             for (int i = 0; i < 5; ++i) {
                 auto& l = w.layer[i];
                 const std::string p = "layers." + std::to_string(i) + ".";
@@ -1726,25 +1741,7 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
                 std::string x = p + "self_attn.";
                 const int q0 = w.rank * w.qd, k0 = w.rank * w.kd;
                 l.qkv = a.matrix({{x + "q_proj", q0, w.qd}, {x + "k_proj", k0, w.kd}, {x + "v_proj", k0, w.kd}}, H, 0, H);
-                l.kv = l.qkv;
-                l.kv.N = 2 * w.kd;
-                l.kv.num_segments = 2;
-                l.kv.seg_ends[0] = w.kd;
-                l.kv.seg_ends[1] = 2 * w.kd;
-                l.kv.seg_scale2[0] = l.qkv.seg_scale2[1];
-                l.kv.seg_scale2[1] = l.qkv.seg_scale2[2];
-                if (load) {
-                    l.kv.weight = l.qkv.weight + size_t(w.qd) * H / 2;
-                    const bool is_int4 = l.qkv.quant == WeightQuant::INT4_G256;
-                    l.kv.scale = l.qkv.scale + size_t(w.qd) * H / (is_int4 ? 256 : 16) * (is_int4 ? 2 : 1);
-                    if (l.kv.offset) l.kv.offset = l.qkv.offset + size_t(w.qd) * H / 256;
-                }
-                if (l.qkv.scale_swizzled && (w.qd % 128 == 0)) {
-                    const size_t k_tiles = ((size_t(H) / 16) + 3) / 4;
-                    l.kv.scale_swizzled = l.qkv.scale_swizzled + (size_t(w.qd) / 128) * k_tiles * 512;
-                } else {
-                    l.kv.scale_swizzled = nullptr;
-                }
+                if (load) l.kv = slice_qkvg_to_kv(l.qkv, w.qd, w.kd);
                 l.o = a.matrix({{x + "o_proj", 0, H}}, 4096, q0, w.qd);
                 x = p + "mlp.";
                 l.gu = a.matrix({{x + "gate_proj", shard.inter_start, w.li}, {x + "up_proj", shard.inter_start, w.li}}, H, 0, H);
@@ -1782,7 +1779,7 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
             w.mid = a.alloc<bf16>(n * w.li);
             w.slots = a.alloc<bf16>(nr * H);
             w.logits = a.alloc<bf16>(nr * w.lv);
-            w.hproj = a.alloc<bf16>(nr * 256);
+            if (w.tp == 1 || w.rank == 0) w.hproj = a.alloc<bf16>(nr * 256);
             w.ids = a.alloc<int32_t>(n);
             w.req = a.alloc<DFlash2DraftRequest>(max_batch);
             w.d_out = a.alloc<DFlash2DraftResult>(max_batch);
@@ -1977,7 +1974,9 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
         const char* v = std::getenv("NVBLINK_DISABLE_DFLASH_SHORT_BLOCK");
         return v != nullptr && v[0] == '1';
     }();
-    const int block_n = (!short_block_disabled && stride_s <= 7) ? 8 : 16;
+    // Width-specific block: anchor + stride_s proposal slots. The FP8-KV (sm_120) kernels keep the 8-row minimum;
+    // the FP16-KV path (INT4 / pre-Blackwell) runs exactly stride_s + 1 rows (4, 8 or 16) per request.
+    const int block_n = short_block_disabled ? 16 : (w.fp8_kv ? (stride_s <= 7 ? 8 : 16) : stride_s + 1);
     const int N = B * block_n, S = B * stride_s, qh = w.qd / 128, kh = w.kd / 128;
     const int splits = B == 1 ? 8 : B <= 8 ? 4 : B <= 16 ? 2 : 1;
     std::memcpy(w.h_req, reqs.data(), sizeof(DFlash2DraftRequest) * B);
