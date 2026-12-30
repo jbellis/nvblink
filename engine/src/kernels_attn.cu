@@ -277,19 +277,32 @@ __global__ void __maxnreg__(128) attn_tensor(
     SlidingChunkBuffer chunk,
     int splits,
     float* scratch,
-    TreeVerifySpec tree, const AttnGroup* groups) {
+    TreeVerifySpec tree, const AttnGroup* groups,
+    const GlobalAttnTask* prop_tasks) {
     const int tid = threadIdx.x;
     const int warp = tid / 32;
     const int lane = tid % 32;
     const int gid = lane / 4;
     const int tg = lane % 4;
-    const int first_t = groups ? groups[blockIdx.x].row0 : blockIdx.x * BQ;
-    const int end_t = groups ? first_t + groups[blockIdx.x].count : min(first_t + BQ, T);
+    int first_t, end_t, sp, eff_splits, scratch_base = 0;
+    if (prop_tasks) {
+        const GlobalAttnTask tk = prop_tasks[blockIdx.x];
+        if (tk.count <= 0) return;
+        first_t = tk.row0;
+        end_t = first_t + tk.count;
+        sp = tk.sp;
+        eff_splits = tk.splits;
+        scratch_base = tk.scratch_base;
+    } else {
+        first_t = groups ? groups[blockIdx.x].row0 : blockIdx.x * BQ;
+        end_t = groups ? first_t + groups[blockIdx.x].count : min(first_t + BQ, T);
+        sp = blockIdx.z;
+        eff_splits = splits;
+    }
     const int last_t = end_t - 1;
     const SlidingChunkBuffer local_chunk = SLIDING ? resolve_single_chunk(chunk, first_t, cache.local_kv_heads, false) : SlidingChunkBuffer{};
     const int t = first_t + warp;
     const int kh = blockIdx.y;
-    const int sp = blockIdx.z;
     const int slot = slots[first_t];
     const int p = t < end_t ? positions[t] : positions[last_t];
     const int begin = SLIDING ? max(0, (TREE ? tree.prefix_len[first_t] : positions[first_t]) - kSlidingWindow + 1) : 0;
@@ -297,12 +310,12 @@ __global__ void __maxnreg__(128) attn_tensor(
     int lo, hi;
     if constexpr (SLIDING) {
         const int n = max(0, end - begin);
-        lo = begin + int((long long)n * sp / splits);
-        hi = begin + int((long long)n * (sp + 1) / splits);
+        lo = begin + int((long long)n * sp / eff_splits);
+        hi = begin + int((long long)n * (sp + 1) / eff_splits);
     } else {
         const int num_tiles = (end + kTileBK - 1) / kTileBK;
-        const int lo_tile = int((long long)num_tiles * sp / splits);
-        const int hi_tile = int((long long)num_tiles * (sp + 1) / splits);
+        const int lo_tile = int((long long)num_tiles * sp / eff_splits);
+        const int hi_tile = int((long long)num_tiles * (sp + 1) / eff_splits);
         lo = lo_tile * kTileBK;
         hi = min(end, hi_tile * kTileBK);
     }
@@ -452,7 +465,7 @@ __global__ void __maxnreg__(128) attn_tensor(
     }
 
     if constexpr (TREE) {
-        if (sp == splits - 1) {
+        if (sp == eff_splits - 1) {
             const int g_len = tree.group_len[first_t];
             const int g_base = tree.group_base[first_t];
             const int tree_layer = tree.tree_layer >= 0 ? tree.tree_layer : layer;
@@ -557,7 +570,7 @@ __global__ void __maxnreg__(128) attn_tensor(
         for (int row = 0; row < 2; ++row) {
             const int h = kh * 16 + gid + row * 8;
             const int ix = row * 2;
-            if (splits == 1) {
+            if (eff_splits == 1) {
                 #pragma unroll
                 for (int d = 0; d < 16; ++d) {
                     *reinterpret_cast<__nv_bfloat162*>(&out[(size_t(t) * qh + h) * 128 + d * 8 + tg * 2]) =
@@ -565,7 +578,9 @@ __global__ void __maxnreg__(128) attn_tensor(
                                              l[row] > 0.0f ? o[d][ix + 1] / l[row] : 0.0f);
                 }
             } else {
-                float* dst = scratch + ((size_t(t) * qh + h) * splits + sp) * 132;
+                float* dst = prop_tasks
+                    ? (scratch + ((size_t(scratch_base) + size_t(t - first_t) * eff_splits + sp) * qh + h) * 132)
+                    : (scratch + ((size_t(t) * qh + h) * eff_splits + sp) * 132);
                 if (tg == 0) {
                     dst[0] = m[row] * 0.6931471805599453f;
                     dst[1] = l[row];
@@ -1088,20 +1103,33 @@ __global__ void __maxnreg__(128) attn_tensor_fp8_kv(
     SlidingChunkBuffer chunk,
     int splits,
     float* scratch,
-    TreeVerifySpec tree, const AttnGroup* groups) {
+    TreeVerifySpec tree, const AttnGroup* groups,
+    const GlobalAttnTask* prop_tasks) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int gid = lane >> 2;
     const int tg = lane & 3;
-    const int first_t = groups ? groups[blockIdx.x].row0 : blockIdx.x * BQ;
-    const int end_t = groups ? first_t + groups[blockIdx.x].count : min(first_t + BQ, T);
+    int first_t, end_t, sp, eff_splits, scratch_base = 0;
+    if (prop_tasks) {
+        const GlobalAttnTask tk = prop_tasks[blockIdx.x];
+        if (tk.count <= 0) return;
+        first_t = tk.row0;
+        end_t = first_t + tk.count;
+        sp = tk.sp;
+        eff_splits = tk.splits;
+        scratch_base = tk.scratch_base;
+    } else {
+        first_t = groups ? groups[blockIdx.x].row0 : blockIdx.x * BQ;
+        end_t = groups ? first_t + groups[blockIdx.x].count : min(first_t + BQ, T);
+        sp = blockIdx.z;
+        eff_splits = splits;
+    }
     const int last_t = end_t - 1;
     const SlidingChunkBuffer local_chunk = SLIDING ? resolve_single_chunk(chunk, first_t, cache.local_kv_heads, true) : SlidingChunkBuffer{};
     const int t = first_t + warp;
     const int kh = blockIdx.y;
-    const int sp = blockIdx.z;
     const int slot = slots[first_t];
     const int p = t < end_t ? positions[t] : positions[last_t];
     const int begin = SLIDING ? max(0, (TREE ? tree.prefix_len[first_t] : positions[first_t]) - kSlidingWindow + 1) : 0;
@@ -1110,12 +1138,12 @@ __global__ void __maxnreg__(128) attn_tensor_fp8_kv(
     if constexpr (SLIDING) {
         const int begin16 = begin & ~15;
         const int num_tiles = (end - begin16 + 63) / 64;
-        lo = begin16 + int((long long)num_tiles * sp / splits) * 64;
-        hi = min(end, begin16 + int((long long)num_tiles * (sp + 1) / splits) * 64);
+        lo = begin16 + int((long long)num_tiles * sp / eff_splits) * 64;
+        hi = min(end, begin16 + int((long long)num_tiles * (sp + 1) / eff_splits) * 64);
     } else {
         const int num_tiles = (end + 63) / 64;
-        lo = int((long long)num_tiles * sp / splits) * 64;
-        hi = min(end, int((long long)num_tiles * (sp + 1) / splits) * 64);
+        lo = int((long long)num_tiles * sp / eff_splits) * 64;
+        hi = min(end, int((long long)num_tiles * (sp + 1) / eff_splits) * 64);
     }
 
     __shared__ uint8_t sq[BQ][16][128];
@@ -1125,7 +1153,7 @@ __global__ void __maxnreg__(128) attn_tensor_fp8_kv(
     float m[2] = {-INFINITY, -INFINITY};
     float l[2] = {0.0f, 0.0f};
     int cur = 0;
-    if (lo < hi || (TREE && sp == splits - 1)) {
+    if (lo < hi || (TREE && sp == eff_splits - 1)) {
         const uint8_t* q8 = reinterpret_cast<const uint8_t*>(q);
         #pragma unroll
         for (int i = tid; i < BQ * 16 * 8; i += BQ * 32) {
@@ -1262,7 +1290,7 @@ __global__ void __maxnreg__(128) attn_tensor_fp8_kv(
     }
 
     if constexpr (TREE) {
-        if (sp == splits - 1) {
+        if (sp == eff_splits - 1) {
             cp_async_wait<0>();
             attn_barrier<BQ>();
             const int g_len = tree.group_len[first_t];
@@ -1377,7 +1405,7 @@ __global__ void __maxnreg__(128) attn_tensor_fp8_kv(
         for (int row = 0; row < 2; ++row) {
             const int h = kh * 16 + gid + row * 8;
             const int ix = row * 2;
-            if (splits == 1) {
+            if (eff_splits == 1) {
                 #pragma unroll
                 for (int d = 0; d < 16; ++d) {
                     *reinterpret_cast<__nv_bfloat162*>(&out[(size_t(t) * qh + h) * 128 + d * 8 + tg * 2]) =
@@ -1385,7 +1413,9 @@ __global__ void __maxnreg__(128) attn_tensor_fp8_kv(
                                              l[row] > 0.0f ? o[d][ix + 1] / l[row] : 0.0f);
                 }
             } else {
-                float* dst = scratch + ((size_t(t) * qh + h) * splits + sp) * 132;
+                float* dst = prop_tasks
+                    ? (scratch + ((size_t(scratch_base) + size_t(t - first_t) * eff_splits + sp) * qh + h) * 132)
+                    : (scratch + ((size_t(t) * qh + h) * eff_splits + sp) * 132);
                 if (tg == 0) {
                     dst[0] = m[row] * 0.6931471805599453f;
                     dst[1] = l[row];
@@ -1485,6 +1515,43 @@ __global__ void attn_merge_kernel(
     *reinterpret_cast<__nv_bfloat162*>(dst + 2) = __floats2bfloat162_rn(acc[2] * inv_l, acc[3] * inv_l);
 }
 
+__global__ void attn_merge_prop_kernel(
+    const float* __restrict__ scratch,
+    bf16* __restrict__ out,
+    int qh,
+    const GlobalAttnMergeItem* __restrict__ items) {
+    const GlobalAttnMergeItem it = items[blockIdx.x];
+    const int splits = it.splits;
+    if (splits <= 1) return;
+    const int t = it.row;
+    const int h = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int sb = it.scratch_base;
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int s = 0; s < splits; ++s) {
+        const float* src = scratch + ((size_t(sb) + s) * qh + h) * 132;
+        const float ms = src[0];
+        const float ls = src[1];
+        if (!(ls > 0.0f)) continue;
+        const float nm = fmaxf(m, ms);
+        const float a = (l > 0.0f) ? expf(m - nm) : 0.0f;
+        const float b = expf(ms - nm);
+        l = l * a + ls * b;
+        const float4 v = *reinterpret_cast<const float4*>(src + 4 + lane * 4);
+        acc[0] = acc[0] * a + v.x * b;
+        acc[1] = acc[1] * a + v.y * b;
+        acc[2] = acc[2] * a + v.z * b;
+        acc[3] = acc[3] * a + v.w * b;
+        m = nm;
+    }
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    bf16* dst = out + (size_t(t) * qh + h) * kHeadDim + lane * 4;
+    *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(acc[0] * inv_l, acc[1] * inv_l);
+    *reinterpret_cast<__nv_bfloat162*>(dst + 2) = __floats2bfloat162_rn(acc[2] * inv_l, acc[3] * inv_l);
+}
+
 } // namespace
 
 void launch_qk_norm_rope_kv_store(
@@ -1555,14 +1622,18 @@ namespace {
 template<int BQ, bool SLIDING, bool FP8, bool TREE>
 void launch_attn_typed(const __half* q, bf16* out, const int32_t* slots, const int32_t* positions,
                        int T, int q_heads, int layer, AttentionCache cache, SlidingChunkBuffer chunk,
-                       int splits, float* scratch, TreeVerifySpec tree, cudaStream_t stream, const AttnGroup* groups, int num_groups) {
-    const dim3 grid(groups ? num_groups : (T + BQ - 1) / BQ, q_heads / 16, splits);
+                       int splits, float* scratch, TreeVerifySpec tree, cudaStream_t stream,
+                       const AttnGroup* groups, int num_groups,
+                       const GlobalAttnTask* prop_tasks, int num_prop_tasks) {
+    const dim3 grid(prop_tasks ? num_prop_tasks : (groups ? num_groups : (T + BQ - 1) / BQ),
+                    q_heads / 16,
+                    prop_tasks ? 1 : splits);
     if constexpr (FP8) {
         attn_tensor_fp8_kv<BQ, SLIDING, TREE><<<grid, BQ * 32, 0, stream>>>(
-            q, out, slots, positions, T, q_heads, layer, SLIDING, cache, chunk, splits, scratch, tree, groups);
+            q, out, slots, positions, T, q_heads, layer, SLIDING, cache, chunk, splits, scratch, tree, groups, prop_tasks);
     } else {
         attn_tensor<BQ, SLIDING, TREE><<<grid, BQ * 32, 0, stream>>>(
-            q, out, slots, positions, T, q_heads, layer, SLIDING, cache, chunk, splits, scratch, tree, groups);
+            q, out, slots, positions, T, q_heads, layer, SLIDING, cache, chunk, splits, scratch, tree, groups, prop_tasks);
     }
 }
 
@@ -1570,31 +1641,39 @@ template<bool TREE>
 void launch_attention_impl(const __half* q, bf16* out, const int32_t* slots, const int32_t* positions,
                            int T, int q_heads, int layer, bool sliding, AttentionCache cache,
                            SlidingChunkBuffer chunk, int splits, float* scratch, cudaStream_t stream,
-                           int group_bq, TreeVerifySpec tree, const AttnGroup* groups, int num_groups) {
+                           int group_bq, TreeVerifySpec tree, const AttnGroup* groups, int num_groups,
+                           const GlobalAttnTask* prop_tasks, int num_prop_tasks,
+                           const GlobalAttnMergeItem* prop_merge, int num_prop_merge) {
     if (cache.fp8_kv) {
         if (group_bq == 8) {
-            if (sliding) launch_attn_typed<8, true, true, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups);
-            else launch_attn_typed<8, false, true, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups);
+            if (sliding) launch_attn_typed<8, true, true, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups, prop_tasks, num_prop_tasks);
+            else launch_attn_typed<8, false, true, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups, prop_tasks, num_prop_tasks);
         } else if (group_bq == 4) {
-            if (sliding) launch_attn_typed<4, true, true, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups);
-            else launch_attn_typed<4, false, true, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups);
+            if (sliding) launch_attn_typed<4, true, true, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups, prop_tasks, num_prop_tasks);
+            else launch_attn_typed<4, false, true, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups, prop_tasks, num_prop_tasks);
         } else {
-            if (sliding) launch_attn_typed<1, true, true, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups);
-            else launch_attn_typed<1, false, true, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups);
+            if (sliding) launch_attn_typed<1, true, true, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups, prop_tasks, num_prop_tasks);
+            else launch_attn_typed<1, false, true, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups, prop_tasks, num_prop_tasks);
         }
     } else {
         if (group_bq == 8) {
-            if (sliding) launch_attn_typed<8, true, false, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups);
-            else launch_attn_typed<8, false, false, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups);
+            if (sliding) launch_attn_typed<8, true, false, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups, prop_tasks, num_prop_tasks);
+            else launch_attn_typed<8, false, false, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups, prop_tasks, num_prop_tasks);
         } else if (group_bq == 4) {
-            if (sliding) launch_attn_typed<4, true, false, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups);
-            else launch_attn_typed<4, false, false, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups);
+            if (sliding) launch_attn_typed<4, true, false, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups, prop_tasks, num_prop_tasks);
+            else launch_attn_typed<4, false, false, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups, prop_tasks, num_prop_tasks);
         } else {
-            if (sliding) launch_attn_typed<1, true, false, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups);
-            else launch_attn_typed<1, false, false, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups);
+            if (sliding) launch_attn_typed<1, true, false, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups, prop_tasks, num_prop_tasks);
+            else launch_attn_typed<1, false, false, TREE>(q, out, slots, positions, T, q_heads, layer, cache, chunk, splits, scratch, tree, stream, groups, num_groups, prop_tasks, num_prop_tasks);
         }
     }
-    if (splits > 1) attn_merge_kernel<<<dim3(T, q_heads), 32, 0, stream>>>(scratch, out, q_heads, splits);
+    if (prop_tasks) {
+        if (num_prop_merge > 0) {
+            attn_merge_prop_kernel<<<dim3(num_prop_merge, q_heads), 32, 0, stream>>>(scratch, out, q_heads, prop_merge);
+        }
+    } else if (splits > 1) {
+        attn_merge_kernel<<<dim3(T, q_heads), 32, 0, stream>>>(scratch, out, q_heads, splits);
+    }
 }
 } // namespace
 
@@ -1613,14 +1692,18 @@ void launch_attention_gqa16(
     float* scratch,
     cudaStream_t stream,
     int group_bq,
-    TreeVerifySpec tree, const AttnGroup* groups, int num_groups) {
+    TreeVerifySpec tree, const AttnGroup* groups, int num_groups,
+    const GlobalAttnTask* prop_tasks, int num_prop_tasks,
+    const GlobalAttnMergeItem* prop_merge, int num_prop_merge) {
     if (T <= 0 || q_heads <= 0 || num_splits <= 0) return;
     if (tree.enabled) {
         launch_attention_impl<true>(q, out, slots, positions, T, q_heads, layer, sliding, cache, chunk,
-                                    num_splits, scratch, stream, group_bq, tree, groups, num_groups);
+                                    num_splits, scratch, stream, group_bq, tree, groups, num_groups,
+                                    prop_tasks, num_prop_tasks, prop_merge, num_prop_merge);
     } else {
         launch_attention_impl<false>(q, out, slots, positions, T, q_heads, layer, sliding, cache, chunk,
-                                     num_splits, scratch, stream, group_bq, tree, groups, num_groups);
+                                     num_splits, scratch, stream, group_bq, tree, groups, num_groups,
+                                     prop_tasks, num_prop_tasks, prop_merge, num_prop_merge);
     }
 }
 

@@ -128,6 +128,7 @@ void GlimmerWorker::init(
     max_logits = std::max(64, max_b * 16);
     max_capture_T = std::min(max_T, kSlidingWindow);
     max_tree_T = max_batch * 16;
+    max_prop_tasks = std::max(max_T * 2, 2048);
     max_blocks_per_slot = (max_context + kGlobalBlockTokens - 1) / kGlobalBlockTokens + 2;
 
     CUDA_CHECK(cudaSetDevice(dev));
@@ -165,6 +166,8 @@ void GlimmerWorker::init(
     scratch_bytes += align_up(size_t(max_T) * qd * sizeof(__half));              // q
     scratch_bytes += align_up(size_t(max_T) * kd * sizeof(__half)) + align_up(chunk_v_bytes);
     scratch_bytes += align_up(size_t(max_T) * sizeof(AttnGroup)) * 2;
+    scratch_bytes += align_up(size_t(max_prop_tasks) * sizeof(GlobalAttnTask));
+    scratch_bytes += align_up(size_t(max_T) * sizeof(GlobalAttnMergeItem));
     scratch_bytes += align_up(size_t(max_T) * qd * sizeof(bf16)) * 2;            // attn_out, gated
     scratch_bytes += align_up(size_t(max_T) * 2 * inter * sizeof(bf16));         // gate_up
     scratch_bytes += align_up(size_t(max_T) * inter * sizeof(bf16));             // mlp_mid
@@ -204,6 +207,8 @@ void GlimmerWorker::init(
     if (use_fp8_kv) CUDA_CHECK(cudaMemset(d_chunk_v, 0, chunk_v_bytes));
     d_attn_groups = scratch_arena.alloc<AttnGroup>(max_T);
     d_global_attn_groups = scratch_arena.alloc<AttnGroup>(max_T);
+    d_global_prop_tasks = scratch_arena.alloc<GlobalAttnTask>(max_prop_tasks);
+    d_global_prop_merge = scratch_arena.alloc<GlobalAttnMergeItem>(max_T);
     d_attn_out = scratch_arena.alloc<bf16>(size_t(max_T) * qd);
     d_gated = scratch_arena.alloc<bf16>(size_t(max_T) * qd);
     d_o_out = scratch_arena.alloc<bf16>(size_t(max_T) * H);
@@ -249,6 +254,8 @@ void GlimmerWorker::init(
     // Pinned host staging (3 * max_T + 3 * max_logits ints + sample params)
     CUDA_CHECK(cudaHostAlloc(&h_pinned_attn_groups, size_t(max_T) * sizeof(AttnGroup), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_global_attn_groups, size_t(max_T) * sizeof(AttnGroup), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_pinned_prop_tasks, size_t(max_prop_tasks) * sizeof(GlobalAttnTask), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_pinned_prop_merge, size_t(max_T) * sizeof(GlobalAttnMergeItem), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_i32, (size_t(max_T) * 3 + max_logits * 3) * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_capture_i32, size_t(max_capture_T) * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pinned_sample_f32, size_t(max_logits) * 2 * sizeof(float), cudaHostAllocDefault));
@@ -313,6 +320,8 @@ void GlimmerWorker::destroy() {
     if (d_block_table) { cudaFree(d_block_table); d_block_table = nullptr; }
     if (h_pinned_attn_groups) { cudaFreeHost(h_pinned_attn_groups); h_pinned_attn_groups = nullptr; }
     if (h_pinned_global_attn_groups) { cudaFreeHost(h_pinned_global_attn_groups); h_pinned_global_attn_groups = nullptr; }
+    if (h_pinned_prop_tasks) { cudaFreeHost(h_pinned_prop_tasks); h_pinned_prop_tasks = nullptr; }
+    if (h_pinned_prop_merge) { cudaFreeHost(h_pinned_prop_merge); h_pinned_prop_merge = nullptr; }
     if (h_pinned_i32) { cudaFreeHost(h_pinned_i32); h_pinned_i32 = nullptr; }
     if (h_pinned_capture_i32) { cudaFreeHost(h_pinned_capture_i32); h_pinned_capture_i32 = nullptr; }
     if (h_pinned_sample_f32) { cudaFreeHost(h_pinned_sample_f32); h_pinned_sample_f32 = nullptr; }
@@ -549,12 +558,17 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             CUDA_CHECK(cudaMemcpyAsync(d_global_attn_groups, h_pinned_global_attn_groups, size_t(num_attn_groups) * sizeof(AttnGroup), cudaMemcpyHostToDevice, stream));
             global_groups_ptr = d_global_attn_groups;
         }
-    } else if (req.is_tree && T > attn_bq) {
+    } else if (!req.use_sliding_chunk && T > attn_bq) {
         num_global_groups = 0;
         for (int f = 0; f < T; f += attn_bq)
             h_pinned_global_attn_groups[num_global_groups++] = {f, std::min(attn_bq, T - f)};
-        std::stable_sort(h_pinned_global_attn_groups, h_pinned_global_attn_groups + num_global_groups,
-            [&](const AttnGroup& a, const AttnGroup& b) { return req.tree_prefix_len[a.row0] > req.tree_prefix_len[b.row0]; });
+        if (req.is_tree) {
+            std::stable_sort(h_pinned_global_attn_groups, h_pinned_global_attn_groups + num_global_groups,
+                [&](const AttnGroup& a, const AttnGroup& b) { return req.tree_prefix_len[a.row0] > req.tree_prefix_len[b.row0]; });
+        } else {
+            std::stable_sort(h_pinned_global_attn_groups, h_pinned_global_attn_groups + num_global_groups,
+                [&](const AttnGroup& a, const AttnGroup& b) { return req.positions[a.row0 + a.count - 1] > req.positions[b.row0 + b.count - 1]; });
+        }
         CUDA_CHECK(cudaMemcpyAsync(d_global_attn_groups, h_pinned_global_attn_groups, size_t(num_global_groups) * sizeof(AttnGroup), cudaMemcpyHostToDevice, stream));
         global_groups_ptr = d_global_attn_groups;
     }
@@ -656,6 +670,163 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         ? choose_attn_splits(num_logits, max_logit_pos + 1, false, 1)
         : 1;
 
+    const bool graph_eligible = use_cuda_graphs && num_logits > 0 && !req.use_sliding_chunk && !req.num_chunks && !indexed_capture &&
+                                !sparse_last_layer && (req.trace == nullptr) && !req.return_top10 &&
+                                (T <= 192) && (sample_mode != 2);
+
+    // Outshine Exp 225 proportional per-group global attention splits:
+    // - In graph_eligible (verify) mode, always emit into a single fixed grid (2*sm_count) so DecodeGraphKey
+    //   never fragments across split counts or skew regimes (even fewer graph captures than uniform splits_global).
+    // - In non-graph (packed prefill) mode, use an O(ng) analytical makespan check and fire only on skewed chunks.
+    static const bool prop_splits_disabled = []() {
+        const char* v = std::getenv("NVBLINK_DISABLE_PROP_SPLITS");
+        return v != nullptr && v[0] == '1';
+    }();
+    bool use_prop_global = false;
+    int prop_task_grid_x = 0;
+    int num_prop_merge = 0;
+    if (!prop_splits_disabled && num_global_groups >= 2 && global_groups_ptr != nullptr && (graph_eligible || max_kv_len >= 128)) {
+        const int tile_k = use_fp8_kv ? 64 : 32;
+        const int ng = num_global_groups;
+        std::vector<int> group_tiles(ng);
+        int longest = 1;
+        int shortest = INT_MAX;
+        for (int i = 0; i < ng; ++i) {
+            const AttnGroup& g = h_pinned_global_attn_groups[i];
+            const int end_i = req.is_tree ? req.tree_prefix_len[g.row0] : (req.positions[g.row0 + g.count - 1] + 1);
+            const int tiles_i = std::max(1, (end_i + tile_k - 1) / tile_k);
+            group_tiles[i] = tiles_i;
+            longest = std::max(longest, tiles_i);
+            shortest = std::min(shortest, tiles_i);
+        }
+        const size_t max_slots = attn_scratch_elems / (size_t(q_heads) * 132);
+        const int wave_ctas = std::max(1, sm_count * (use_fp8_kv && attn_bq == 8 ? 2 : 1));
+        const int fixed_graph_grid = std::min(max_prop_tasks, std::max(sm_count * 2, 220));
+        const int task_limit = graph_eligible ? fixed_graph_grid : max_prop_tasks;
+        const bool want_search = (max_kv_len >= 128) && (graph_eligible ? (longest > shortest + 4) : (longest >= 2 * shortest && longest >= 16));
+
+        std::vector<int> best_sp;
+        if (graph_eligible) {
+            const int u_sp = std::max(1, std::min(splits_global, task_limit / ng));
+            size_t u_slots = (u_sp > 1) ? size_t(T) * u_sp : 0;
+            if (u_slots <= max_slots) best_sp.assign(ng, u_sp);
+        }
+
+        if (want_search) {
+            std::vector<int> mach;
+            if (ng <= 32) mach.resize(wave_ctas);
+            auto eval_plan = [&](const std::vector<int>& sp_vec, int& out_tasks, size_t& out_slots) -> double {
+                out_tasks = 0;
+                out_slots = 0;
+                if (ng <= 32) {
+                    std::fill(mach.begin(), mach.end(), 0);
+                    auto cmp = [](int a, int b) { return a > b; };
+                    for (int i = 0; i < ng; ++i) {
+                        const int sp = sp_vec[i];
+                        out_tasks += sp;
+                        if (sp > 1) out_slots += size_t(h_pinned_global_attn_groups[i].count) * sp;
+                        const int w = (group_tiles[i] + sp - 1) / sp + 2;
+                        const int cnt = sp * kv_heads;
+                        for (int c = 0; c < cnt; ++c) {
+                            std::pop_heap(mach.begin(), mach.end(), cmp);
+                            mach.back() += w;
+                            std::push_heap(mach.begin(), mach.end(), cmp);
+                        }
+                    }
+                    int mk = 0;
+                    for (int v : mach) mk = std::max(mk, v);
+                    const double merge_pen = out_slots > 0 ? (2.0 + 0.015 * double(out_slots)) : 0.0;
+                    return double(mk) + merge_pen;
+                }
+                double total_work = 0.0;
+                int max_w = 0;
+                for (int i = 0; i < ng; ++i) {
+                    const int sp = sp_vec[i];
+                    out_tasks += sp;
+                    if (sp > 1) out_slots += size_t(h_pinned_global_attn_groups[i].count) * sp;
+                    const int w = (group_tiles[i] + sp - 1) / sp + 2;
+                    if (w > max_w) max_w = w;
+                    total_work += double(sp * kv_heads) * double(w);
+                }
+                const double mk = std::max(double(max_w), total_work / double(wave_ctas));
+                const double merge_pen = out_slots > 0 ? (2.0 + 0.015 * double(out_slots)) : 0.0;
+                return mk + merge_pen;
+            };
+
+            std::vector<int> unif_sp(ng, graph_eligible && !best_sp.empty() ? best_sp[0] : splits_global);
+            int unif_tasks = 0;
+            size_t unif_slots = 0;
+            const double unif_score = eval_plan(unif_sp, unif_tasks, unif_slots);
+
+            double best_score = unif_score;
+            constexpr int kCands[] = {1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 32, 40, 48, 64};
+            std::vector<int> cur_sp(ng);
+            const int s_cap = std::min(64, longest);
+            const double improve_thresh = graph_eligible ? 0.96 : 0.94;
+            for (int s : kCands) {
+                if (s > s_cap) break;
+                int tasks_cand = 0;
+                size_t slots_cand = 0;
+                for (int i = 0; i < ng; ++i) {
+                    const int sp = std::max(1, (group_tiles[i] * s + longest - 1) / longest);
+                    cur_sp[i] = sp;
+                    tasks_cand += sp;
+                    if (sp > 1) slots_cand += size_t(h_pinned_global_attn_groups[i].count) * sp;
+                }
+                if (tasks_cand > task_limit || slots_cand > max_slots) break;
+                const double sc = eval_plan(cur_sp, tasks_cand, slots_cand);
+                if (sc < best_score && sc < unif_score * improve_thresh) {
+                    best_score = sc;
+                    best_sp = cur_sp;
+                }
+            }
+        }
+
+        if (!best_sp.empty()) {
+            int actual_tasks = 0;
+            int32_t cur_slot = 0;
+            if (graph_eligible) {
+                for (int t = 0; t < T; ++t) h_pinned_prop_merge[t] = {t, 1, 0};
+                num_prop_merge = T;
+            } else {
+                num_prop_merge = 0;
+            }
+            for (int i = 0; i < ng; ++i) {
+                const AttnGroup& g = h_pinned_global_attn_groups[i];
+                const int sp_cnt = best_sp[i];
+                int32_t sb = 0;
+                if (sp_cnt > 1) {
+                    sb = cur_slot;
+                    for (int r = 0; r < g.count; ++r) {
+                        const int row = g.row0 + r;
+                        if (graph_eligible) {
+                            h_pinned_prop_merge[row] = {row, sp_cnt, cur_slot};
+                        } else {
+                            h_pinned_prop_merge[num_prop_merge++] = {row, sp_cnt, cur_slot};
+                        }
+                        cur_slot += sp_cnt;
+                    }
+                }
+                for (int sp = 0; sp < sp_cnt; ++sp) {
+                    h_pinned_prop_tasks[actual_tasks++] = {g.row0, g.count, sp, sp_cnt, sb};
+                }
+            }
+            prop_task_grid_x = graph_eligible ? fixed_graph_grid : actual_tasks;
+            for (int k = actual_tasks; k < prop_task_grid_x; ++k) {
+                h_pinned_prop_tasks[k] = {0, 0, 0, 1, 0};
+            }
+            CUDA_CHECK(cudaMemcpyAsync(
+                d_global_prop_tasks, h_pinned_prop_tasks,
+                size_t(prop_task_grid_x) * sizeof(GlobalAttnTask), cudaMemcpyHostToDevice, stream));
+            if (num_prop_merge > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    d_global_prop_merge, h_pinned_prop_merge,
+                    size_t(num_prop_merge) * sizeof(GlobalAttnMergeItem), cudaMemcpyHostToDevice, stream));
+            }
+            use_prop_global = true;
+        }
+    }
+
     const int32_t* out_id_ptr = (sample_mode == 0 && shard.tp_size == 1) ? d_max_id : d_global_id;
 
     auto launch_body = [&]() {
@@ -753,9 +924,15 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
 
             launch_attention_gqa16(
                 d_q, d_attn_out, d_slots, d_positions, T, q_heads, kv_layer,
-                sliding, cache, layer_chunk, sliding ? splits_sliding : splits_global,
-                d_attn_scratch, stream, attn_bq, layer_tree, sliding ? groups_ptr : global_groups_ptr,
-                sliding ? num_attn_groups : num_global_groups);
+                sliding, cache, layer_chunk,
+                sliding ? splits_sliding : (use_prop_global ? 1 : splits_global),
+                d_attn_scratch, stream, attn_bq, layer_tree,
+                sliding ? groups_ptr : global_groups_ptr,
+                sliding ? num_attn_groups : num_global_groups,
+                (!sliding && use_prop_global) ? d_global_prop_tasks : nullptr,
+                (!sliding && use_prop_global) ? prop_task_grid_x : 0,
+                (!sliding && use_prop_global) ? d_global_prop_merge : nullptr,
+                (!sliding && use_prop_global) ? num_prop_merge : 0);
 
             if (sliding && layer_chunk.k != nullptr) {
                 if (layer_chunk.num_segs) {
@@ -914,11 +1091,10 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         }
     };
 
-    const bool graph_eligible = use_cuda_graphs && num_logits > 0 && !req.use_sliding_chunk && !req.num_chunks && !indexed_capture &&
-                                !sparse_last_layer && (req.trace == nullptr) && !req.return_top10 &&
-                                (T <= 192) && (sample_mode != 2);
     if (graph_eligible) {
-        DecodeGraphKey key{T, num_logits, splits_sliding, splits_global, attn_bq, sample_mode, custom_logit_idx, req.capture_dflash_feats, req.is_tree};
+        DecodeGraphKey key{T, num_logits, splits_sliding, use_prop_global ? 0 : splits_global,
+                           use_prop_global ? prop_task_grid_x : 0, attn_bq, sample_mode,
+                           custom_logit_idx, req.capture_dflash_feats, req.is_tree};
         auto& entry = decode_graphs[key];
         ++entry.hits;
         if (entry.exec != nullptr) {

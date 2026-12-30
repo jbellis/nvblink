@@ -109,6 +109,7 @@ struct DecodeGraphKey {
     int num_logits = 0;
     int splits_sliding = 1;
     int splits_global = 1;
+    int prop_global_tasks = 0;
     int attn_bq = 1;
     int sample_mode = 0;       // 0 = greedy, 1 = topk64
     bool custom_logit_idx = false;
@@ -123,6 +124,7 @@ struct DecodeGraphKeyHash {
         h ^= size_t(k.num_logits) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= size_t(k.splits_sliding) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= size_t(k.splits_global) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= size_t(k.prop_global_tasks) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= size_t(k.attn_bq) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= size_t((k.sample_mode << 2) | (int(k.custom_logit_idx) << 1) | int(k.capture_feats));
         h ^= size_t(k.is_tree) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
@@ -169,6 +171,9 @@ struct GlimmerWorker {
     int32_t* d_logit_positions = nullptr;
     AttnGroup* d_attn_groups = nullptr;
     AttnGroup* d_global_attn_groups = nullptr;
+    int max_prop_tasks = 0;
+    GlobalAttnTask* d_global_prop_tasks = nullptr;
+    GlobalAttnMergeItem* d_global_prop_merge = nullptr;
 
     bf16* d_x = nullptr;
     bf16* d_h = nullptr;
@@ -222,6 +227,8 @@ struct GlimmerWorker {
     // Pinned host staging for fast H2D/D2H
     AttnGroup* h_pinned_attn_groups = nullptr;
     AttnGroup* h_pinned_global_attn_groups = nullptr;
+    GlobalAttnTask* h_pinned_prop_tasks = nullptr;
+    GlobalAttnMergeItem* h_pinned_prop_merge = nullptr;
     int32_t* h_pinned_i32 = nullptr;
     float* h_pinned_sample_f32 = nullptr;    // [2 * max_logits]: temps, top_ps
     int32_t* h_pinned_sample_i32 = nullptr;  // [max_logits]: top_ks

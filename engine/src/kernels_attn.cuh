@@ -22,6 +22,8 @@ struct AttentionCache {
 static constexpr int kMaxChunkSegs = 8;
 struct SlidingChunkSeg { int32_t row0 = 0, len = 0, start_pos = 0, v_blk0 = 0; };
 struct AttnGroup { int32_t row0 = 0, count = 0; };
+struct GlobalAttnTask { int32_t row0 = 0, count = 0, sp = 0, splits = 1, scratch_base = 0; };
+struct GlobalAttnMergeItem { int32_t row = 0, splits = 1, scratch_base = 0; };
 
 struct SlidingChunkBuffer {
     __half* k = nullptr;       // [T, local_kv_heads, 128]
@@ -97,7 +99,9 @@ void launch_attention_gqa16(
     cudaStream_t stream,
     int group_bq = 1,
     TreeVerifySpec tree = {},
-    const AttnGroup* groups = nullptr, int num_groups = 0);
+    const AttnGroup* groups = nullptr, int num_groups = 0,
+    const GlobalAttnTask* prop_tasks = nullptr, int num_prop_tasks = 0,
+    const GlobalAttnMergeItem* prop_merge = nullptr, int num_prop_merge = 0);
 
 void launch_commit_tree_kv(
     const void* tree_k,
