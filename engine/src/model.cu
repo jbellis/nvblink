@@ -126,7 +126,6 @@ void GlimmerWorker::init(
     max_context = max_ctx;
     max_T = std::max(prefill_chunk, max_b * 16);
     max_logits = std::max(64, max_b * 16);
-    max_capture_T = std::min(max_T, kSlidingWindow);
     max_tree_T = max_batch * 16;
     max_prop_tasks = std::max(max_T * 2, 2048);
     max_blocks_per_slot = (max_context + kGlobalBlockTokens - 1) / kGlobalBlockTokens + 2;
@@ -148,6 +147,7 @@ void GlimmerWorker::init(
     size_t total_mem = 0, free_mem = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
     const bool small_gpu = (total_mem < 24ULL * 1024 * 1024 * 1024);
+    max_capture_T = small_gpu ? std::min(max_T, kSlidingWindow) : max_T;
     dequant_scratch_elems = small_gpu ? (32ULL * 1024 * 1024) : (64ULL * 1024 * 1024); // 64 MB or 128 MB BF16
     attn_scratch_elems = 16ULL * 1024 * 1024; // 64 MB FP32
 
@@ -649,7 +649,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     }
 
     const bool custom_logit_idx = (num_logits != T || req.logit_indices != nullptr);
-    const int cap_T = req.capture_dflash_feats ? std::min(T, max_capture_T) : 0;
+    const int cap_T = req.capture_dflash_feats ? std::min(T, std::min(max_capture_T, kSlidingWindow)) : 0;
     const int cap_src_start = T - cap_T;
     static const bool sparse_last_disabled = []() {
         const char* v = std::getenv("NVBLINK_DISABLE_SPARSE_LAST_LAYER");
@@ -1550,7 +1550,9 @@ void GlimmerEngine::generate_greedy(
 
         ForwardResult r = forward(req);
         if (need_cap) {
-            int cap_T = std::min(len, workers_[0]->max_capture_T);
+            int cap_lim = workers_[0]->max_capture_T;
+            for (int r = 1; r < tp_size_; ++r) cap_lim = std::min(cap_lim, workers_[r]->max_capture_T);
+            int cap_T = std::min(len, std::min(cap_lim, kSlidingWindow));
             int cap_start_pos = start + (len - cap_T);
             dflash2_ingest(slot, cap_start_pos, cap_T, 0);
         }

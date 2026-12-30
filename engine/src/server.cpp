@@ -388,6 +388,7 @@ int run_serve_daemon(const ServeConfig& sc) {
     auto emit=[&](const Req& r,int32_t token){ipc.send_tokens(r->cmd.id,{token});++r->emitted;++generated;bool stop=std::find(r->cmd.stop_token_ids.begin(),r->cmd.stop_token_ids.end(),token)!=r->cmd.stop_token_ids.end();if(stop||r->emitted>=r->cmd.max_tokens || int(r->committed.size())>=cfg.max_context){release(r,true);done(r,stop?"stop":"length");remove(r);return;}r->pending=token;r->decoding=true;};
     const int watermark=std::max(1,int(int64_t(cfg.num_gpu_blocks)*92/100));
     int head_skips=0;
+    int warm_full_streak=0;
     while(!shutdown && !stop_requested) {
         handle(active.empty() && waiting.empty() && preempted.empty());
         if(shutdown||stop_requested)break;
@@ -439,9 +440,32 @@ int run_serve_daemon(const ServeConfig& sc) {
             Req head=pre_cands.front();
             if(head->sys_ckpt_pos>0 && (head->sys_ckpt_pos<=head->pos || head->sys_ckpt_pos>=int(head->target.size()) || kv.has_checkpoint_prefix(head->target,head->sys_ckpt_pos))) head->sys_ckpt_pos=0;
             const int head_rem = int(head->target.size()) - head->pos;
+            int cap_budget = 0;
+            if (engine.has_dflash2()) {
+                cap_budget = engine.worker(0).max_capture_T;
+                for (int r = 1; r < engine.tp_size(); ++r)
+                    cap_budget = std::min(cap_budget, engine.worker(r).max_capture_T);
+            }
             const bool head_needs_cap = engine.has_dflash2() && (head->pos + std::min(sc.prefill_chunk, head_rem) > std::max(0, int(head->target.size()) - kSlidingWindow));
+            const bool can_pack_with_head = !head->sys_ckpt_pos && (!head_needs_cap || cap_budget >= sc.prefill_chunk);
+            const bool prefill_backlogged = pre_cands.size() >= 10 || !waiting.empty();
             std::vector<Req> ordered;
-            if (!head->sys_ckpt_pos && !head_needs_cap) {
+            bool did_warm_full_cut = false;
+            if (prefill_backlogged && !head->sys_ckpt_pos && head_rem > sc.prefill_chunk && warm_full_streak < 1) {
+                int warm_tokens = 0;
+                for (const auto& r : pre_cands) {
+                    int tail = int(r->target.size()) - r->pos;
+                    if (r != head && r->pos > 0 && tail > 0 && tail <= sc.prefill_chunk && warm_tokens + tail <= sc.prefill_chunk) {
+                        ordered.push_back(r);
+                        warm_tokens += tail;
+                    }
+                }
+                if (warm_tokens > sc.prefill_chunk / 2) {
+                    did_warm_full_cut = true;
+                } else if (!can_pack_with_head) {
+                    ordered.clear();
+                }
+            } else if (can_pack_with_head) {
                 int warm_tokens=0;
                 for (const auto& r:pre_cands) {
                     int tail=int(r->target.size())-r->pos;
@@ -450,12 +474,13 @@ int run_serve_daemon(const ServeConfig& sc) {
                     }
                 }
             }
+            if (did_warm_full_cut) ++warm_full_streak;
+            else warm_full_streak = 0;
             ordered.push_back(head);
             for (const auto& r:pre_cands) if (std::find(ordered.begin(),ordered.end(),r)==ordered.end()) ordered.push_back(r);
             struct Pick { Req r; int take; bool save; bool sys; int ckpt; bool cap; int cap_T; };
             std::vector<Pick> picked;
             int budget=sc.prefill_chunk, cap_used=0;
-            const int cap_budget=engine.has_dflash2()?engine.worker(0).max_capture_T:0;
             for (const auto& r:ordered) {
                 if (budget<=0 || picked.size()==kMaxChunkSegs) break;
                 if (r->slot<0 || r->decoding) continue;
@@ -469,7 +494,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                 int take=std::min(budget,int(r->target.size())-r->pos);
                 if(ckpt>r->pos && r->pos+take>ckpt) take=ckpt-r->pos;
                 bool save=ckpt>r->pos && r->pos+take==ckpt && ckpt<int(r->target.size());
-                if(save && engine.has_dflash2() && (r->draft_ctx_len!=r->pos || engine.worker(0).max_capture_T<take || r->draft_valid_from>std::max(0,ckpt-kSlidingWindow)) && std::min(take,engine.worker(0).max_capture_T)<std::min(ckpt,kSlidingWindow)) {
+                if(save && engine.has_dflash2() && (r->draft_ctx_len!=r->pos || cap_budget<take || r->draft_valid_from>std::max(0,ckpt-kSlidingWindow)) && std::min(take,cap_budget)<std::min(ckpt,kSlidingWindow)) {
                     save=false;
                     if(sys) r->sys_ckpt_pos=0;
                     if(r->next_interval_ckpt==ckpt) r->next_interval_ckpt=ckpt>2147483647-ckpt_interval?0:ckpt+ckpt_interval;
@@ -477,7 +502,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                 }
                 if(take<=0) throw std::logic_error("invalid prefill position");
                 bool cap=engine.has_dflash2() && (r->pos+take>std::max(0,int(r->target.size())-kSlidingWindow) || save);
-                int cap_T=cap?std::min(take,cap_budget):0;
+                int cap_T=cap?std::min({take,kSlidingWindow,cap_budget}):0;
                 if(cap_used+cap_T>cap_budget) continue;
                 bool ok=capacity(r,r->pos+take);
                 for (auto it=picked.begin();it!=picked.end();) {
@@ -555,7 +580,13 @@ int run_serve_daemon(const ServeConfig& sc) {
             int take=std::min(sc.prefill_chunk,int(prefill->target.size())-prefill->pos);
             if(target_ckpt>prefill->pos && prefill->pos+take>target_ckpt) take=target_ckpt-prefill->pos;
             bool will_save_mid_ckpt=target_ckpt>prefill->pos && prefill->pos+take==target_ckpt && target_ckpt<int(prefill->target.size());
-            if(will_save_mid_ckpt && engine.has_dflash2() && (prefill->draft_ctx_len!=prefill->pos || engine.worker(0).max_capture_T<take || prefill->draft_valid_from>std::max(0,target_ckpt-kSlidingWindow)) && std::min(take,engine.worker(0).max_capture_T)<std::min(target_ckpt,kSlidingWindow)) {
+            int unpacked_cap_budget = 0;
+            if (engine.has_dflash2()) {
+                unpacked_cap_budget = engine.worker(0).max_capture_T;
+                for (int r = 1; r < engine.tp_size(); ++r)
+                    unpacked_cap_budget = std::min(unpacked_cap_budget, engine.worker(r).max_capture_T);
+            }
+            if(will_save_mid_ckpt && engine.has_dflash2() && (prefill->draft_ctx_len!=prefill->pos || unpacked_cap_budget<take || prefill->draft_valid_from>std::max(0,target_ckpt-kSlidingWindow)) && std::min(take,unpacked_cap_budget)<std::min(target_ckpt,kSlidingWindow)) {
                 will_save_mid_ckpt=false;
                 if(target_is_sys) prefill->sys_ckpt_pos=0;
                 if(prefill->next_interval_ckpt==target_ckpt) prefill->next_interval_ckpt=target_ckpt>2147483647-ckpt_interval?0:target_ckpt+ckpt_interval;
@@ -572,7 +603,7 @@ int run_serve_daemon(const ServeConfig& sc) {
                 auto start=Clock::now();ForwardResult result;
                 if(is_last_chunk)result=engine.forward_sample(req,{sample(prefill,uint64_t(prefill->pos+take))});
                 else{req.num_logits=0;engine.forward(req);}
-                if(need_cap){int cap_T=std::min(take,engine.worker(0).max_capture_T);int cap_start=prefill->pos+(take-cap_T);engine.dflash2_ingest(prefill->slot,cap_start,cap_T,0);if(prefill->draft_ctx_len!=cap_start) prefill->draft_valid_from=cap_start;prefill->draft_ctx_len=prefill->pos+take;}
+                if(need_cap){int cap_T=std::min({take,kSlidingWindow,unpacked_cap_budget});int cap_start=prefill->pos+(take-cap_T);engine.dflash2_ingest(prefill->slot,cap_start,cap_T,0);if(prefill->draft_ctx_len!=cap_start) prefill->draft_valid_from=cap_start;prefill->draft_ctx_len=prefill->pos+take;}
                 prefill->prefill_s+=seconds(start,Clock::now());
                 prefill->committed.insert(prefill->committed.end(),prefill->target.begin()+prefill->pos,prefill->target.begin()+prefill->pos+take);prefill->pos+=take;
                 kv.commit_full_blocks(prefill->slot,prefill->committed,prefill->pos);
