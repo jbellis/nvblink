@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 namespace nvb {
 namespace {
@@ -1191,11 +1193,24 @@ void dispatch_qe_mma(int N, int M, F mma) {
 }
 
 Int4DevState& ensure_int4_device_init() {
-    static Int4DevState states[16];
+    // Per-device state keyed by CUDA ordinal. The map mutex only guards lookup/insert; one-time
+    // initialization runs outside it so concurrent TP=2 init threads do not serialize each other.
+    static std::mutex map_mutex;
+    static std::unordered_map<int, std::unique_ptr<Int4DevState>> states;
+    thread_local int cached_dev = -1;
+    thread_local Int4DevState* cached_state = nullptr;
     int dev;
     CUDA_CHECK(cudaGetDevice(&dev));
-    if (dev < 0 || dev >= 16) throw std::runtime_error("INT4 device ordinal out of range");
-    auto& state = states[dev];
+    if (dev < 0) throw std::runtime_error("INT4 device ordinal out of range");
+    if (dev == cached_dev) return *cached_state;
+    Int4DevState* ptr;
+    {
+        std::lock_guard<std::mutex> lock(map_mutex);
+        auto& slot = states[dev];
+        if (!slot) slot = std::make_unique<Int4DevState>();
+        ptr = slot.get();
+    }
+    auto& state = *ptr;
     std::call_once(state.init, [&] {
         CUDA_CHECK(cudaDeviceGetAttribute(&state.sm_count, cudaDevAttrMultiProcessorCount, dev));
         auto init = [&]<int Tile, int RW, int TW, int MR, int NT, int NS>() {
@@ -1217,6 +1232,8 @@ Int4DevState& ensure_int4_device_init() {
         CUDA_CHECK(cudaMemset(state.counters, 0, bytes));
         CUDA_CHECK(cudaStreamSynchronize(nullptr));
     });
+    cached_dev = dev;
+    cached_state = ptr;
     return state;
 }
 
@@ -1337,14 +1354,44 @@ void pack_int4_arena_matrix(Nvfp4Matrix& m, cudaStream_t stream, bool glu_interl
         size_t(off_bytes - m.scale) > align_up(meta / 2)) {
         throw std::runtime_error("pack_int4_arena_matrix: scale and offset must be adjacent arena allocations");
     }
-    uint8_t* tmp = nullptr;
-    CUDA_CHECK(cudaMalloc(&tmp, bytes + meta));
-    launch_int4_pack_qe(m.weight, reinterpret_cast<__half*>(m.scale), m.offset, tmp,
-                        reinterpret_cast<uint2*>(tmp + bytes), m.N, m.K, stream, glu_interleave);
-    CUDA_CHECK(cudaMemcpyAsync(m.weight, tmp, bytes, cudaMemcpyDeviceToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(m.scale, tmp + bytes, meta, cudaMemcpyDeviceToDevice, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    CUDA_CHECK(cudaFree(tmp));
+    struct DevBuf {
+        void* p = nullptr;
+        explicit DevBuf(size_t n) { CUDA_CHECK(cudaMalloc(&p, n)); }
+        ~DevBuf() { cudaFree(p); }
+        DevBuf(const DevBuf&) = delete;
+        DevBuf& operator=(const DevBuf&) = delete;
+    };
+    const int G = m.K / 256;
+    if (glu_interleave) {
+        // The paired layout writes each 16-row output tile over rows that later tiles still need to
+        // read (gate row 8t sits inside output rows [16t, 16t+16)), so it cannot be chunked in place.
+        // Bounded by one gate_up matrix (<= ~127 MiB at TP=1).
+        DevBuf tmp(bytes + meta);
+        auto* t = static_cast<uint8_t*>(tmp.p);
+        launch_int4_pack_qe(m.weight, reinterpret_cast<__half*>(m.scale), m.offset, t,
+                            reinterpret_cast<uint2*>(t + bytes), m.N, m.K, stream, true);
+        CUDA_CHECK(cudaMemcpyAsync(m.weight, t, bytes, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(m.scale, t + bytes, meta, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    } else {
+        // A 16-row output tile occupies exactly the bytes of its 16 raw input rows, so row chunks
+        // never alias each other. Raw scale/offset stay untouched until every chunk is packed.
+        const int chunk_rows = std::min(m.N, 4096);
+        DevBuf tmp_meta(meta), tmp_w(size_t(chunk_rows) * m.K / 2);
+        auto* tw = static_cast<uint8_t*>(tmp_w.p);
+        auto* tm = static_cast<uint2*>(tmp_meta.p);
+        const auto* raw_s = reinterpret_cast<const __half*>(m.scale);
+        for (int row0 = 0; row0 < m.N; row0 += chunk_rows) {
+            const int rows = std::min(chunk_rows, m.N - row0);
+            launch_int4_pack_qe(m.weight + size_t(row0) * m.K / 2, raw_s + size_t(row0) * G,
+                                m.offset + size_t(row0) * G, tw, tm + size_t(row0) * G / 2, rows, m.K,
+                                stream, false);
+            CUDA_CHECK(cudaMemcpyAsync(m.weight + size_t(row0) * m.K / 2, tw, size_t(rows) * m.K / 2,
+                                       cudaMemcpyDeviceToDevice, stream));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(m.scale, tmp_meta.p, meta, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
     m.int4_glu_packed = glu_interleave;
     m.int4_so = reinterpret_cast<uint2*>(m.scale);
     m.scale = nullptr;

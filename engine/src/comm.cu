@@ -28,6 +28,7 @@ bool probe_memops(cudaStream_t stream, CUdeviceptr ptr, uint32_t* host) {
 } // namespace
 
 void DualGpuComm::init_ce() {
+    if (ce_enabled) return;
     const char* disabled = std::getenv("NVBLINK_DISABLE_CE_AR");
     if (p2p_enabled || (disabled && std::strcmp(disabled, "1") == 0)) return;
     ce_slot_bytes = max_bytes;

@@ -103,7 +103,8 @@ struct DualGpuComm {
         barrier();
     }
 
-    void init(int dev0, int dev1, size_t max_tensor_bytes) {
+    // enable_ce = false defers the copy-engine staging buffers; call init_ce() later if a replica needs them.
+    void init(int dev0, int dev1, size_t max_tensor_bytes, bool enable_ce = true) {
         devices[0] = dev0;
         devices[1] = dev1;
         max_bytes = align_up(max_tensor_bytes, 256);
@@ -163,7 +164,7 @@ struct DualGpuComm {
                 }
             }
         }
-        init_ce();
+        if (enable_ce) init_ce();
         init_p7();
     }
 

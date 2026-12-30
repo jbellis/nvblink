@@ -1453,12 +1453,9 @@ void GlimmerEngine::init(const EngineOptions& opts) {
         comm_ = std::make_unique<DualGpuComm>();
         size_t max_ar_bytes = size_t(std::max(opts_.prefill_chunk, opts_.max_batch * 16)) * cfg_.hidden_size * sizeof(bf16);
         comm_->ar_blocks = opts_.ar_blocks;
-        comm_->init(opts_.devices[0], opts_.devices[1], max_ar_bytes);
-        if (opts_.verbose) {
-            std::fprintf(stderr, "[nvblink] DualGpuComm(%d, %d): p2p=%s, ce=%s, max_ar_bytes=%.2f MB\n",
-                         opts_.devices[0], opts_.devices[1], comm_->p2p_enabled ? "yes" : "no (mapped-host)",
-                         comm_->ce_enabled ? "yes" : "no", double(max_ar_bytes) / (1024.0 * 1024.0));
-        }
+        // Copy-engine staging buffers are only needed by the overlapped INT4 prefill; they are created
+        // after the weights are loaded, once eligibility is known.
+        comm_->init(opts_.devices[0], opts_.devices[1], max_ar_bytes, /*enable_ce=*/false);
     }
 
     workers_.resize(tp_size_);
@@ -1494,6 +1491,35 @@ void GlimmerEngine::init(const EngineOptions& opts) {
         if (e0) std::rethrow_exception(e0);
         if (e1) std::rethrow_exception(e1);
         num_global_blocks_ = std::min(workers_[0]->num_global_blocks, workers_[1]->num_global_blocks);
+
+        // Overlapped (copy-engine) INT4 prefill eligibility; mirrors the per-forward use_ce_pov checks that
+        // do not depend on the request. Everything else (NVFP4, NVBLINK_DISABLE_FUSED_INT4=1, P2P) skips staging.
+        {
+            const char* fused_off = std::getenv("NVBLINK_DISABLE_FUSED_INT4");
+            const auto& first = workers_[0]->weights.layers.front();
+            const int H = cfg_.hidden_size;
+            auto dims_ok = [&](const RankShard& s) {
+                return s.local_q_dim() <= 8192 && s.local_q_dim() % 256 == 0 && s.local_kv_dim() % 4 == 0;
+            };
+            const bool ce_eligible = !comm_->p2p_enabled && opts_.prefill_chunk >= 256 &&
+                !(fused_off && std::strcmp(fused_off, "1") == 0) &&
+                first.qkvg_proj.quant == WeightQuant::INT4_G256 && first.qkvg_proj.int4_so &&
+                first.mlp_gate_up.int4_glu_packed &&
+                2 * std::min(s0.local_inter, s1.local_inter) >= H && H <= 8192 && H % 256 == 0 &&
+                dims_ok(s0) && dims_ok(s1);
+            if (ce_eligible) {
+                int cur = 0;
+                CUDA_CHECK(cudaGetDevice(&cur));
+                comm_->init_ce();
+                CUDA_CHECK(cudaSetDevice(cur));
+            }
+            if (opts_.verbose) {
+                std::fprintf(stderr, "[nvblink] DualGpuComm(%d, %d): p2p=%s, ce=%s, max_ar_bytes=%.2f MB\n",
+                             opts_.devices[0], opts_.devices[1], comm_->p2p_enabled ? "yes" : "no (mapped-host)",
+                             comm_->ce_enabled ? "yes" : "no",
+                             double(size_t(std::max(opts_.prefill_chunk, opts_.max_batch * 16)) * cfg_.hidden_size * sizeof(bf16)) / (1024.0 * 1024.0));
+            }
+        }
 
         // Start persistent lockstep TP=2 worker threads
         tp_stop_ = false;
