@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 458" width="860" height="458" role="img" aria-label="Multi-GPU and heterogeneous workstation scaling on 45-agent x 3-turn saturated coding traces (135 turns, local 4-GPU workstation). nvblink 4-GPU Hetero Auto (2x B5000 + Ada 4000 + A4000): 135.0 turns/min median (60.0s, 5.18x baseline; peak 143.8, 56.3s). nvblink 2x B5000 DP: 121.9 turns/min (66.4s, 4.68x). nvblink 1x B5000 TP1: 75.0 median (108.0s, 2.88x; peak 76.3; 5.67x vs 1x muse-inference). nvblink 4-GPU Dual TP2 (earlier build): 73.3 turns/min (110.6s, 2.81x). muse-inference 2x B5000 baseline: 26.1 turns/min (310.9s, 1.00x). muse-inference 1x B5000: 13.2 turns/min (612.4s, 0.51x).">
-  <title>Multi-GPU heterogeneous workstation scaling</title>
-  <rect width="860" height="458" fill="#151515" />
-  <text x="28.0" y="36.0" fill="#e2e1d8" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="19.0">4-GPU Hetero Auto reaches 135 turns/min (5.2× vs. 2× B5000 muse-inference)</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 316" width="860" height="316" role="img" aria-label="Multi-GPU heterogeneous workstation comparison on 45-agent x 3-turn saturated coding traces (135 turns, local 4-GPU workstation; both nvblink configurations measured on build 6896c92, not re-run on current build). nvblink 4-GPU Hetero Auto (2x B5000 + Ada 4000 + A4000): 135.0 turns/min median across 6 cold runs (60.0s, 5.18x vs 2x muse-inference, +10.7% median over 2x Blackwell DP; peak 143.8, 56.3s). nvblink 2x B5000 DP: 121.9 turns/min (66.4s, 4.68x). muse-inference 2x B5000 baseline: 26.1 turns/min (310.9s, 1.00x).">
+  <title>Multi-GPU heterogeneous workstation comparison</title>
+  <rect width="860" height="316" fill="#151515" />
+  <text x="28.0" y="36.0" fill="#e2e1d8" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="18.5">4-GPU Hetero Auto reaches 135 turns/min (+10.7% over 2× Blackwell DP)</text>
   <text x="28.0" y="58.0" fill="#adaca4" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12.5">45-agent × 3-turn saturated replay (135 turns, 2K–70K prompts) on local 4-GPU workstation (2× B5000 + RTX 4000 Ada + RTX A4000)</text>
-  <line x1="307.0" y1="86.0" x2="307.0" y2="371.0" stroke="#6e6e68" stroke-width="0.9" stroke-dasharray="3 3" />
+  <line x1="307.0" y1="86.0" x2="307.0" y2="224.0" stroke="#6e6e68" stroke-width="0.9" stroke-dasharray="3 3" />
   <text x="311.0" y="93.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0">2× B5000 baseline (26.1)</text>
   <text x="234.0" y="105.0" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" font-weight="700" text-anchor="end">nvblink 4-GPU Hetero Auto</text>
   <text x="234.0" y="119.5" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">1|3|0,2 · 2× B5000 + Ada/A4000</text>
@@ -11,47 +11,30 @@
   <line x1="553.5" y1="106.0" x2="573.5" y2="106.0" stroke="#fc8d62" stroke-width="1.4" />
   <circle cx="573.5" cy="106.0" r="2.7" fill="#151515" stroke="#fc8d62" stroke-width="1.4" />
   <text x="581.5" y="110.5" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13" paint-order="stroke" stroke="#151515" stroke-width="4" stroke-linejoin="round"><tspan fill="#fc8d62" font-size="13.5" font-weight="700">135.0</tspan><tspan fill="#adaca4" font-size="11.5" dx="6">(60.0s · 5.18×; pk 143.8)</tspan></text>
-  <text x="581.5" y="124.5" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11.5" font-style="italic" paint-order="stroke" stroke="#151515" stroke-width="4" stroke-linejoin="round">Ada+A4000 pull dispatch adds +10.7% med</text>
+  <text x="581.5" y="124.5" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11.5" font-style="italic" paint-order="stroke" stroke="#151515" stroke-width="4" stroke-linejoin="round">+10.7% vs. 2× Blackwell DP</text>
   <text x="234.0" y="154.0" fill="#e2e1d8" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" font-weight="700" text-anchor="end">nvblink 2× Blackwell DP</text>
   <text x="234.0" y="168.5" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">1|3 · 2× B5000 independent</text>
   <rect x="248.0" y="145.5" width="276.0" height="19.0" fill="#bab9b0" />
   <text x="532.0" y="159.5" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13" paint-order="stroke" stroke="#151515" stroke-width="4" stroke-linejoin="round"><tspan fill="#e2e1d8" font-size="13.5" font-weight="700">121.9</tspan><tspan fill="#adaca4" font-size="11.5" dx="6">(66.4s · 4.68×)</tspan></text>
-  <text x="234.0" y="203.0" fill="#e2e1d8" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" font-weight="700" text-anchor="end">nvblink 1× Blackwell TP1</text>
-  <text x="234.0" y="217.5" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">1× B5000 · local workstation</text>
-  <rect x="248.0" y="194.5" width="169.7" height="19.0" fill="#bab9b0" />
-  <line x1="417.7" y1="204.0" x2="420.6" y2="204.0" stroke="#bab9b0" stroke-width="1.4" />
-  <circle cx="420.6" cy="204.0" r="2.7" fill="#151515" stroke="#bab9b0" stroke-width="1.4" />
-  <text x="428.6" y="208.5" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13" paint-order="stroke" stroke="#151515" stroke-width="4" stroke-linejoin="round"><tspan fill="#e2e1d8" font-size="13.5" font-weight="700">75.0</tspan><tspan fill="#adaca4" font-size="11.5" dx="6">(108.0s · 2.88×; pk 76.3)</tspan></text>
-  <text x="428.6" y="222.5" fill="#adaca4" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11.5" font-style="italic" paint-order="stroke" stroke="#151515" stroke-width="4" stroke-linejoin="round">5.67× vs. 1× muse-inference</text>
-  <text x="234.0" y="252.0" fill="#e2e1d8" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" text-anchor="end">nvblink 4-GPU Dual TP2</text>
-  <text x="234.0" y="266.5" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">1,3|0,2 · earlier build · Dual TP2</text>
-  <rect x="248.0" y="243.5" width="165.8" height="19.0" fill="#82827c" />
-  <text x="421.8" y="257.5" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13" paint-order="stroke" stroke="#151515" stroke-width="4" stroke-linejoin="round"><tspan fill="#e2e1d8" font-size="13.5" font-weight="400">73.3</tspan><tspan fill="#adaca4" font-size="11.5" dx="6">(110.6s · 2.81×)</tspan></text>
-  <text x="421.8" y="271.5" fill="#adaca4" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11.5" font-style="italic" paint-order="stroke" stroke="#151515" stroke-width="4" stroke-linejoin="round">2× DP leads +66% (newer build + topology)</text>
-  <line x1="28.0" y1="278.0" x2="832.0" y2="278.0" stroke="#2d2d29" stroke-width="0.85" />
-  <text x="234.0" y="301.0" fill="#e2e1d8" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" text-anchor="end">muse-inference 2× B5000</text>
-  <text x="234.0" y="315.5" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">2× B5000 + sticky proxy (baseline)</text>
-  <rect x="248.0" y="292.5" width="59.0" height="19.0" fill="#82827c" />
-  <text x="315.0" y="306.5" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13" paint-order="stroke" stroke="#151515" stroke-width="4" stroke-linejoin="round"><tspan fill="#e2e1d8" font-size="13.5" font-weight="400">26.1</tspan><tspan fill="#adaca4" font-size="11.5" dx="6">(310.9s · 1.00×)</tspan></text>
-  <text x="234.0" y="350.0" fill="#e2e1d8" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" font-style="italic" text-anchor="end">muse-inference 1× B5000</text>
-  <text x="234.0" y="364.5" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">1× B5000 · DFlash .pte</text>
-  <rect x="248.0" y="341.5" width="29.9" height="19.0" fill="#262623" stroke="#878780" stroke-width="1.0" stroke-dasharray="3 2" />
-  <text x="285.9" y="355.5" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13" paint-order="stroke" stroke="#151515" stroke-width="4" stroke-linejoin="round"><tspan fill="#e2e1d8" font-size="13.5" font-weight="400">13.2</tspan><tspan fill="#adaca4" font-size="11.5" dx="6">(612.4s · 0.51×)</tspan></text>
-  <line x1="277.9" y1="375.0" x2="573.5" y2="375.0" stroke="#686862" stroke-width="0.9" />
-  <line x1="277.9" y1="375.0" x2="277.9" y2="379.0" stroke="#686862" stroke-width="0.85" />
-  <text x="277.9" y="391.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">13.2</text>
-  <line x1="307.0" y1="375.0" x2="307.0" y2="379.0" stroke="#686862" stroke-width="0.85" />
-  <text x="307.0" y="391.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">26.1</text>
-  <line x1="361.2" y1="375.0" x2="361.2" y2="379.0" stroke="#686862" stroke-width="0.85" />
-  <text x="361.2" y="391.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">50</text>
-  <line x1="417.7" y1="375.0" x2="417.7" y2="379.0" stroke="#686862" stroke-width="0.85" />
-  <text x="417.7" y="391.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">75</text>
-  <line x1="474.3" y1="375.0" x2="474.3" y2="379.0" stroke="#686862" stroke-width="0.85" />
-  <text x="474.3" y="391.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">100</text>
-  <line x1="530.9" y1="375.0" x2="530.9" y2="379.0" stroke="#686862" stroke-width="0.85" />
-  <text x="530.9" y="391.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">125</text>
-  <line x1="573.5" y1="375.0" x2="573.5" y2="379.0" stroke="#686862" stroke-width="0.85" />
-  <text x="573.5" y="391.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">143.8</text>
-  <text x="573.5" y="405.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">turns / min</text>
-  <text x="28.0" y="443.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0">4-GPU Hetero Auto median across 6 cold runs (133.0–143.8 t/m; 18.3K uncached/s, 371.6 out/s, TTFT p50 1.55 s). 0 failures, 100% non-truncated tools valid.</text>
+  <line x1="28.0" y1="180.0" x2="832.0" y2="180.0" stroke="#2d2d29" stroke-width="0.85" />
+  <text x="234.0" y="203.0" fill="#e2e1d8" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" text-anchor="end">muse-inference 2× B5000</text>
+  <text x="234.0" y="217.5" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">2× B5000 + sticky proxy (baseline)</text>
+  <rect x="248.0" y="194.5" width="59.0" height="19.0" fill="#82827c" />
+  <text x="315.0" y="208.5" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13" paint-order="stroke" stroke="#151515" stroke-width="4" stroke-linejoin="round"><tspan fill="#e2e1d8" font-size="13.5" font-weight="400">26.1</tspan><tspan fill="#adaca4" font-size="11.5" dx="6">(310.9s · 1.00×)</tspan></text>
+  <line x1="307.0" y1="228.0" x2="573.5" y2="228.0" stroke="#686862" stroke-width="0.9" />
+  <line x1="307.0" y1="228.0" x2="307.0" y2="232.0" stroke="#686862" stroke-width="0.85" />
+  <text x="307.0" y="244.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">26.1</text>
+  <line x1="361.2" y1="228.0" x2="361.2" y2="232.0" stroke="#686862" stroke-width="0.85" />
+  <text x="361.2" y="244.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">50</text>
+  <line x1="417.7" y1="228.0" x2="417.7" y2="232.0" stroke="#686862" stroke-width="0.85" />
+  <text x="417.7" y="244.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">75</text>
+  <line x1="474.3" y1="228.0" x2="474.3" y2="232.0" stroke="#686862" stroke-width="0.85" />
+  <text x="474.3" y="244.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">100</text>
+  <line x1="530.9" y1="228.0" x2="530.9" y2="232.0" stroke="#686862" stroke-width="0.85" />
+  <text x="530.9" y="244.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">125</text>
+  <line x1="573.5" y1="228.0" x2="573.5" y2="232.0" stroke="#686862" stroke-width="0.85" />
+  <text x="573.5" y="244.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">143.8</text>
+  <text x="573.5" y="258.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">turns / min</text>
+  <text x="28.0" y="284.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0">Both nvblink rows ran build 6896c92 on the local workstation (not re-run on current build); 4-GPU median across 6 cold runs (133.0–143.8 t/m).</text>
+  <text x="28.0" y="301.0" fill="#94938b" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0">4-GPU Hetero Auto: 18.3K uncached/s, 371.6 out/s, TTFT p50 1.55 s; 0 failures, 100% non-truncated tools valid. Ratios vs. 2× muse-inference.</text>
 </svg>

@@ -139,22 +139,18 @@ LATENCY_ARIA = (
 # Chart 4: Multi-GPU scaling on 45-agent x 3-turn saturated replay (local 4-GPU workstation)
 MULTI_GPU_CONFIGS = [
     # (name, meta, val, pk, wall, ratio, kind, note)
-    ("nvblink 4-GPU Hetero Auto", "1|3|0,2 · 2× B5000 + Ada/A4000", 135.00, 143.81, "60.0s", "5.18×", "accent", "Ada+A4000 pull dispatch adds +10.7% med"),
+    ("nvblink 4-GPU Hetero Auto", "1|3|0,2 · 2× B5000 + Ada/A4000", 135.00, 143.81, "60.0s", "5.18×", "accent", "+10.7% vs. 2× Blackwell DP"),
     ("nvblink 2× Blackwell DP", "1|3 · 2× B5000 independent", 121.94, None, "66.4s", "4.68×", "nvb", None),
-    ("nvblink 1× Blackwell TP1", "1× B5000 · local workstation", 74.97, 76.28, "108.0s", "2.88×", "nvb", "5.67× vs. 1× muse-inference"),
-    ("nvblink 4-GPU Dual TP2", "1,3|0,2 · earlier build · Dual TP2", 73.26, None, "110.6s", "2.81×", "peer", "2× DP leads +66% (newer build + topology)"),
     ("muse-inference 2× B5000", "2× B5000 + sticky proxy (baseline)", 26.05, None, "310.9s", "1.00×", "base", None),
-    ("muse-inference 1× B5000", "1× B5000 · DFlash .pte", 13.23, None, "612.4s", "0.51×", "muted", None),
 ]
 
 MULTI_GPU_ARIA = (
-    "Multi-GPU and heterogeneous workstation scaling on 45-agent x 3-turn saturated coding traces (135 turns, local 4-GPU workstation). "
-    "nvblink 4-GPU Hetero Auto (2x B5000 + Ada 4000 + A4000): 135.0 turns/min median (60.0s, 5.18x baseline; peak 143.8, 56.3s). "
+    "Multi-GPU heterogeneous workstation comparison on 45-agent x 3-turn saturated coding traces (135 turns, local 4-GPU workstation; "
+    "both nvblink configurations measured on build 6896c92, not re-run on current build). "
+    "nvblink 4-GPU Hetero Auto (2x B5000 + Ada 4000 + A4000): 135.0 turns/min median across 6 cold runs (60.0s, 5.18x vs 2x muse-inference, "
+    "+10.7% median over 2x Blackwell DP; peak 143.8, 56.3s). "
     "nvblink 2x B5000 DP: 121.9 turns/min (66.4s, 4.68x). "
-    "nvblink 1x B5000 TP1: 75.0 median (108.0s, 2.88x; peak 76.3; 5.67x vs 1x muse-inference). "
-    "nvblink 4-GPU Dual TP2 (earlier build): 73.3 turns/min (110.6s, 2.81x). "
-    "muse-inference 2x B5000 baseline: 26.1 turns/min (310.9s, 1.00x). "
-    "muse-inference 1x B5000: 13.2 turns/min (612.4s, 0.51x)."
+    "muse-inference 2x B5000 baseline: 26.1 turns/min (310.9s, 1.00x)."
 )
 
 # Chart 5: Ada 20 GB + A4000 16 GB TP=2 (nvblink INT4 W4A8 vs QEngine v2.7.3)
@@ -545,7 +541,7 @@ def chart_full_trace(theme: str) -> str:
         text(
             28,
             H - 15,
-            "Peak VRAM (full45): Basalt 33.7, Infernix 45.3, nvblink 45.5, kaiLLM 46.5 GiB. nvblink holds 3.54M FP8 KV tokens (0 GPU block evictions).",
+            "Peak VRAM (full45): Basalt 33.7, Infernix 45.3, nvblink 45.5, kaiLLM 46.5 GiB. nvblink: 0 CPU KV block restores (75.9K / 110.7K GPU blocks cached at finish).",
             fill=t["text3"],
             size=11.0,
             family=SANS,
@@ -562,7 +558,7 @@ def chart_full_trace_narrow(theme: str) -> str:
 
     out.append(text(16, 28, "Full 1,462-turn coding traces:", fill=t["text1"], size=16.5))
     out.append(text(16, 48, "nvblink leads 1.6×–2.8× (4.8× M5)", fill=t["text1"], size=16.5))
-    out.append(text(16, 68, "45 agents ≤98K ctx · 1× B5000 & M5 Max *", fill=t["text2"], size=12.5))
+    out.append(text(16, 68, "45 agents up to 98.4K · 1× B5000 & M5 *", fill=t["text2"], size=12.5))
 
     x0, bw = 16.0, 328.0
     xtpm = lambda v: x0 + (v / 205.0) * bw
@@ -881,7 +877,7 @@ def chart_single_gpu_engines_narrow(theme: str) -> str:
     out = svg_open(W, H, t["bg"], SINGLE_GPU_ARIA, "Short-burst 3-turn single-device engine throughput comparison")
 
     out.append(text(16, 28, "Short-burst 3-turn replays:", fill=t["text1"], size=16.5))
-    out.append(text(16, 48, "nvblink leads 1.2×–3.1× (7.1× M5)", fill=t["text1"], size=16.5))
+    out.append(text(16, 48, "nvblink leads 1.2×–3.1× (≤7.1× M5)", fill=t["text1"], size=16.5))
     out.append(text(16, 68, "turns/min · same 1× B5000 & M5 Max *", fill=t["text2"], size=12.5))
 
     x0, bw_max = 16.0, 328.0
@@ -969,7 +965,7 @@ def chart_latency_footprint(theme: str) -> str:
         text(
             28,
             36,
-            "3-turn burst latency & VRAM: nvblink keeps warm p90 TTFT at 3.1–3.4 s across load",
+            "3-turn burst latency & VRAM: nvblink keeps warm p90 TTFT at 3.07–3.35 s across load",
             fill=t["text1"],
             size=18.5,
         )
@@ -1104,7 +1100,7 @@ def chart_latency_footprint(theme: str) -> str:
         text(
             28,
             H - 15,
-            "Same 1× B5000 48 GB (nvblink pre-allocates its full 3.54M-token FP8 KV pool at startup, ~45.5 GiB); * Apple M5 Max unified memory.",
+            "Same 1× B5000 48 GB (nvblink 45.5 GiB total includes a pre-allocated 23.6 GB / 3.54M-token FP8 KV pool); * Apple M5 Max unified memory.",
             fill=t["text3"],
             size=11.0,
             family=SANS,
@@ -1120,7 +1116,7 @@ def chart_latency_footprint_narrow(theme: str) -> str:
     out = svg_open(W, H, t["bg"], LATENCY_ARIA, "Short-burst warm TTFT tail latency and memory footprint across engines")
 
     out.append(text(16, 28, "3-turn burst latency & VRAM:", fill=t["text1"], size=16.5))
-    out.append(text(16, 48, "nvblink warm p90 stays 3.1–3.4 s", fill=t["text1"], size=16.5))
+    out.append(text(16, 48, "nvblink warm p90 stays 3.07–3.35 s", fill=t["text1"], size=16.5))
     out.append(text(16, 68, "Same 1× B5000 & M5 * · ● p50 to ○ p90", fill=t["text2"], size=12.5))
 
     x0, bw = 16.0, 328.0
@@ -1212,16 +1208,16 @@ def chart_latency_footprint_narrow(theme: str) -> str:
 
 def chart_multi_gpu_scaling(theme: str) -> str:
     t = THEMES[theme]
-    W, H = 860, 458
-    out = svg_open(W, H, t["bg"], MULTI_GPU_ARIA, "Multi-GPU heterogeneous workstation scaling")
+    W, H = 860, 316
+    out = svg_open(W, H, t["bg"], MULTI_GPU_ARIA, "Multi-GPU heterogeneous workstation comparison")
 
     out.append(
         text(
             28,
             36,
-            "4-GPU Hetero Auto reaches 135 turns/min (5.2× vs. 2× B5000 muse-inference)",
+            "4-GPU Hetero Auto reaches 135 turns/min (+10.7% over 2× Blackwell DP)",
             fill=t["text1"],
-            size=19.0,
+            size=18.5,
         )
     )
     out.append(
@@ -1251,7 +1247,6 @@ def chart_multi_gpu_scaling(theme: str) -> str:
         yc = y0 + idx * row_step
         is_acc = kind == "accent"
         is_nvb = kind == "nvb"
-        is_muted = kind == "muted"
 
         if kind == "base":
             out.append(line(28, yc - 24, W - 28, yc - 24, stroke=t["rule"], width=0.85))
@@ -1264,7 +1259,6 @@ def chart_multi_gpu_scaling(theme: str) -> str:
                 fill=t["accent"] if is_acc else t["text1"],
                 size=13.5,
                 weight="700" if (is_acc or is_nvb) else "400",
-                style="italic" if is_muted else "normal",
                 anchor="end",
             )
         )
@@ -1275,19 +1269,6 @@ def chart_multi_gpu_scaling(theme: str) -> str:
             out.append(rect(bx0, yc - bar_h / 2, bar_w, bar_h, fill=t["accent"]))
         elif is_nvb:
             out.append(rect(bx0, yc - bar_h / 2, bar_w, bar_h, fill=t["bar_dark"]))
-        elif is_muted:
-            out.append(
-                rect(
-                    bx0,
-                    yc - bar_h / 2,
-                    bar_w,
-                    bar_h,
-                    fill=t["bar_muted_fill"],
-                    stroke=t["bar_muted_stroke"],
-                    stroke_width=1.0,
-                    dash="3 2",
-                )
-            )
         else:
             out.append(rect(bx0, yc - bar_h / 2, bar_w, bar_h, fill=t["bar_gray"]))
 
@@ -1336,9 +1317,9 @@ def chart_multi_gpu_scaling(theme: str) -> str:
         out,
         xf,
         y_bot,
-        13.23,
+        26.05,
         143.81,
-        [(13.23, "13.2"), (26.05, "26.1"), (50, "50"), (75, "75"), (100, "100"), (125, "125"), (143.81, "143.8")],
+        [(26.05, "26.1"), (50, "50"), (75, "75"), (100, "100"), (125, "125"), (143.81, "143.8")],
         t,
         tick_size=11.0,
         unit_label="turns / min",
@@ -1348,8 +1329,18 @@ def chart_multi_gpu_scaling(theme: str) -> str:
     out.append(
         text(
             28,
+            H - 32,
+            "Both nvblink rows ran build 6896c92 on the local workstation (not re-run on current build); 4-GPU median across 6 cold runs (133.0–143.8 t/m).",
+            fill=t["text3"],
+            size=11.0,
+            family=SANS,
+        )
+    )
+    out.append(
+        text(
+            28,
             H - 15,
-            "4-GPU Hetero Auto median across 6 cold runs (133.0–143.8 t/m; 18.3K uncached/s, 371.6 out/s, TTFT p50 1.55 s). 0 failures, 100% non-truncated tools valid.",
+            "4-GPU Hetero Auto: 18.3K uncached/s, 371.6 out/s, TTFT p50 1.55 s; 0 failures, 100% non-truncated tools valid. Ratios vs. 2× muse-inference.",
             fill=t["text3"],
             size=11.0,
             family=SANS,
@@ -1361,12 +1352,12 @@ def chart_multi_gpu_scaling(theme: str) -> str:
 
 def chart_multi_gpu_scaling_narrow(theme: str) -> str:
     t = THEMES[theme]
-    W, H = 360, 446
-    out = svg_open(W, H, t["bg"], MULTI_GPU_ARIA, "Multi-GPU heterogeneous workstation scaling")
+    W, H = 360, 316
+    out = svg_open(W, H, t["bg"], MULTI_GPU_ARIA, "Multi-GPU heterogeneous workstation comparison")
 
     out.append(text(16, 28, "4-GPU Hetero Auto hits 135 t/m", fill=t["text1"], size=16.5))
-    out.append(text(16, 48, "(5.2× vs. 2× B5000 muse-inference)", fill=t["text1"], size=16.5))
-    out.append(text(16, 68, "45-agent × 3-turn saturated (135 turns)", fill=t["text2"], size=12.5))
+    out.append(text(16, 48, "(+10.7% over 2× Blackwell DP)", fill=t["text1"], size=16.5))
+    out.append(text(16, 68, "45-agent × 3-turn saturated · local 4-GPU", fill=t["text2"], size=12.5))
 
     x0, bw = 16.0, 328.0
     vmax = 152.0
@@ -1383,7 +1374,6 @@ def chart_multi_gpu_scaling_narrow(theme: str) -> str:
         y = y0 + idx * step
         is_acc = kind == "accent"
         is_nvb = kind == "nvb"
-        is_muted = kind == "muted"
 
         if kind == "base":
             out.append(line(16, y - 16, W - 16, y - 16, stroke=t["rule"], width=0.85))
@@ -1396,7 +1386,6 @@ def chart_multi_gpu_scaling_narrow(theme: str) -> str:
                 fill=t["accent"] if is_acc else t["text1"],
                 size=13.0,
                 weight="700" if (is_acc or is_nvb) else "400",
-                style="italic" if is_muted else "normal",
                 halo=t["bg"],
             )
         )
@@ -1421,8 +1410,6 @@ def chart_multi_gpu_scaling_narrow(theme: str) -> str:
             out.append(rect(x0, by, bar_w, bh, fill=t["accent"]))
         elif is_nvb:
             out.append(rect(x0, by, bar_w, bh, fill=t["bar_dark"]))
-        elif is_muted:
-            out.append(rect(x0, by, bar_w, bh, fill=t["bar_muted_fill"], stroke=t["bar_muted_stroke"], stroke_width=1.0, dash="3 2"))
         else:
             out.append(rect(x0, by, bar_w, bh, fill=t["bar_gray"]))
 
@@ -1436,14 +1423,15 @@ def chart_multi_gpu_scaling_narrow(theme: str) -> str:
         out,
         xf,
         y_bot,
-        13.23,
+        26.05,
         143.81,
-        [(13.23, "13.2"), (75.0, "75"), (143.81, "143.8 t/m")],
+        [(26.05, "26.1"), (75.0, "75"), (143.81, "143.8 t/m")],
         t,
         tick_size=12.5,
         clamp_bounds=(16.0, W - 16.0),
     )
-    out.append(text(16, H - 14, "Dashed line = 2× B5000 muse-inference (26.1).", fill=t["text3"], size=12.5, family=SANS))
+    out.append(text(16, H - 31, "Both nvblink rows: build 6896c92 (not re-run).", fill=t["text3"], size=12.5, family=SANS))
+    out.append(text(16, H - 13, "Dashed = 2× B5000 muse-inference (26.1).", fill=t["text3"], size=12.5, family=SANS))
     out.append("</svg>")
     return "\n".join(out) + "\n"
 

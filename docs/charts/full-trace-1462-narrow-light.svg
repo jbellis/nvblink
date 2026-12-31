@@ -3,7 +3,7 @@
   <rect width="360" height="668" fill="#fffff8" />
   <text x="16.0" y="28.0" fill="#111111" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="16.5">Full 1,462-turn coding traces:</text>
   <text x="16.0" y="48.0" fill="#111111" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="16.5">nvblink leads 1.6×–2.8× (4.8× M5)</text>
-  <text x="16.0" y="68.0" fill="#4a4a46" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12.5">45 agents ≤98K ctx · 1× B5000 &amp; M5 Max *</text>
+  <text x="16.0" y="68.0" fill="#4a4a46" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12.5">45 agents up to 98.4K · 1× B5000 &amp; M5 *</text>
   <text x="16.0" y="96.0" fill="#111111" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="14.0" font-weight="600">Throughput (turns/min · wall · speedup)</text>
   <text x="16.0" y="118.0" fill="#c92a2a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.0" font-weight="700">nvblink</text>
   <text x="344.0" y="118.0" fill="#c92a2a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12.5" font-weight="700" text-anchor="end">195.0  (7.5m)</text>
