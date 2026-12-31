@@ -283,6 +283,8 @@ class ReplicaRouter:
         self.hash_to_replicas = OrderedDict()
         self.sys_hash_to_replicas = OrderedDict()
         self._cold_queue: list[_PendingCold] = []
+        self._hold_timer: asyncio.TimerHandle | None = None
+        self._hold_deadline: float | None = None
 
     @property
     def connected(self):
@@ -583,15 +585,43 @@ class ReplicaRouter:
         max_kv = max(int((r.client.ready or {}).get('gpu_kv_tokens') or 0) for _, r in elig)
         return [(i, r) for i, r in elig if int((r.client.ready or {}).get('gpu_kv_tokens') or 0) >= max_kv]
 
+    def _cancel_hold_timer(self):
+        if self._hold_timer is not None:
+            self._hold_timer.cancel()
+            self._hold_timer = None
+        self._hold_deadline = None
+
+    def _clear_holds(self):
+        for r in self.endpoints:
+            r.ahead_hold_ts = None
+        self._cancel_hold_timer()
+
+    def _on_hold_timer(self):
+        self._hold_timer = None
+        self._hold_deadline = None
+        self.pump_cold_queue()
+
+    def _schedule_hold_timer(self, deadline, now):
+        if deadline is None:
+            self._cancel_hold_timer()
+            return
+        if self._hold_timer is not None and self._hold_deadline is not None and abs(self._hold_deadline - deadline) <= 1e-6:
+            return
+        self._cancel_hold_timer()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._hold_deadline = deadline
+        self._hold_timer = loop.call_later(max(0.0, deadline - now), self._on_hold_timer)
+
     def pump_cold_queue(self):
         if not self._cold_queue:
-            for r in self.endpoints:
-                r.ahead_hold_ts = None
+            self._clear_holds()
             return
         self._cold_queue = [x for x in self._cold_queue if not x.fut.done()]
         if not self._cold_queue:
-            for r in self.endpoints:
-                r.ahead_hold_ts = None
+            self._clear_holds()
             return
         connected = [(i, r) for i, r in enumerate(self.endpoints) if r.client.connected]
         if not connected:
@@ -599,8 +629,7 @@ class ReplicaRouter:
                 if not item.fut.done():
                     item.fut.set_exception(ConnectionError('Engine disconnected'))
             self._cold_queue.clear()
-            for r in self.endpoints:
-                r.ahead_hold_ts = None
+            self._clear_holds()
             return
         now = time.monotonic()
         fast = [(i, r) for i, r in connected if r.soft_prompt_cap is None]
@@ -635,10 +664,10 @@ class ReplicaRouter:
                     fast_ready.append((i, r, inflight_tok))
             if fast_ready:
                 prefill_rates = self._prefill_rates(connected)
-                fast_max_prior = max((max(0.05, r.prior_prefill_weight) for _, r in fast), default=1.0)
+                fast_max_weight = max((max(0.05, r.prefill_weight) for _, r in fast), default=1.0)
                 norm_sa = {
                     i: max(self._decayed_sticky_agents(r, now), float(r.in_flight_reqs))
-                    / (max(0.05, r.prior_prefill_weight) / fast_max_prior)
+                    / (max(0.05, r.prefill_weight) / fast_max_weight)
                     for i, r in fast
                 }
                 fast_ready.sort(key=lambda item: (
@@ -755,8 +784,13 @@ class ReplicaRouter:
                 continue
             break
         if not self._cold_queue:
-            for r in self.endpoints:
-                r.ahead_hold_ts = None
+            self._clear_holds()
+        else:
+            next_deadline = min(
+                (r.ahead_hold_ts + 1.0 for _, r, _ in fast_ready if r.ahead_hold_ts is not None),
+                default=None,
+            )
+            self._schedule_hold_timer(next_deadline, now)
 
     async def acquire(self, tokens, hashes, max_tokens=512, require_max_tokens=False, is_closing=None):
         connected = [(i, r) for i, r in enumerate(self.endpoints)
@@ -791,7 +825,6 @@ class ReplicaRouter:
                 except asyncio.TimeoutError:
                     if is_closing and is_closing():
                         raise ConnectionResetError('Client disconnected')
-                    self.pump_cold_queue()
             res = fut.result()
         except BaseException:
             if item in self._cold_queue:
@@ -869,6 +902,8 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
             await state.engine.connect()
 
     async def cleanup(app):
+        if state.router:
+            state.router._cancel_hold_timer()
         if manager:
             await manager.close()
         elif state.router:

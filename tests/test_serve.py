@@ -210,9 +210,9 @@ async def test_router_staggered_turn0_and_hetero_fast_balance():
         ep.in_flight_tokens -= len(toks)
     assert abs(counts['gpu-1'] - counts['gpu-3']) == 1
 
-    # Heterogeneous fast GPUs (2.0 vs 1.2 -> same 1.0:0.6 ratio, verifying scale invariance): 25/15 split.
-    fast_hi = ReplicaEndpoint('fast-hi', Client(), prefill_weight=2.0, decode_weight=2.0)
-    fast_lo = ReplicaEndpoint('fast-lo', Client(), prefill_weight=1.2, decode_weight=1.2)
+    # Heterogeneous fast GPUs (0.5 vs 0.3 -> 1.0:0.6 ratio, verifying scale invariance): 25/15 split.
+    fast_hi = ReplicaEndpoint('fast-hi', Client(), prefill_weight=0.5, decode_weight=0.5)
+    fast_lo = ReplicaEndpoint('fast-lo', Client(), prefill_weight=0.3, decode_weight=0.3)
     hrouter = ReplicaRouter([fast_hi, fast_lo])
     hcounts = {'fast-hi': 0, 'fast-lo': 0}
     for k in range(40):
@@ -220,11 +220,28 @@ async def test_router_staggered_turn0_and_hetero_fast_balance():
         ep, w = await hrouter.acquire(toks, block_hashes(toks))
         hcounts[ep.name] += 1
         ep.in_flight_prefill_tokens -= w
-        hrouter.on_prefill_done(ep, w, len(toks), 10000.0)
+        hrouter.on_prefill_done(ep, w, len(toks), 10000.0 if ep is fast_hi else 6000.0)
         hrouter.on_decode_done(ep, 64, 400.0)
         ep.in_flight_reqs -= 1
         ep.in_flight_tokens -= len(toks)
     assert hcounts == {'fast-hi': 25, 'fast-lo': 15}
+
+    # Equal startup weights that diverge in observed prefill speed (10K vs 5K tok/s) adapt resident share.
+    eq_fast = ReplicaEndpoint('eq-fast', Client(), prefill_weight=1.0, decode_weight=1.0)
+    eq_slow = ReplicaEndpoint('eq-slow', Client(), prefill_weight=1.0, decode_weight=1.0)
+    erouter = ReplicaRouter([eq_fast, eq_slow])
+    ecounts = {'eq-fast': 0, 'eq-slow': 0}
+    for k in range(40):
+        toks = list(range(700000 + k * 3000, 700000 + k * 3000 + 2100))
+        ep, w = await erouter.acquire(toks, block_hashes(toks))
+        ecounts[ep.name] += 1
+        ep.in_flight_prefill_tokens -= w
+        erouter.on_prefill_done(ep, w, len(toks), 10000.0 if ep is eq_fast else 5000.0)
+        erouter.on_decode_done(ep, 64, 400.0)
+        ep.in_flight_reqs -= 1
+        ep.in_flight_tokens -= len(toks)
+    assert eq_fast.prefill_weight > eq_slow.prefill_weight * 1.4
+    assert ecounts['eq-fast'] >= ecounts['eq-slow'] + 6
 
 
 async def test_router_cancel_after_dispatch_rolls_back_sticky():
@@ -379,7 +396,7 @@ async def test_router_busy_pump_skips_eligibility_scans():
         return orig_elig(item, connected)
     router._eligible_for_item = counted_elig
 
-    # Burst of 20 cold arrivals while all replicas are busy must do ZERO eligibility scans.
+    # Burst of 20 cold arrivals while all replicas are busy must do ZERO eligibility scans and arm no hold timer.
     tasks = [
         asyncio.create_task(router.acquire(list(range(50000 + k * 5000, 50000 + k * 5000 + 2048)), block_hashes(list(range(50000 + k * 5000, 50000 + k * 5000 + 2048)))))
         for k in range(20)
@@ -387,18 +404,43 @@ async def test_router_busy_pump_skips_eligibility_scans():
     await asyncio.sleep(0.01)
     assert len(router._cold_queue) == 20
     assert calls[0] == 0
+    assert router._hold_timer is None
 
-    # Finishing one prefill wakes the queue and computes each queued item's eligibility at most once per pump.
+    # Waiting past acquire()'s 250ms disconnect-check timeout must NOT re-pump the queue per waiter.
+    pump_calls = [0]
+    orig_pump = router.pump_cold_queue
+    def counted_pump():
+        pump_calls[0] += 1
+        return orig_pump()
+    router.pump_cold_queue = counted_pump
+    await asyncio.sleep(0.32)
+    assert pump_calls[0] == 0
+    assert calls[0] == 0
+    router.pump_cold_queue = orig_pump
+
+    # Finishing one prefill wakes the queue and computes each queued item's eligibility at most once per pump,
+    # arming ONE shared hold timer once ep1 reaches the ahead-lead threshold.
     ep1.in_flight_prefill_tokens -= w1
     router.on_prefill_done(ep1, w1, 12000, 10000.0)
     await asyncio.sleep(0.01)
     assert 0 < calls[0] <= 20
     assert len(router._cold_queue) < 20
+    first_timer = router._hold_timer
+    assert first_timer is not None
+
+    # Additional waiter polling past 250ms does not call pump_cold_queue or re-arm the single shared timer.
+    pump_calls[0] = 0
+    router.pump_cold_queue = counted_pump
+    await asyncio.sleep(0.32)
+    assert pump_calls[0] == 0
+    assert router._hold_timer is first_timer
+    router.pump_cold_queue = orig_pump
 
     for t in tasks:
         if not t.done():
             t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    assert router._hold_timer is None
 
     # All-zero-prefill max_batch saturation fallback still dispatches cleanly.
     g1.in_flight_prefill_reqs = 0
@@ -410,3 +452,44 @@ async def test_router_busy_pump_skips_eligibility_scans():
     p_fb = list(range(900000, 902048))
     ep_fb, _ = await router.acquire(p_fb, block_hashes(p_fb))
     assert ep_fb in (g1, g3)
+
+
+async def test_router_shared_hold_timer_fires_once_at_deadline():
+    from nvblink.serve import ReplicaEndpoint, ReplicaRouter, block_hashes
+    class Client:
+        connected = True
+        ready = {'max_context': 131072, 'gpu_kv_tokens': 200000, 'max_batch': 48}
+    g1 = ReplicaEndpoint('gpu-1', Client())
+    g3 = ReplicaEndpoint('gpu-3', Client())
+    router = ReplicaRouter([g1, g3])
+
+    big = list(range(50000))
+    ep_big, _ = await router.acquire(big, block_hashes(big))
+    assert ep_big is g1
+
+    shorts = [list(range(800000 + k * 3000, 800000 + k * 3000 + 2100)) for k in range(5)]
+    tasks = [asyncio.create_task(router.acquire(t, block_hashes(t))) for t in shorts]
+    await asyncio.sleep(0.01)
+    assert len([t for t in tasks if t.done()]) == 3
+    assert len(router._cold_queue) == 2
+    assert router._hold_timer is not None
+
+    # Wait for the single shared 1.0s hold timer to fire and release exactly 1 prompt (not both).
+    done_before = {t for t in tasks if t.done()}
+    pending = [t for t in tasks if not t.done()]
+    # Free g3's prefill tokens so it's ready when the shared timer fires.
+    for t in done_before:
+        ep, w = t.result()
+        ep.in_flight_prefill_tokens -= w
+        router.on_prefill_done(ep, w, 2100, 10000.0)
+    await asyncio.sleep(1.1)
+    done_after = [t for t in pending if t.done()]
+    assert len(done_after) == 1
+    assert len(router._cold_queue) == 1
+    assert router._hold_timer is not None
+
+    for t in tasks:
+        if not t.done():
+            t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert router._hold_timer is None
