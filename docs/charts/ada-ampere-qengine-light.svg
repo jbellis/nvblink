@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 592" width="860" height="592" role="img" aria-label="Ada 20 GB plus A4000 16 GB TP=2 engine comparison on Muse 1.5 Glimmer 30B INT4 with DFlash-2. 45-agent saturated turns/min: nvblink INT4/INT8 18.43 (+5.4% vs FP16, 1.15x QEngine), nvblink FP16 17.49, QEngine v2.7.3 16.04. 12-agent interactive turns/min: nvblink INT4/INT8 17.74 (+4.4% vs FP16, 1.17x QEngine, 1.38x QEngine 16-bit), nvblink FP16 17.00, QEngine v2.7.3 15.19, QEngine --kv-bits 16 12.83. 45-agent warm TTFT p50 to p90: nvblink INT4/INT8 5.48s to 13.5s, nvblink FP16 5.58s to 18.4s, QEngine 4.62s to 11.2s. 12-agent warm TTFT p50 to p90: nvblink INT4/INT8 3.79s to 5.45s (2.9x lower p90), nvblink FP16 4.03s to 5.73s, QEngine 5.61s to 15.8s. GPU KV capacity and peak VRAM: nvblink INT4/INT8 3.15M tokens in 32.3 GiB (1.77x QEngine), nvblink FP16 1.06M tokens in 34.3 GiB, QEngine 1.78M tokens in 34.7 GiB.">
+  <title>Ada + Ampere TP=2 engine comparison: nvblink vs QEngine</title>
+  <rect width="860" height="592" fill="#fffff8" />
+  <text x="28.0" y="36.0" fill="#111111" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="19.0">Ada + A4000 TP=2: nvblink leads QEngine 1.15×–1.17× with 1.8× GPU KV capacity</text>
+  <text x="28.0" y="58.0" fill="#4a4a46" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12.5">Muse-Glimmer-30B-INT4 + DFlash-2 · RTX 4000 Ada 20 GB + RTX A4000 16 GB (p2p=no; 0 failures, 100% valid tools)</text>
+  <text x="200.0" y="90.0" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13"><tspan fill="#111111" font-size="14" font-weight="600">45-Agent Saturated</tspan><tspan fill="#4a4a46" font-size="12" font-style="italic" dx="7">(135 turns, 100 ms nom.)</tspan></text>
+  <text x="532.0" y="90.0" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13"><tspan fill="#111111" font-size="14" font-weight="600">12-Agent Interactive</tspan><tspan fill="#4a4a46" font-size="12" font-style="italic" dx="7">(36 turns, 2 s nom.)</tspan></text>
+  <text x="186.0" y="117.0" fill="#c92a2a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" font-weight="700" text-anchor="end">nvblink (INT4/INT8)</text>
+  <text x="186.0" y="131.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">0.63/0.37 · B=24 · DFlash-2 ZE</text>
+  <rect x="200.0" y="109.5" width="188.0" height="17.0" fill="#c92a2a" />
+  <text x="395.0" y="122.5" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13"><tspan fill="#c92a2a" font-size="13.5" font-weight="700">18.4</tspan><tspan fill="#4a4a46" font-size="11.5" font-style="italic" dx="6">(+5.4% vs FP16)</tspan></text>
+  <rect x="532.0" y="109.5" width="180.9" height="17.0" fill="#c92a2a" />
+  <text x="719.9" y="122.5" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13"><tspan fill="#c92a2a" font-size="13.5" font-weight="700">17.7</tspan><tspan fill="#4a4a46" font-size="11.5" font-style="italic" dx="6">(+4.4% vs FP16)</tspan></text>
+  <text x="186.0" y="157.0" fill="#111111" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" font-weight="700" text-anchor="end">nvblink (FP16 KV)</text>
+  <text x="186.0" y="171.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">disable INT8 KV · B=24</text>
+  <rect x="200.0" y="149.5" width="178.4" height="17.0" fill="#454541" />
+  <text x="385.4" y="162.5" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13"><tspan fill="#111111" font-size="13" font-weight="600">17.5</tspan><tspan fill="#5c5c56" font-size="11.5" dx="5">(463s)</tspan></text>
+  <rect x="532.0" y="149.5" width="173.4" height="17.0" fill="#454541" />
+  <text x="712.4" y="162.5" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13"><tspan fill="#111111" font-size="13" font-weight="600">17.0</tspan><tspan fill="#5c5c56" font-size="11.5" dx="5">(127s)</tspan></text>
+  <text x="186.0" y="197.0" fill="#111111" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" text-anchor="end">QEngine v2.7.3</text>
+  <text x="186.0" y="211.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">4b/8b KV · s=16 · screened</text>
+  <rect x="200.0" y="189.5" width="163.6" height="17.0" fill="#7a7a74" />
+  <text x="370.6" y="202.5" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13"><tspan fill="#111111" font-size="13">16.0</tspan><tspan fill="#5c5c56" font-size="11.5" dx="5">(1.15×)</tspan></text>
+  <rect x="532.0" y="189.5" width="154.9" height="17.0" fill="#7a7a74" />
+  <text x="693.9" y="202.5" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13"><tspan fill="#111111" font-size="13">15.2</tspan><tspan fill="#5c5c56" font-size="11.5" dx="5">(1.17×)</tspan></text>
+  <text x="186.0" y="237.0" fill="#111111" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" font-style="italic" text-anchor="end">QEngine (--kv-bits 16)</text>
+  <text x="186.0" y="251.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">4b global / FP16 local</text>
+  <text x="204.0" y="242.5" fill="#5c5c56" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12.0" font-style="italic">—  not measured</text>
+  <rect x="532.0" y="229.5" width="130.9" height="17.0" fill="#ecebe2" stroke="#7a7a72" stroke-width="1.0" stroke-dasharray="3 2" />
+  <text x="669.9" y="242.5" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13"><tspan fill="#111111" font-size="13">12.8</tspan><tspan fill="#5c5c56" font-size="11.5" dx="5">(1.38×)</tspan></text>
+  <line x1="200.0" y1="260.0" x2="388.0" y2="260.0" stroke="#919189" stroke-width="0.9" />
+  <line x1="200.0" y1="260.0" x2="200.0" y2="264.0" stroke="#919189" stroke-width="0.85" />
+  <text x="200.0" y="276.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">0</text>
+  <line x1="302.0" y1="260.0" x2="302.0" y2="264.0" stroke="#919189" stroke-width="0.85" />
+  <text x="302.0" y="276.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">10</text>
+  <line x1="388.0" y1="260.0" x2="388.0" y2="264.0" stroke="#919189" stroke-width="0.85" />
+  <text x="388.0" y="276.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">18.4</text>
+  <text x="388.0" y="290.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">turns / min (shared scale)</text>
+  <line x1="532.0" y1="260.0" x2="712.9" y2="260.0" stroke="#919189" stroke-width="0.9" />
+  <line x1="532.0" y1="260.0" x2="532.0" y2="264.0" stroke="#919189" stroke-width="0.85" />
+  <text x="532.0" y="276.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">0</text>
+  <line x1="634.0" y1="260.0" x2="634.0" y2="264.0" stroke="#919189" stroke-width="0.85" />
+  <text x="634.0" y="276.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">10</text>
+  <line x1="712.9" y1="260.0" x2="712.9" y2="264.0" stroke="#919189" stroke-width="0.85" />
+  <text x="712.9" y="276.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">17.7</text>
+  <text x="712.9" y="290.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">turns / min (shared scale)</text>
+  <line x1="28.0" y1="306.0" x2="832.0" y2="306.0" stroke="#d9d8cf" stroke-width="1.0" />
+  <text x="200.0" y="330.0" fill="#111111" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" font-weight="600">45-Agent Warm TTFT</text>
+  <text x="420.0" y="330.0" fill="#111111" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" font-weight="600">12-Agent Warm TTFT</text>
+  <text x="640.0" y="330.0" fill="#111111" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" font-weight="600">GPU KV Capacity</text>
+  <text x="200.0" y="345.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0">● p50   ○ p90  (linear s)</text>
+  <text x="420.0" y="345.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0">● p50   ○ p90  (same scale)</text>
+  <text x="640.0" y="345.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0">M tokens (45-agent VRAM)</text>
+  <line x1="289.0" y1="364.0" x2="289.0" y2="518.0" stroke="#8a8a82" stroke-width="0.85" stroke-dasharray="3 3" />
+  <text x="293.0" y="372.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0">10 s</text>
+  <line x1="509.0" y1="364.0" x2="509.0" y2="518.0" stroke="#8a8a82" stroke-width="0.85" stroke-dasharray="3 3" />
+  <text x="513.0" y="372.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0">10 s</text>
+  <text x="186.0" y="397.0" fill="#c92a2a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" font-weight="700" text-anchor="end">nvblink (INT4/INT8)</text>
+  <text x="186.0" y="411.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">98,352 blk · 32.3 GiB</text>
+  <line x1="248.8" y1="398.0" x2="320.1" y2="398.0" stroke="#c92a2a" stroke-width="2.4" />
+  <circle cx="248.8" cy="398.0" r="4.2" fill="#c92a2a" />
+  <circle cx="320.1" cy="398.0" r="4.2" fill="#fffff8" stroke="#c92a2a" stroke-width="1.8" />
+  <text x="284.5" y="388.5" fill="#c92a2a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12.0" font-weight="600" text-anchor="middle" paint-order="stroke" stroke="#fffff8" stroke-width="4" stroke-linejoin="round">5.5–13.5s</text>
+  <line x1="453.7" y1="398.0" x2="468.5" y2="398.0" stroke="#c92a2a" stroke-width="2.4" />
+  <circle cx="453.7" cy="398.0" r="4.2" fill="#c92a2a" />
+  <circle cx="468.5" cy="398.0" r="4.2" fill="#fffff8" stroke="#c92a2a" stroke-width="1.8" />
+  <text x="461.1" y="388.5" fill="#c92a2a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12.0" font-weight="600" text-anchor="middle" paint-order="stroke" stroke="#fffff8" stroke-width="4" stroke-linejoin="round">3.8–5.5s</text>
+  <text x="461.1" y="414.5" fill="#c92a2a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11.0" font-style="italic" text-anchor="middle" paint-order="stroke" stroke="#fffff8" stroke-width="4" stroke-linejoin="round">2.9× lower p90</text>
+  <line x1="640.0" y1="398.0" x2="760.6" y2="398.0" stroke="#c92a2a" stroke-width="2.4" />
+  <circle cx="760.6" cy="398.0" r="4.2" fill="#c92a2a" />
+  <text x="767.6" y="402.5" fill="#c92a2a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12.5" font-weight="700">3.15M</text>
+  <text x="644.0" y="414.5" fill="#c92a2a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11.0" font-style="italic">1.77× QEngine · −2.4 GiB</text>
+  <text x="186.0" y="445.0" fill="#111111" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" font-weight="700" text-anchor="end">nvblink (FP16 KV)</text>
+  <text x="186.0" y="459.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">33,136 blk · 34.3 GiB</text>
+  <line x1="249.7" y1="446.0" x2="363.8" y2="446.0" stroke="#454541" stroke-width="1.8" />
+  <circle cx="249.7" cy="446.0" r="3.6" fill="#454541" />
+  <circle cx="363.8" cy="446.0" r="3.6" fill="#fffff8" stroke="#454541" stroke-width="1.8" />
+  <text x="306.7" y="436.5" fill="#4a4a46" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12.0" text-anchor="middle" paint-order="stroke" stroke="#fffff8" stroke-width="4" stroke-linejoin="round">5.6–18.4s</text>
+  <line x1="455.9" y1="446.0" x2="471.0" y2="446.0" stroke="#454541" stroke-width="1.8" />
+  <circle cx="455.9" cy="446.0" r="3.6" fill="#454541" />
+  <circle cx="471.0" cy="446.0" r="3.6" fill="#fffff8" stroke="#454541" stroke-width="1.8" />
+  <text x="463.4" y="436.5" fill="#4a4a46" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12.0" text-anchor="middle" paint-order="stroke" stroke="#fffff8" stroke-width="4" stroke-linejoin="round">4.0–5.7s</text>
+  <line x1="640.0" y1="446.0" x2="680.6" y2="446.0" stroke="#454541" stroke-width="1.8" />
+  <circle cx="680.6" cy="446.0" r="3.6" fill="#454541" />
+  <text x="687.6" y="450.5" fill="#111111" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12.5">1.06M</text>
+  <text x="186.0" y="493.0" fill="#111111" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" text-anchor="end">QEngine v2.7.3</text>
+  <text x="186.0" y="507.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="end">4b/8b KV · 34.7 GiB</text>
+  <line x1="241.1" y1="494.0" x2="299.7" y2="494.0" stroke="#7a7a74" stroke-width="1.8" />
+  <circle cx="241.1" cy="494.0" r="3.6" fill="#7a7a74" />
+  <circle cx="299.7" cy="494.0" r="3.6" fill="#fffff8" stroke="#7a7a74" stroke-width="1.8" />
+  <text x="270.4" y="484.5" fill="#4a4a46" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12.0" text-anchor="middle" paint-order="stroke" stroke="#fffff8" stroke-width="4" stroke-linejoin="round">4.6–11.2s</text>
+  <text x="270.4" y="510.5" fill="#4a4a46" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11.0" font-style="italic" text-anchor="middle" paint-order="stroke" stroke="#fffff8" stroke-width="4" stroke-linejoin="round">lowest sat. p90</text>
+  <line x1="469.9" y1="494.0" x2="560.6" y2="494.0" stroke="#7a7a74" stroke-width="1.8" />
+  <circle cx="469.9" cy="494.0" r="3.6" fill="#7a7a74" />
+  <circle cx="560.6" cy="494.0" r="3.6" fill="#fffff8" stroke="#7a7a74" stroke-width="1.8" />
+  <text x="515.3" y="484.5" fill="#4a4a46" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12.0" text-anchor="middle" paint-order="stroke" stroke="#fffff8" stroke-width="4" stroke-linejoin="round">5.6–15.8s</text>
+  <line x1="640.0" y1="494.0" x2="708.1" y2="494.0" stroke="#7a7a74" stroke-width="1.8" />
+  <circle cx="708.1" cy="494.0" r="3.6" fill="#7a7a74" />
+  <text x="715.1" y="498.5" fill="#111111" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12.5">1.78M</text>
+  <line x1="241.1" y1="522.0" x2="363.8" y2="522.0" stroke="#919189" stroke-width="0.9" />
+  <line x1="241.1" y1="522.0" x2="241.1" y2="526.0" stroke="#919189" stroke-width="0.85" />
+  <text x="241.1" y="538.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">4.6s</text>
+  <line x1="289.0" y1="522.0" x2="289.0" y2="526.0" stroke="#919189" stroke-width="0.85" />
+  <text x="289.0" y="538.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">10s</text>
+  <line x1="363.8" y1="522.0" x2="363.8" y2="526.0" stroke="#919189" stroke-width="0.85" />
+  <text x="363.8" y="538.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">18.4s</text>
+  <line x1="453.7" y1="522.0" x2="560.6" y2="522.0" stroke="#919189" stroke-width="0.9" />
+  <line x1="453.7" y1="522.0" x2="453.7" y2="526.0" stroke="#919189" stroke-width="0.85" />
+  <text x="453.7" y="538.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">3.8s</text>
+  <line x1="509.0" y1="522.0" x2="509.0" y2="526.0" stroke="#919189" stroke-width="0.85" />
+  <text x="509.0" y="538.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">10s</text>
+  <line x1="560.6" y1="522.0" x2="560.6" y2="526.0" stroke="#919189" stroke-width="0.85" />
+  <text x="560.6" y="538.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">15.8s</text>
+  <line x1="680.6" y1="522.0" x2="760.6" y2="522.0" stroke="#919189" stroke-width="0.9" />
+  <line x1="680.6" y1="522.0" x2="680.6" y2="526.0" stroke="#919189" stroke-width="0.85" />
+  <text x="680.6" y="538.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">1.1M</text>
+  <line x1="716.6" y1="522.0" x2="716.6" y2="526.0" stroke="#919189" stroke-width="0.85" />
+  <text x="716.6" y="538.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">2.0M</text>
+  <line x1="760.6" y1="522.0" x2="760.6" y2="526.0" stroke="#919189" stroke-width="0.85" />
+  <text x="760.6" y="538.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0" text-anchor="middle">3.15M</text>
+  <text x="28.0" y="560.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0">ITL p50 (sat45 / inter12): QEngine 46.7 / 23.4 ms · nvblink INT4/INT8 190.7 / 70.0 ms. 29K SSE: nvblink 10.95s vs QEngine 12.58s.</text>
+  <text x="28.0" y="577.0" fill="#5c5c56" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="11.0">Parentheticals on QEngine show nvblink (INT4/INT8) speedup; QEngine tuned to fastest config (v2.7.3, --kv-bits 8 --max-seqs 16).</text>
+</svg>

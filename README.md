@@ -52,7 +52,17 @@ Two independent TP=1 Blackwell replicas (`1|3`, `6896c92`) reach **121.9 turns/m
 
 ### Ada + Ampere TP=2 Engine Comparison (`nvblink` vs `QEngine`)
 
-Exact apples-to-apples comparison across the **two non-Blackwell GPUs** — **1× RTX 4000 Ada 20 GB (`sm_89`) + 1× RTX A4000 16 GB (`sm_86`)** (PCIe Gen4 x16, `p2p=no`, host-RAM TP=2 exchange) — serving Meta's identical `Muse-Glimmer-1.5-30B-INT4` + `Muse-Glimmer-1.5-30B-INT4-assistant` checkpoints via `bench/bench_agents_89.py` (`T=1.0, top_p=0.95, top_k=64`, `max_completion_tokens=256`, `0` failed requests and `100.0%` valid non-truncated tool calls across every run):
+<picture>
+  <source media="(max-width: 680px) and (prefers-color-scheme: dark)" srcset="docs/charts/ada-ampere-qengine-narrow-dark.svg">
+  <source media="(max-width: 680px)" srcset="docs/charts/ada-ampere-qengine-narrow-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/ada-ampere-qengine-dark.svg">
+  <img src="docs/charts/ada-ampere-qengine-light.svg" alt="Ada 20 GB plus A4000 16 GB TP=2 engine comparison on Muse-Glimmer-1.5-30B-INT4 with DFlash-2. nvblink INT4/INT8 reaches 18.4 turns/min saturated (1.15x QEngine 16.0, +5.4% vs FP16 17.5) and 17.7 turns/min interactive (1.17x QEngine 15.2, 1.38x QEngine 16-bit 12.8, +4.4% vs FP16 17.0), with 3.8s to 5.5s interactive warm TTFT (2.9x lower p90 than QEngine's 5.6s to 15.8s) and 3.15M GPU KV tokens in 32.3 GiB VRAM (1.77x QEngine's 1.78M in 34.7 GiB).">
+</picture>
+
+Exact apples-to-apples comparison across the **two non-Blackwell GPUs** — **1× RTX 4000 Ada 20 GB (`sm_89`) + 1× RTX A4000 16 GB (`sm_86`)** (PCIe Gen4 x16, `p2p=no`, host-RAM TP=2 exchange) — serving Meta's identical `Muse-Glimmer-1.5-30B-INT4` + `Muse-Glimmer-1.5-30B-INT4-assistant` checkpoints. **`nvblink`** (`0.63/0.37` split, DFlash-2 + ZE, `kv=INT4/INT8`) leads total throughput on both saturated (**1.15×**, `18.43` vs `16.04 turns/min`, `+17.8%` output tok/s, `+15.4%` uncached prefill) and interactive (**1.17×** vs default QEngine, **1.38×** vs `--kv-bits 16`) workloads, interactive warm TTFT (median **`3.79 s` vs `5.61 s`**, p90 **`5.45 s` vs `15.8 s`**), cold 29K prefill (`2,754` vs `2,351 tok/s`), GPU KV capacity (**`98,352` blocks = `3.15M` tokens vs `1.78M`**, `0` CPU block restores on `sat45`), and peak VRAM (**`32.3 GiB` vs `34.7 GiB`**), with INT4/INT8 KV adding `+5.4%` (saturated) / `+4.4%` (interactive) `turns/min` over `nvblink`'s own FP16 KV fallback. **`QEngine v2.7.3`** leads saturated warm TTFT (`4.62 s / 11.2 s` vs `5.48 s / 13.5 s`), decode ITL (`46.7 ms` vs `190.7 ms` saturated, `23.4 ms` vs `70.0 ms` interactive), interactive cold TTFT (`28.6 s` vs `39.1 s`) via queue-aware prefill splitting, single-stream 29K decode (`295.4` vs `253.3 tok/s` SSE; primarily from QEngine's bandwidth-balanced 50/50 split vs `nvblink`'s prefill-optimal `0.63/0.37` split on Ada's 335 GB/s vs A4000's 407 GB/s bus), and bit-identical deterministic outputs (`21,254` / `6,076` tokens across repeats).
+
+<details>
+<summary><strong>Ada + Ampere TP=2 exact benchmark tables (nvblink vs QEngine)</strong></summary>
 
 #### 45-Agent × 3-Turn Saturated Coding-Agent Replay (135 turns, `think_pause=100ms, stagger=20ms`)
 
@@ -71,7 +81,7 @@ Exact apples-to-apples comparison across the **two non-Blackwell GPUs** — **1�
 | **`QEngine v2.7.3`** (`f5d940a`, default `s=16`, DFlash-2 screened) | 4b global / 8b local KV, INT8 attn | **15.19** *(`15.18 / 15.20`)* | 142.2s | 1,978 tok/s | 42.7 tok/s | **93.6%** | 5.61s / 15.8s | **28.6s** | **23.4 ms** | 34.6 GiB *(19.3+15.3)* | 0.86× *(nvblink **1.17×**)* |
 | **`QEngine v2.7.3`** (`f5d940a`, `--kv-bits 16`, Meta scheme) | 4b global / FP16 local KV | **12.83** | 168.3s | 1,671 tok/s | 34.0 tok/s | **93.6%** | 4.31s / 12.6s | 35.0s | 28.8 ms | 34.6 GiB *(19.3+15.4)* | 0.72× *(nvblink **1.38×**)* |
 
-`nvblink` leads total throughput on both saturated (**1.15×**, `+17.8%` output tok/s, `+15.4%` uncached prefill) and interactive (**1.17×** vs default QEngine, **1.38×** vs `--kv-bits 16`) workloads, interactive warm TTFT (median **`3.79 s` vs `5.61 s`**, p90 **`5.45 s` vs `15.8 s`**), cold 29K prefill (`2,754` vs `2,351 tok/s`), GPU KV capacity (**`98,352` blocks = `3.15M` tokens vs `1.78M`**, `0` CPU block restores on `sat45`), and peak VRAM (**`32.3 GiB` vs `34.7 GiB`**), with INT4/INT8 KV adding `+5.4%` (saturated) / `+4.4%` (interactive) `turns/min` over `nvblink`'s own FP16 KV fallback. `QEngine` leads saturated warm TTFT (`4.62 s / 11.2 s` vs `5.48 s / 13.5 s`), decode ITL (`46.7 ms` vs `190.7 ms` saturated, `23.4 ms` vs `70.0 ms` interactive), interactive cold TTFT (`28.6 s` vs `39.1 s`) via queue-aware prefill splitting, single-stream 29K decode (`295.4` vs `253.3 tok/s` SSE; primarily from QEngine's bandwidth-balanced 50/50 split vs `nvblink`'s prefill-optimal `0.63/0.37` split on Ada's 335 GB/s vs A4000's 407 GB/s bus), and bit-identical deterministic outputs (`21,254` / `6,076` tokens across repeats).
+</details>
 
 ### Single-Stream Long-Context & Golden Parity
 
