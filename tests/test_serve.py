@@ -166,18 +166,22 @@ async def test_router_no_short_prompt_vacuuming(monkeypatch):
     assert len(router._cold_queue) == 5
 
     # At t=4.6s gpu-1 finishes its 50K prompt and takes the remaining 5 shorts -> balanced 6 vs 7!
+    reported = set(done_t0) | {t for t in tasks if t.done()}
     clock[0] = 1004.6
     g1.in_flight_prefill_tokens -= w_big
     router.on_prefill_done(g1, w_big, 50000, 10900.0)
-    while any(not t.done() for t in tasks):
+    for _ in range(32):
         await asyncio.sleep(0.01)
-        for t in tasks:
-            if t.done():
-                ep, w = t.result()
-                if ep.in_flight_prefill_reqs > 0:
-                    clock[0] += 0.04
-                    ep.in_flight_prefill_tokens -= w
-                    router.on_prefill_done(ep, w, 2100, 10900.0)
+        newly = [t for t in tasks if t.done() and t not in reported]
+        for t in newly:
+            reported.add(t)
+            ep, w = t.result()
+            clock[0] += 0.04
+            ep.in_flight_prefill_tokens -= w
+            router.on_prefill_done(ep, w, 308, 10900.0)
+        if len(reported) == len(tasks):
+            break
+    assert len(reported) == len(tasks)
     homes = {'gpu-1': 1, 'gpu-3': 0}
     for t in tasks:
         ep, _ = t.result()
@@ -502,3 +506,110 @@ async def test_router_shared_hold_timer_fires_once_at_deadline():
             t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
     assert router._hold_timer is None
+
+
+async def test_router_slow_cold_start_respects_fast_hold(monkeypatch):
+    import time as real_time
+    import nvblink.serve as serve_mod
+    from nvblink.serve import ReplicaEndpoint, ReplicaRouter, block_hashes
+
+    class Client:
+        connected = True
+        def __init__(self, kv=200000, mb=24):
+            self.ready = {'max_context': 131072, 'gpu_kv_tokens': kv, 'max_batch': mb}
+
+    clock = [3000.0]
+    class FakeTime:
+        monotonic = staticmethod(lambda: clock[0])
+        time = staticmethod(real_time.time)
+    monkeypatch.setattr(serve_mod, 'time', FakeTime)
+
+    # 1. Light load: fast1 on 50K (1 agent), fast2 has 3 short 2048-tok prefills (6.1K < 8K, 3 agents),
+    #    slow is idle. A 4th 2048-tok prompt is held by fast2 and must NOT spill via cold_start_ok to slow.
+    fast1 = ReplicaEndpoint('gpu-1', Client(), prefill_weight=1.0, decode_weight=1.0, soft_prompt_cap=None)
+    fast2 = ReplicaEndpoint('gpu-3', Client(), prefill_weight=1.0, decode_weight=1.0, soft_prompt_cap=None)
+    slow = ReplicaEndpoint('gpu-0,2', Client(), prefill_weight=0.23, decode_weight=0.50, soft_prompt_cap=22528)
+    router = ReplicaRouter([fast1, fast2, slow])
+
+    big = list(range(50000))
+    ep_big, w_big = await router.acquire(big, block_hashes(big))
+    assert ep_big is fast1
+    s_tasks = [asyncio.create_task(router.acquire(list(range(100000 + k * 4000, 100000 + k * 4000 + 2048)), block_hashes(list(range(100000 + k * 4000, 100000 + k * 4000 + 2048))))) for k in range(4)]
+    await asyncio.sleep(0.01)
+    assert len([t for t in s_tasks if t.done()]) == 3
+    assert all(t.result()[0] is fast2 for t in s_tasks if t.done())
+    assert slow.in_flight_reqs == 0 and slow.in_flight_prefill_reqs == 0
+    assert router._hold_timer is not None
+
+    # 1a. If lagging fast1 finishes before the 1s deadline, fast1 takes the held 4th prompt.
+    held = [t for t in s_tasks if not t.done()][0]
+    clock[0] += 0.4
+    fast1.in_flight_prefill_tokens -= w_big
+    router.on_prefill_done(fast1, w_big, 50000, 10000.0)
+    ep_held, _ = await asyncio.wait_for(held, timeout=1.0)
+    assert ep_held is fast1 and slow.in_flight_reqs == 0
+
+    # 1b. If fast1 stays busy past 1.0s, the paced hold expires and releases to fast2 (still not slow).
+    fast1_b = ReplicaEndpoint('gpu-1', Client(), prefill_weight=1.0, decode_weight=1.0, soft_prompt_cap=None)
+    fast2_b = ReplicaEndpoint('gpu-3', Client(), prefill_weight=1.0, decode_weight=1.0, soft_prompt_cap=None)
+    slow_b = ReplicaEndpoint('gpu-0,2', Client(), prefill_weight=0.23, decode_weight=0.50, soft_prompt_cap=22528)
+    router_b = ReplicaRouter([fast1_b, fast2_b, slow_b])
+    await router_b.acquire(big, block_hashes(big))
+    b_tasks = [asyncio.create_task(router_b.acquire(list(range(200000 + k * 4000, 200000 + k * 4000 + 2048)), block_hashes(list(range(200000 + k * 4000, 200000 + k * 4000 + 2048))))) for k in range(4)]
+    await asyncio.sleep(0.01)
+    held_b = [t for t in b_tasks if not t.done()][0]
+    assert slow_b.in_flight_reqs == 0
+    clock[0] += 1.05
+    router_b.pump_cold_queue()
+    ep_held_b, _ = await asyncio.wait_for(held_b, timeout=1.0)
+    assert ep_held_b is fast2_b and slow_b.in_flight_reqs == 0
+
+    # 2. Genuine saturation: calibrated est_slow_s <= est_fast_s still spills a short prompt to slow
+    #    even while fast2 is holding (and even when slow already has 1 active decode so cold_start_ok is off).
+    fast1_s = ReplicaEndpoint('gpu-1', Client(), prefill_weight=1.0, decode_weight=1.0, soft_prompt_cap=None)
+    fast2_s = ReplicaEndpoint('gpu-3', Client(), prefill_weight=1.0, decode_weight=1.0, soft_prompt_cap=None)
+    slow_s = ReplicaEndpoint('gpu-0,2', Client(), prefill_weight=0.23, decode_weight=0.50, soft_prompt_cap=22528)
+    slow_s.in_flight_reqs = 1
+    router_s = ReplicaRouter([fast1_s, fast2_s, slow_s])
+    await router_s.acquire(big, block_hashes(big))
+    sat_tasks = [asyncio.create_task(router_s.acquire(list(range(300000 + k * 5000, 300000 + k * 5000 + 2048)), block_hashes(list(range(300000 + k * 5000, 300000 + k * 5000 + 2048))))) for k in range(3)]
+    await asyncio.sleep(0.01)
+    # Queue one 2048-tok prompt + 35 x 4096-tok prompts so est_fast_s exceeds est_slow_s (~10.6s).
+    short_spill = asyncio.create_task(router_s.acquire(list(range(900000, 902048)), block_hashes(list(range(900000, 902048)))))
+    deep_tasks = [asyncio.create_task(router_s.acquire(list(range(400000 + k * 5000, 400000 + k * 5000 + 4096)), block_hashes(list(range(400000 + k * 5000, 400000 + k * 5000 + 4096))))) for k in range(35)]
+    await asyncio.sleep(0.01)
+    assert slow_s.in_flight_prefill_reqs == 1
+    assert short_spill.done() and short_spill.result()[0] is slow_s
+    for t in sat_tasks + deep_tasks:
+        if not t.done():
+            t.cancel()
+    await asyncio.gather(*sat_tasks, *deep_tasks, return_exceptions=True)
+
+    # 3. Ordinary two-fully-busy-fast cold start AND disjoint-KV fast hold still allow cold_start_ok on idle slow.
+    fast_small_kv = ReplicaEndpoint('gpu-small-kv', Client(kv=3000), prefill_weight=1.0, decode_weight=1.0, soft_prompt_cap=None)
+    fast_big_kv = ReplicaEndpoint('gpu-big-kv', Client(kv=200000), prefill_weight=1.0, decode_weight=1.0, soft_prompt_cap=None)
+    slow_c = ReplicaEndpoint('gpu-0,2', Client(kv=200000), prefill_weight=0.23, decode_weight=0.50, soft_prompt_cap=22528)
+    router_c = ReplicaRouter([fast_small_kv, fast_big_kv, slow_c])
+    await router_c.acquire(big, block_hashes(big))  # goes to fast_big_kv (only fast replica with enough KV)
+    # fast_small_kv takes 3 short 1024-tok prompts (< 3000*0.88=2640 KV), then holds a 4th 1024-tok prompt.
+    c_tasks = [asyncio.create_task(router_c.acquire(list(range(600000 + k * 2000, 600000 + k * 2000 + 1024)), block_hashes(list(range(600000 + k * 2000, 600000 + k * 2000 + 1024))))) for k in range(4)]
+    await asyncio.sleep(0.01)
+    assert slow_c.in_flight_reqs == 0
+    # A 4096-tok prompt fits fast_big_kv and slow_c, NOT fast_small_kv -> cold_start_ok MUST still dispatch to idle slow_c!
+    p_mid = list(range(700000, 704096))
+    ep_mid, _ = await asyncio.wait_for(router_c.acquire(p_mid, block_hashes(p_mid)), timeout=1.0)
+    assert ep_mid is slow_c
+    for t in c_tasks:
+        if not t.done():
+            t.cancel()
+    await asyncio.gather(*c_tasks, return_exceptions=True)
+
+    # 4. Ordinary two-fully-busy-fast (>= 8K each) cold start still triggers cold_start_ok on idle slow.
+    f1_full = ReplicaEndpoint('gpu-1', Client(), prefill_weight=1.0, decode_weight=1.0, soft_prompt_cap=None)
+    f2_full = ReplicaEndpoint('gpu-3', Client(), prefill_weight=1.0, decode_weight=1.0, soft_prompt_cap=None)
+    slow_d = ReplicaEndpoint('gpu-0,2', Client(), prefill_weight=0.23, decode_weight=0.50, soft_prompt_cap=22528)
+    router_d = ReplicaRouter([f1_full, f2_full, slow_d])
+    await router_d.acquire(list(range(12000)), block_hashes(list(range(12000))))
+    await router_d.acquire(list(range(20000, 32000)), block_hashes(list(range(20000, 32000))))
+    ep_cs, _ = await asyncio.wait_for(router_d.acquire(list(range(80000, 82048)), block_hashes(list(range(80000, 82048)))), timeout=1.0)
+    assert ep_cs is slow_d

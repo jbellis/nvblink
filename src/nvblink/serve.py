@@ -275,6 +275,8 @@ class _PendingCold:
 
 
 class ReplicaRouter:
+    _AHEAD_HOLD_S = 1.0
+
     def __init__(self, endpoints, max_hashes=200000):
         self.endpoints = list(endpoints)
         if not self.endpoints or any(r.speed_weight <= 0 for r in self.endpoints):
@@ -698,7 +700,7 @@ class ReplicaRouter:
                     if ungated:
                         pick_target = (i, r, ungated, False)
                         break
-                    if gated and now - r.ahead_hold_ts >= 1.0 and deferred_gated is None:
+                    if gated and now - r.ahead_hold_ts >= self._AHEAD_HOLD_S and deferred_gated is None:
                         deferred_gated = (i, r, gated, True)
                 if pick_target is None:
                     pick_target = deferred_gated
@@ -724,13 +726,16 @@ class ReplicaRouter:
 
             # 2. Slow replicas pull one prompt at a time (in_flight_prefill_reqs==0) only when
             #    estimated finish time (incl. decode-interleave + downstream Turn 1/2 reserve)
-            #    beats the fast replicas' drain time (eliminates stragglers).
+            #    beats the fast replicas' drain time (eliminates stragglers). A fast-tier hold
+            #    delays a fast pull; it does not release the prompt to the slow tier except via
+            #    the calibrated finish-time estimate (so cold_start_ok requires no ready fast peer).
             slow_ready = [
                 (i, r) for i, r in slow
                 if r.in_flight_reqs < min(12, max(1, int((r.client.ready or {}).get('max_batch') or 24)))
                 and r.in_flight_prefill_reqs == 0
             ]
             if slow_ready:
+                ready_fast_ids = {j for j, _, _ in fast_ready}
                 prefill_rates = self._prefill_rates(connected)
                 fast_rate = sum(prefill_rates[i] for i, _ in fast)
                 fast_backlog = sum(max(0.0, r.in_flight_prefill_tokens) for _, r in fast)
@@ -741,7 +746,8 @@ class ReplicaRouter:
                     cands = []
                     for idx, it in enumerate(self._cold_queue):
                         length = len(it.tokens)
-                        if i not in item_elig(it):
+                        elig = item_elig(it)
+                        if i not in elig:
                             continue
                         if fast and cap is not None and length > cap:
                             continue
@@ -749,7 +755,12 @@ class ReplicaRouter:
                             est_work = length * (1.0 + length / 524288.0)
                             est_slow_s = 1.25 * (est_work / prefill_rates[i]) + 9.5
                             est_fast_s = 1.20 * (fast_backlog + queued_cold - length) / fast_rate
-                            cold_start_ok = (r.in_flight_reqs == 0 and length <= min(cap or 12288, 12288) and all(fr.in_flight_prefill_reqs > 0 for _, fr in fast))
+                            cold_start_ok = (
+                                r.in_flight_reqs == 0
+                                and length <= min(cap or 12288, 12288)
+                                and all(fr.in_flight_prefill_reqs > 0 for _, fr in fast)
+                                and elig.isdisjoint(ready_fast_ids)
+                            )
                             if est_slow_s > est_fast_s and not cold_start_ok:
                                 continue
                         cands.append(idx)
@@ -786,7 +797,7 @@ class ReplicaRouter:
             self._clear_holds()
         else:
             next_deadline = min(
-                (r.ahead_hold_ts + 1.0 for _, r, _ in fast_ready if r.ahead_hold_ts is not None),
+                (r.ahead_hold_ts + self._AHEAD_HOLD_S for _, r, _ in fast_ready if r.ahead_hold_ts is not None),
                 default=None,
             )
             self._schedule_hold_timer(next_deadline, now)
