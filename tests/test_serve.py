@@ -242,27 +242,43 @@ async def test_router_cancel_after_dispatch_rolls_back_sticky():
 async def test_router_ineligible_peer_and_aged_active_load():
     import time
     from nvblink.serve import ReplicaEndpoint, ReplicaRouter, block_hashes
-    class SmallKvClient:
+    class MidKvClient:
         connected = True
-        ready = {'max_context': 131072, 'gpu_kv_tokens': 1000, 'max_batch': 24}
+        ready = {'max_context': 131072, 'gpu_kv_tokens': 2500, 'max_batch': 24}
     class BigClient:
         connected = True
         ready = {'max_context': 131072, 'gpu_kv_tokens': 200000, 'max_batch': 24}
 
-    # Peer ineligible for queued items (small KV pool) must not throttle big peer from packing 2 short prompts.
-    small = ReplicaEndpoint('small', SmallKvClient())
+    # Peer ineligible for a prompt (smaller KV pool) must not throttle big peer from packing it,
+    # even when a separate smaller prompt in the same queue IS eligible on the small peer.
+    small = ReplicaEndpoint('small', MidKvClient())
     big = ReplicaEndpoint('big', BigClient())
+    # small is busy prefilling a 10K prompt (1 agent); big already has 5 agents and 1 short 1K prefill (<4K).
+    small.sticky_agents = 1.0
+    small.sticky_ts = time.monotonic()
+    small.in_flight_reqs = 1
+    small.in_flight_prefill_reqs = 1
+    small.in_flight_prefill_tokens = 10000.0
     big.sticky_agents = 5.0
     big.sticky_ts = time.monotonic()
     router = ReplicaRouter([small, big])
-    p1 = list(range(2048))
-    p2 = list(range(4096, 6144))
-    t1 = asyncio.create_task(router.acquire(p1, block_hashes(p1)))
-    t2 = asyncio.create_task(router.acquire(p2, block_hashes(p2)))
-    ep1, _ = await asyncio.wait_for(t1, timeout=1.0)
-    ep2, _ = await asyncio.wait_for(t2, timeout=1.0)
-    assert ep1 is big and ep2 is big
-    assert big.in_flight_prefill_reqs == 2
+    # First short prompt (1024 tok) goes to idle big; then queue both a shared-eligible prompt (512 tok, fits
+    # small's 2500*0.88=2200 KV cap) and a big-only prompt (2048 tok, needs 2048+512+64=2624 > 2200).
+    p0 = list(range(1024))
+    ep0, _ = await router.acquire(p0, block_hashes(p0))
+    assert ep0 is big and big.in_flight_prefill_reqs == 1
+    p_shared = list(range(4000, 4512))
+    p_big_only = list(range(8000, 10048))
+    t_shared = asyncio.create_task(router.acquire(p_shared, block_hashes(p_shared)))
+    t_big = asyncio.create_task(router.acquire(p_big_only, block_hashes(p_big_only)))
+    await asyncio.sleep(0.01)
+    # big must pack the big-only prompt while leaving the shared prompt queued for small.
+    assert t_big.done() and not t_shared.done()
+    ep_big, _ = t_big.result()
+    assert ep_big is big and big.in_flight_prefill_reqs == 2
+    t_shared.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_shared
 
     # Aged active decode conversations (high in_flight_reqs, decayed sticky_agents) still deflect new cold arrivals.
     g1 = ReplicaEndpoint('gpu-1', BigClient())

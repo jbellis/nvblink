@@ -594,11 +594,10 @@ class ReplicaRouter:
                 {ei for ei, _ in self._eligible_for_item(it, connected)}
                 for it in self._cold_queue
             ]
-            eligible_replicas = set().union(*eligible_by_item)
 
             # 1. Fast replicas pull LARGEST cold prompts (LPT) when idle, or pack at most one
-            #    second short prompt (<4K in-flight prefill) when not ahead of an eligible fast
-            #    peer in capacity-normalized resident agent count.
+            #    second short prompt (<4K in-flight prefill) when not ahead of a fast peer
+            #    eligible for that prompt in capacity-normalized resident agent count.
             fast_max_prior = max((max(0.05, r.prior_prefill_weight) for _, r in fast), default=1.0)
             norm_sa = {
                 i: max(self._decayed_sticky_agents(r, now), float(r.in_flight_reqs))
@@ -607,22 +606,14 @@ class ReplicaRouter:
             }
             fast_avail = {
                 i for i, r in fast
-                if i in eligible_replicas
-                and r.in_flight_reqs < max(1, int((r.client.ready or {}).get('max_batch') or 24))
+                if r.in_flight_reqs < max(1, int((r.client.ready or {}).get('max_batch') or 24))
             }
             fast_ready = []
             for i, r in fast:
                 if i not in fast_avail:
                     continue
                 inflight_tok = max(0.0, r.in_flight_prefill_tokens) if r.in_flight_prefill_reqs > 0 else 0.0
-                min_peer_sa = min((norm_sa[oi] for oi in fast_avail if oi != i), default=float('inf'))
-                can_idle = r.in_flight_prefill_reqs == 0
-                can_pack = (
-                    r.in_flight_prefill_reqs < 2
-                    and inflight_tok < 4096.0
-                    and norm_sa[i] <= min_peer_sa + 0.5
-                )
-                if can_idle or can_pack:
+                if r.in_flight_prefill_reqs == 0 or (r.in_flight_prefill_reqs < 2 and inflight_tok < 4096.0):
                     fast_ready.append((i, r, inflight_tok))
             fast_ready.sort(key=lambda item: (
                 item[2] / prefill_rates[item[0]],
@@ -632,7 +623,15 @@ class ReplicaRouter:
                 item[0],
             ))
             for i, r, _ in fast_ready:
-                cands = [idx for idx, elig in enumerate(eligible_by_item) if i in elig]
+                cands = []
+                for idx, elig in enumerate(eligible_by_item):
+                    if i not in elig:
+                        continue
+                    if r.in_flight_prefill_reqs > 0:
+                        min_peer_sa = min((norm_sa[oi] for oi in elig & fast_avail if oi != i), default=float('inf'))
+                        if norm_sa[i] > min_peer_sa + 0.5:
+                            continue
+                    cands.append(idx)
                 if not cands:
                     continue
                 max_len = max(len(self._cold_queue[idx].tokens) for idx in cands)
