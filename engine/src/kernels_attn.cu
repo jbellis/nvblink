@@ -1,4 +1,5 @@
 #include "kernels_attn.cuh"
+#include "kernels_attn_int8.cuh"
 #include "fp4_fp8_ptx.cuh"
 
 #include <cmath>
@@ -1572,6 +1573,11 @@ void launch_qk_norm_rope_kv_store(
     cudaStream_t stream,
     TreeVerifySpec tree) {
     if (T <= 0) return;
+    if (cache.kv_mode == KV_INT4_INT8) {
+        launch_qk_norm_rope_kv_store_int8(qkvg, reinterpret_cast<uint8_t*>(q), slots, positions, T, q_heads, kv_heads,
+                                          layer, sliding, theta, eps, q_scale, cache, chunk, stream, tree);
+        return;
+    }
     if (cache.fp8_kv) {
         if (T >= 110 && q_heads >= 8) {
             qk_norm_rope_kv_store_fp8_tok_kernel<<<T, 256, 0, stream>>>(
@@ -1677,6 +1683,10 @@ void launch_attention_impl(const __half* q, bf16* out, const int32_t* slots, con
 }
 } // namespace
 
+void launch_attn_merge(const float* scratch, bf16* out, int T, int q_heads, int splits, cudaStream_t stream) {
+    attn_merge_kernel<<<dim3(T, q_heads), 32, 0, stream>>>(scratch, out, q_heads, splits);
+}
+
 void launch_attention_gqa16(
     const __half* q,
     bf16* out,
@@ -1696,6 +1706,13 @@ void launch_attention_gqa16(
     const GlobalAttnTask* prop_tasks, int num_prop_tasks,
     const GlobalAttnMergeItem* prop_merge, int num_prop_merge) {
     if (T <= 0 || q_heads <= 0 || num_splits <= 0) return;
+    if (cache.kv_mode == KV_INT4_INT8) {
+        if (prop_tasks || prop_merge) throw std::logic_error("proportional global splits unsupported for INT8 KV");
+        launch_attention_int8_kernel(reinterpret_cast<const uint8_t*>(q), out, slots, positions, T, q_heads, layer,
+                                     sliding, cache, chunk, num_splits, scratch, stream, group_bq, tree, groups, num_groups);
+        if (num_splits > 1) attn_merge_kernel<<<dim3(T, q_heads), 32, 0, stream>>>(scratch, out, q_heads, num_splits);
+        return;
+    }
     if (tree.enabled) {
         launch_attention_impl<true>(q, out, slots, positions, T, q_heads, layer, sliding, cache, chunk,
                                     num_splits, scratch, stream, group_bq, tree, groups, num_groups,
@@ -1711,6 +1728,10 @@ void launch_commit_tree_kv(const void* tree_k, const void* tree_v, int max_tree_
                            const TreeCommitItem* d_items, int num_items, AttentionCache cache,
                            cudaStream_t stream) {
     if (num_items <= 0) return;
+    if (cache.kv_mode == KV_INT4_INT8) {
+        launch_commit_tree_kv_int8(tree_k, tree_v, max_tree_T, d_items, num_items, cache, stream);
+        return;
+    }
     commit_tree_kv_kernel<<<num_items * kNumLayers, 128, 0, stream>>>(
         tree_k, tree_v, max_tree_T, d_items, cache);
 }

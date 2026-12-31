@@ -98,8 +98,8 @@ struct D2hPool : std::enable_shared_from_this<D2hPool> {
 struct Transfers {
     GlimmerEngine& engine;
     int tp;
-    bool fp8;
-    size_t bb, tb_target, tb_draft, tb;
+    bool fp8, i8;
+    size_t bb, slot_bytes, tb_target, tb_draft, tb;
     std::vector<__half*> stage;
     bool async_disabled=std::getenv("NVBLINK_DISABLE_ASYNC_KV")&&std::string(std::getenv("NVBLINK_DISABLE_ASYNC_KV"))=="1";
     struct Rank {
@@ -115,7 +115,7 @@ struct Transfers {
     std::shared_ptr<D2hPool> pool=std::make_shared<D2hPool>();
     std::mutex mu;
     std::unordered_map<const void*,std::shared_ptr<D2hEvent>> pending_d2h;
-    Transfers(GlimmerEngine& e) : engine(e), tp(e.tp_size()), fp8(e.use_fp8_kv()), bb(e.global_block_bytes_active()), tb_target(fp8 ? e.local_slot_bytes_active() : local_tail_elements(kSlidingWindow,e.worker(0).shard.local_kv_heads)*sizeof(__half)), tb_draft(e.has_dflash2()?e.worker(0).dflash->ring_slot_bytes():0), tb(tb_target+tb_draft), stage(tp,nullptr), ranks(tp) {
+    Transfers(GlimmerEngine& e) : engine(e), tp(e.tp_size()), fp8(e.use_fp8_kv()), i8(e.use_int8_kv()), bb(e.global_block_bytes_active()), slot_bytes(e.local_slot_bytes_active()), tb_target(e.local_tail_bytes_active(kSlidingWindow)), tb_draft(e.has_dflash2()?e.worker(0).dflash->ring_slot_bytes():0), tb(tb_target+tb_draft), stage(tp,nullptr), ranks(tp) {
         CUDA_CHECK(cudaSetDevice(e.worker(0).device_id));
         size_t avail,total;
         CUDA_CHECK(cudaMemGetInfo(&avail,&total));
@@ -124,8 +124,10 @@ struct Transfers {
         try {
             for (int r=0;r<tp;++r) {
                 auto& w=engine.worker(r);
-                const size_t rank_bb = fp8 ? global_block_bytes_fp8(w.shard.local_kv_heads) : global_block_bytes(w.shard.local_kv_heads);
-                const size_t rank_tb = fp8 ? local_slot_bytes_fp8(w.shard.local_kv_heads) : local_tail_elements(kSlidingWindow,w.shard.local_kv_heads)*sizeof(__half);
+                const int rh=w.shard.local_kv_heads;
+                const size_t rank_bb = i8 ? global_block_bytes_int8(rh) : fp8 ? global_block_bytes_fp8(rh) : global_block_bytes(rh);
+                const size_t rank_tb = i8 ? local_tail_bytes_int8(kSlidingWindow,rh) : fp8 ? local_slot_bytes_fp8(rh) : local_tail_elements(kSlidingWindow,rh)*sizeof(__half);
+                if (w.kv_mode!=e.kv_mode()) throw std::runtime_error("mixed KV modes across ranks are not supported");
                 if (rank_bb!=bb || rank_tb!=tb_target || (engine.has_dflash2() && w.dflash->ring_slot_bytes()!=tb_draft))
                     throw std::runtime_error("unequal KV shards are not supported");
                 CUDA_CHECK(cudaSetDevice(w.device_id));
@@ -246,7 +248,11 @@ struct Transfers {
     void copy_partial(int r,int d,int s,const void* host,int n,cudaStream_t stream) {
             auto& w=engine.worker(r);
             const char* src=host?static_cast<const char*>(host)+r*bb:static_cast<const char*>(block(r,s)); char* dst=static_cast<char*>(block(r,d));
-            if(fp8) {
+            if(i8) {
+                // 26 (layer, K/V) planes of 32 records; copy the first n tokens of each plane. Never the first n/32 of the block.
+                const KvPartialCopy c=global_partial_copy_int8(n,w.shard.local_kv_heads);
+                if(c.width) CUDA_CHECK(cudaMemcpy2DAsync(dst,c.pitch,src,c.pitch,c.width,size_t(c.height),host?cudaMemcpyHostToDevice:cudaMemcpyDeviceToDevice,stream));
+            } else if(fp8) {
                 CUDA_CHECK(cudaMemcpyAsync(dst,src,bb,host?cudaMemcpyHostToDevice:cudaMemcpyDeviceToDevice,stream));
             } else {
                 size_t row=size_t(w.shard.local_kv_heads)*kHeadDim*sizeof(__half), plane=kGlobalBlockTokens*row;
@@ -267,7 +273,11 @@ struct Transfers {
             auto kind=async_disabled?cudaMemcpyDeviceToHost:cudaMemcpyDeviceToDevice;
             if(a.tail_stage_busy[i]) CUDA_CHECK(cudaStreamWaitEvent(w.stream,a.tail_stage_free[i]));
             char* buf=async_disabled?dst:a.tail_stage[i];
-            if(fp8) CUDA_CHECK(cudaMemcpyAsync(buf,reinterpret_cast<char*>(w.d_local_ring)+slot*tb_target,tb_target,kind,w.stream));
+            if(i8) {
+                auto* tmp=async_disabled?reinterpret_cast<uint8_t*>(stage[r]):reinterpret_cast<uint8_t*>(buf);
+                launch_copy_ring_tail_int8(reinterpret_cast<uint8_t*>(w.d_local_ring),tmp,slot,len,w.shard.local_kv_heads,false,w.stream);
+                if(async_disabled) CUDA_CHECK(cudaMemcpyAsync(dst,tmp,local_tail_bytes_int8(len,w.shard.local_kv_heads),kind,w.stream));
+            } else if(fp8) CUDA_CHECK(cudaMemcpyAsync(buf,reinterpret_cast<char*>(w.d_local_ring)+size_t(slot)*slot_bytes,slot_bytes,kind,w.stream));
             else {
                 auto* tmp=async_disabled?stage[r]:reinterpret_cast<__half*>(buf);
                 launch_copy_ring_tail_f16(w.d_local_ring,tmp,slot,len,kNumLocalLayers,kLocalRingStride,kSlidingWindow,w.shard.local_kv_heads,false,w.stream);
@@ -288,7 +298,10 @@ struct Transfers {
     void copy_tail(int r,int slot,const void* host,int len,cudaStream_t stream) {
         auto& w=engine.worker(r);
         auto* src=static_cast<const char*>(host)+r*tb;
-        if(fp8) CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<char*>(w.d_local_ring)+slot*tb_target,src,tb_target,cudaMemcpyHostToDevice,stream));
+        if(i8) {
+            CUDA_CHECK(cudaMemcpyAsync(stage[r],src,local_tail_bytes_int8(len,w.shard.local_kv_heads),cudaMemcpyHostToDevice,stream));
+            launch_copy_ring_tail_int8(reinterpret_cast<uint8_t*>(w.d_local_ring),reinterpret_cast<uint8_t*>(stage[r]),slot,len,w.shard.local_kv_heads,true,stream);
+        } else if(fp8) CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<char*>(w.d_local_ring)+size_t(slot)*slot_bytes,src,slot_bytes,cudaMemcpyHostToDevice,stream));
         else {
             size_t n=local_tail_elements(len,w.shard.local_kv_heads)*sizeof(__half);
             CUDA_CHECK(cudaMemcpyAsync(stage[r],src,n,cudaMemcpyHostToDevice,stream));
@@ -344,7 +357,7 @@ struct Transfers {
         }
     }
     void tail_d2d(int d,int s) { if(d==s)return;for(int r=0;r<tp;++r) { auto& w=engine.worker(r); CUDA_CHECK(cudaSetDevice(w.device_id));
-        size_t n=tb_target;CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<char*>(w.d_local_ring)+size_t(d)*n,reinterpret_cast<char*>(w.d_local_ring)+size_t(s)*n,n,cudaMemcpyDeviceToDevice,w.stream));
+        size_t n=slot_bytes;CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<char*>(w.d_local_ring)+size_t(d)*n,reinterpret_cast<char*>(w.d_local_ring)+size_t(s)*n,n,cudaMemcpyDeviceToDevice,w.stream));
         if(tb_draft){n=w.dflash->ring_slot_bytes();auto* ring=reinterpret_cast<char*>(w.dflash->ring_ptr());CUDA_CHECK(cudaMemcpyAsync(ring+size_t(d)*n,ring+size_t(s)*n,n,cudaMemcpyDeviceToDevice,w.stream));}
     } sync(); }
 

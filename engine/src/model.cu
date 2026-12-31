@@ -1,3 +1,4 @@
+#include "kernels_attn_int8.cuh"
 #include "kernels_int4.cuh"
 #include "model.hpp"
 
@@ -88,12 +89,14 @@ void GlimmerWorker::init(
     int forced_global_blocks,
     float gpu_mem_util,
     float gpu_reserve_gb,
-    bool enable_fp8_kv,
+    int kv_mode_sel,
     bool enable_cuda_graphs,
     bool verbose,
     bool enable_dflash_fp8_kv,
     const HostEmbedTable* host_embed) {
-    use_fp8_kv = enable_fp8_kv;
+    kv_mode = kv_mode_sel;
+    use_fp8_kv = kv_mode == KV_FP8;
+    use_int8_kv = kv_mode == KV_INT4_INT8;
     cfg = config;
     shard = rank_shard;
     device_id = dev;
@@ -127,6 +130,13 @@ void GlimmerWorker::init(
     max_capture_T = (has_draft && !small_gpu) ? max_T : std::min(max_T, kSlidingWindow);
     dequant_scratch_elems = small_gpu ? (32ULL * 1024 * 1024) : (64ULL * 1024 * 1024); // 64 MB or 128 MB BF16
     attn_scratch_elems = 16ULL * 1024 * 1024; // 64 MB FP32
+    if (use_int8_kv) {
+        // Staged INT8 prefill needs the 32K staged tile area plus FP32 split state for a full chunk of rows;
+        // a TP=1 replica (2 KV heads, 32 Q heads) would otherwise silently fall back to unstaged attention.
+        const size_t need_bytes = staged_int8_stage_bytes(shard.local_kv_heads) +
+                                  size_t(max_T) * shard.local_q_heads * 132 * sizeof(float);
+        attn_scratch_elems = std::max<size_t>(attn_scratch_elems, (need_bytes + sizeof(float) - 1) / sizeof(float));
+    }
 
     const int H = cfg.hidden_size;
     const int qd = shard.local_q_dim();
@@ -134,7 +144,8 @@ void GlimmerWorker::init(
     const int inter = shard.local_inter;
 
     const size_t chunk_v_blks = (size_t(max_T) + 15) / 16 + 1 + kMaxChunkSegs * 2;
-    const size_t chunk_v_bytes = use_fp8_kv ? chunk_v_blks * shard.local_kv_heads * 2048 : size_t(max_T) * kd * sizeof(__half);
+    const size_t chunk_v_bytes = use_int8_kv ? kv_i8_plane_bytes(size_t(max_T), size_t(shard.local_kv_heads))
+                               : use_fp8_kv ? chunk_v_blks * shard.local_kv_heads * 2048 : size_t(max_T) * kd * sizeof(__half);
     size_t scratch_bytes = 0;
     scratch_bytes += align_up(size_t(max_T) * 4 * sizeof(int32_t));
     scratch_bytes += align_up(size_t(max_logits) * sizeof(int32_t)) * 3;
@@ -161,7 +172,10 @@ void GlimmerWorker::init(
     scratch_bytes += align_up(attn_scratch_elems * sizeof(float));
     scratch_bytes += align_up(size_t(max_capture_T) * kDFlashNumCaptureLayers * H * sizeof(bf16));
     scratch_bytes += align_up(size_t(max_capture_T) * sizeof(int32_t));
-    const size_t tree_plane_bytes = size_t(kNumLayers) * max_tree_T * shard.local_kv_heads * kHeadDim * (use_fp8_kv ? 1 : 2);
+    const size_t tree_plane_bytes = use_int8_kv ? tree_plane_bytes_int8(max_tree_T, shard.local_kv_heads)
+                                  : size_t(kNumLayers) * max_tree_T * shard.local_kv_heads * kHeadDim * (use_fp8_kv ? 1 : 2);
+    if (use_int8_kv && (max_tree_T % 4 != 0 || kv_i8_plane_bytes(size_t(max_T), size_t(qd / kHeadDim)) > size_t(max_T) * qd * sizeof(__half)))
+        throw std::logic_error("INT8 KV layout alignment/capacity");
     scratch_bytes += align_up(tree_plane_bytes) * 2;
     scratch_bytes += align_up(size_t(max_tree_T) * sizeof(int32_t)) * 3;
     scratch_bytes += align_up(size_t(max_tree_T) * sizeof(uint16_t));
@@ -181,7 +195,8 @@ void GlimmerWorker::init(
     d_q = scratch_arena.alloc<__half>(size_t(max_T) * qd);
     d_chunk_k = scratch_arena.alloc<__half>(size_t(max_T) * kd);
     d_chunk_v = scratch_arena.alloc<__half>((chunk_v_bytes + sizeof(__half) - 1) / sizeof(__half));
-    if (use_fp8_kv) CUDA_CHECK(cudaMemset(d_chunk_v, 0, chunk_v_bytes));
+    if (use_fp8_kv || use_int8_kv) CUDA_CHECK(cudaMemset(d_chunk_v, 0, chunk_v_bytes));
+    if (use_int8_kv) CUDA_CHECK(cudaMemset(d_chunk_k, 0, kv_i8_plane_bytes(size_t(max_T), size_t(shard.local_kv_heads))));
     d_attn_groups = scratch_arena.alloc<AttnGroup>(max_T);
     d_global_attn_groups = scratch_arena.alloc<AttnGroup>(max_T);
     d_global_prop_tasks = scratch_arena.alloc<GlobalAttnTask>(max_prop_tasks);
@@ -219,8 +234,9 @@ void GlimmerWorker::init(
     d_tree_commits = scratch_arena.alloc<TreeCommitItem>(max_tree_T);
 
     // Local SWA ring buffer
-    const size_t local_ring_bytes = size_t(max_batch) * (use_fp8_kv ? local_slot_bytes_fp8(shard.local_kv_heads)
-                                                                    : local_slot_bytes(shard.local_kv_heads));
+    const size_t local_ring_bytes = size_t(max_batch) * (use_int8_kv ? local_slot_bytes_int8(shard.local_kv_heads)
+                                                         : use_fp8_kv ? local_slot_bytes_fp8(shard.local_kv_heads)
+                                                                      : local_slot_bytes(shard.local_kv_heads));
     CUDA_CHECK(cudaMalloc(&d_local_ring, local_ring_bytes));
     CUDA_CHECK(cudaMemset(d_local_ring, 0, local_ring_bytes));
 
@@ -251,7 +267,8 @@ void GlimmerWorker::init(
 
     // Size global paged KV pool from remaining free VRAM
     CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
-    const size_t block_bytes = use_fp8_kv ? global_block_bytes_fp8(shard.local_kv_heads)
+    const size_t block_bytes = use_int8_kv ? global_block_bytes_int8(shard.local_kv_heads)
+                             : use_fp8_kv ? global_block_bytes_fp8(shard.local_kv_heads)
                                           : global_block_bytes(shard.local_kv_heads);
     if (forced_global_blocks > 0) {
         num_global_blocks = forced_global_blocks;
@@ -268,12 +285,12 @@ void GlimmerWorker::init(
     }
     const size_t global_pool_bytes = size_t(num_global_blocks) * block_bytes;
     CUDA_CHECK(cudaMalloc(&d_global_pool, global_pool_bytes));
-    if (use_fp8_kv) CUDA_CHECK(cudaMemset(d_global_pool, 0, global_pool_bytes));
+    if (use_fp8_kv || use_int8_kv) CUDA_CHECK(cudaMemset(d_global_pool, 0, global_pool_bytes));
 
     if (verbose) {
         std::fprintf(stderr,
                      "[nvblink] GPU %d (%s, SM %d.%d, %d SMs) rank %d/%d | inter=[%d..%d) vocab=[%d..%d) | "
-                     "weights=%.2f GB, local_ring=%.1f MB, global_kv=%d blocks (%.2f GB = %lld toks), kv=%s\n",
+                     "weights=%.2f GB, local_ring=%.1f MB, global_kv=%d blocks (%.2f GB = %lld toks, free_before_pool=%.2f GB), kv=%s\n",
                      dev, prop.name, cc_major, cc_minor, sm_count, shard.rank, shard.tp_size,
                      shard.inter_start, shard.inter_start + shard.local_inter,
                      shard.vocab_start, shard.vocab_start + shard.local_vocab,
@@ -282,7 +299,8 @@ void GlimmerWorker::init(
                      num_global_blocks,
                      double(global_pool_bytes) / 1e9,
                      static_cast<long long>(num_global_blocks) * kGlobalBlockTokens,
-                     use_fp8_kv ? "FP8" : "FP16");
+                     double(free_mem) / 1e9,
+                     use_int8_kv ? "INT4/INT8" : (use_fp8_kv ? "FP8" : "FP16"));
     }
 }
 
@@ -340,6 +358,14 @@ int GlimmerWorker::choose_attn_splits(int T, int max_kv_len, bool sliding, int g
     const int max_by_len = std::max(1, eff_kv / 64);
     const int max_by_scratch = static_cast<int>(attn_scratch_elems / (size_t(T) * shard.local_q_heads * 132));
     const int limit = std::max(1, std::min({max_by_len, max_by_scratch, 64}));
+    if (use_int8_kv && group_bq >= 4 && T <= 128) {
+        // The paired kernel occupies a full SM. Four-warp CTAs can coexist
+        // on the same SM, so aim for three CTAs per SM on long prefixes.
+        int waves = group_bq == 4 && long_global ? 3 : 1;
+        if (sliding && group_bq == 4 && T >= sm_count) waves = 2;
+        const int target = group_bq == 16 && !long_global ? sm_count / 2 : sm_count * waves;
+        return std::clamp(target / base_ctas, 1, limit);
+    }
     if (long_global) {
         constexpr int buckets[] = {1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64};
         int result = 1;
@@ -552,6 +578,11 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
         groups_ptr = d_attn_groups;
         attn_bq = 8;
     }
+    // Pair two queries per warp only when all 16 rows share a prefix.
+    // Sliding verify uses smaller CTAs to keep more prefix tiles in flight.
+    const bool int8_verify = use_int8_kv && !req.num_chunks && !req.use_sliding_chunk && T <= 128;
+    const int global_bq = int8_verify && can_group_bq(16) ? 16 : attn_bq;
+    if (int8_verify && attn_bq == 8 && T < 128) attn_bq = 4;
     const AttnGroup* global_groups_ptr = groups_ptr;
     int num_global_groups = num_attn_groups;
     if (groups_ptr) {
@@ -567,10 +598,10 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
             CUDA_CHECK(cudaMemcpyAsync(d_global_attn_groups, h_pinned_global_attn_groups, size_t(num_attn_groups) * sizeof(AttnGroup), cudaMemcpyHostToDevice, stream));
             global_groups_ptr = d_global_attn_groups;
         }
-    } else if (!req.use_sliding_chunk && T > attn_bq) {
+    } else if (!req.use_sliding_chunk && T > global_bq) {
         num_global_groups = 0;
-        for (int f = 0; f < T; f += attn_bq)
-            h_pinned_global_attn_groups[num_global_groups++] = {f, std::min(attn_bq, T - f)};
+        for (int f = 0; f < T; f += global_bq)
+            h_pinned_global_attn_groups[num_global_groups++] = {f, std::min(global_bq, T - f)};
         if (req.is_tree) {
             std::stable_sort(h_pinned_global_attn_groups, h_pinned_global_attn_groups + num_global_groups,
                 [&](const AttnGroup& a, const AttnGroup& b) { return req.tree_prefix_len[a.row0] > req.tree_prefix_len[b.row0]; });
@@ -599,7 +630,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     // the verify rows get their own bq / splits.
     const int max_kv_len = tree_main ? max_tree_prefix + 16 : max_pos + 1;
     const int splits_sliding = choose_attn_splits(T_pre, max_kv_len, true, attn_bq);
-    const int splits_global = choose_attn_splits(T_pre, max_kv_len, false, attn_bq);
+    const int splits_global = choose_attn_splits(T_pre, max_kv_len, false, global_bq);
     const int splits_dec_sliding = is_mixed ? choose_attn_splits(T_dec, max_tree_prefix + 16, true, attn_bq_dec) : 1;
     const int splits_dec_global = is_mixed ? choose_attn_splits(T_dec, max_tree_prefix + 16, false, attn_bq_dec) : 1;
 
@@ -610,6 +641,9 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     cache.max_blocks_per_slot = max_blocks_per_slot;
     cache.local_kv_heads = kv_heads;
     cache.fp8_kv = use_fp8_kv;
+    cache.kv_mode = kv_mode;
+    cache.q_rows_cap = max_T;
+    cache.chunk_rows_cap = max_T;
 
     SlidingChunkBuffer chunk{};
     if (req.num_chunks) {
@@ -712,7 +746,7 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     bool use_prop_global = false;
     int prop_task_grid_x = 0;
     int num_prop_merge = 0;
-    if (!prop_splits_disabled && num_global_groups >= 2 && global_groups_ptr != nullptr && (graph_eligible || max_kv_len >= 128)) {
+    if (!prop_splits_disabled && !use_int8_kv && num_global_groups >= 2 && global_groups_ptr != nullptr && (graph_eligible || max_kv_len >= 128)) {
         const int tile_k = use_fp8_kv ? 64 : 32;
         const int ng = num_global_groups;
         std::vector<int> group_tiles(ng);
@@ -960,7 +994,9 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                     last_tree.tree_layer = i;
                     const size_t qrow = size_t(q_heads) * kHeadDim;
                     const bf16* qkvg_dec = d_qkvg + size_t(pre_logits) * (2 * qd + 2 * kd);
-                    __half* q_dec = use_fp8_kv ? reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(d_q) + size_t(pre_logits) * qrow)
+                    // INT8 Q is planar: reuse d_q at offset 0 (prefill-logit attention above already consumed rows [0, pre_logits)).
+                    __half* q_dec = use_int8_kv ? d_q
+                                  : use_fp8_kv ? reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(d_q) + size_t(pre_logits) * qrow)
                                                : d_q + size_t(pre_logits) * qrow;
                     bf16* attn_out_dec = d_attn_out + size_t(pre_logits) * qrow;
                     launch_qk_norm_rope_kv_store(
@@ -1016,19 +1052,37 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 break;
             }
 
-            launch_attention_gqa16(
-                d_q, d_attn_out, d_slots, d_positions, T_pre, q_heads, kv_layer,
-                sliding, cache, layer_chunk,
-                sliding ? splits_sliding : (use_prop_global ? 1 : splits_global),
-                d_attn_scratch, stream, attn_bq, pre_tree,
-                sliding ? groups_ptr : global_groups_ptr,
-                sliding ? num_attn_groups : num_global_groups,
-                (!sliding && use_prop_global) ? d_global_prop_tasks : nullptr,
-                (!sliding && use_prop_global) ? prop_task_grid_x : 0,
-                (!sliding && use_prop_global) ? d_global_prop_merge : nullptr,
-                (!sliding && use_prop_global) ? num_prop_merge : 0);
+            // Staged Forge-style INT8 prefill attention (non-tree, non-mixed packed chunks only).
+            const bool staged = use_int8_kv && !req.is_tree && !is_mixed && chunk.k &&
+                  launch_staged_int8(reinterpret_cast<const uint8_t*>(d_q), d_attn_out, d_slots, d_positions,
+                                     T_pre, q_heads, kv_layer, sliding, cache, chunk, d_attn_scratch,
+                                     attn_scratch_elems * sizeof(float), sm_count, stream);
+            if (!staged) {
+                launch_attention_gqa16(
+                    d_q, d_attn_out, d_slots, d_positions, T_pre, q_heads, kv_layer,
+                    sliding, cache, layer_chunk,
+                    sliding ? splits_sliding : (use_prop_global ? 1 : splits_global),
+                    d_attn_scratch, stream, sliding ? attn_bq : global_bq, pre_tree,
+                    sliding ? groups_ptr : global_groups_ptr,
+                    sliding ? num_attn_groups : num_global_groups,
+                    (!sliding && use_prop_global) ? d_global_prop_tasks : nullptr,
+                    (!sliding && use_prop_global) ? prop_task_grid_x : 0,
+                    (!sliding && use_prop_global) ? d_global_prop_merge : nullptr,
+                    (!sliding && use_prop_global) ? num_prop_merge : 0);
+            }
 
-            if (sliding && layer_chunk.k != nullptr) {
+            if (sliding && layer_chunk.k != nullptr && use_int8_kv) {
+                if (layer_chunk.num_segs) {
+                    for (int s = 0; s < layer_chunk.num_segs; ++s) {
+                        const auto& c = layer_chunk.segs[s];
+                        launch_commit_sliding_chunk_int8(reinterpret_cast<const uint8_t*>(layer_chunk.k), reinterpret_cast<const uint8_t*>(layer_chunk.v),
+                            max_T, c.row0, reinterpret_cast<uint8_t*>(d_local_ring), req.chunks[s].slot, kv_layer, kv_heads, c.start_pos, c.len, stream);
+                    }
+                } else {
+                    launch_commit_sliding_chunk_int8(reinterpret_cast<const uint8_t*>(layer_chunk.k), reinterpret_cast<const uint8_t*>(layer_chunk.v),
+                        max_T, 0, reinterpret_cast<uint8_t*>(d_local_ring), req.chunk_slot, kv_layer, kv_heads, req.chunk_start_pos, T, stream);
+                }
+            } else if (sliding && layer_chunk.k != nullptr) {
                 if (layer_chunk.num_segs) {
                     for (int s = 0; s < layer_chunk.num_segs; ++s) {
                         const auto& c = layer_chunk.segs[s];
@@ -1047,7 +1101,10 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
                 // Verify tree rows [T_pre, T): tree-local metadata, K/V into tree scratch, own bq/splits.
                 const size_t qrow = size_t(q_heads) * kHeadDim;
                 const bf16* qkvg_dec = d_qkvg + size_t(T_pre) * (2 * qd + 2 * kd);
-                __half* q_dec = use_fp8_kv ? reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(d_q) + size_t(T_pre) * qrow)
+                // INT8 Q is planar with a fixed row capacity: a row offset would also shift the scale plane.
+                // Prefill attention over rows [0, T_pre) was issued earlier on this stream, so rows [0, T_dec) are free.
+                __half* q_dec = use_int8_kv ? d_q
+                              : use_fp8_kv ? reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(d_q) + size_t(T_pre) * qrow)
                                            : d_q + size_t(T_pre) * qrow;
                 bf16* attn_out_dec = d_attn_out + size_t(T_pre) * qrow;
                 launch_qk_norm_rope_kv_store(
@@ -1283,7 +1340,8 @@ void GlimmerWorker::run_forward(const ForwardRequest& req, DualGpuComm* comm, Fo
     if (graph_eligible) {
         DecodeGraphKey key{T, num_logits, splits_sliding, use_prop_global ? 0 : splits_global,
                            use_prop_global ? prop_task_grid_x : 0, attn_bq, sample_mode,
-                           custom_logit_idx, req.capture_dflash_feats, req.is_tree};
+                           custom_logit_idx, req.capture_dflash_feats, req.is_tree,
+                           kv_mode, global_bq, num_global_groups};
         auto& entry = decode_graphs[key];
         ++entry.hits;
         if (entry.exec != nullptr) {
@@ -1395,6 +1453,9 @@ void GlimmerWorker::commit_tree_kv(const std::vector<TreeCommitItem>& items) {
     cache.max_blocks_per_slot = max_blocks_per_slot;
     cache.local_kv_heads = shard.local_kv_heads;
     cache.fp8_kv = use_fp8_kv;
+    cache.kv_mode = kv_mode;
+    cache.q_rows_cap = max_T;
+    cache.chunk_rows_cap = max_T;
     launch_commit_tree_kv(d_tree_k, d_tree_v, max_tree_T, d_tree_commits, int(items.size()), cache, stream);
     CUDA_CHECK_LAUNCH();
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1417,15 +1478,25 @@ void GlimmerEngine::init(const EngineOptions& opts) {
     // Bind this startup thread to a replica device before any CUDA call so helpers that query
     // or restore the current device never initialize an unselected GPU (such as ordinal 0).
     CUDA_CHECK(cudaSetDevice(opts_.devices.front()));
-    bool enable_fp8_kv = std::getenv("NVBLINK_DISABLE_FP8_KV") == nullptr;
-    bool enable_dflash_fp8_kv = enable_fp8_kv;
+    // KV mode, selected once per replica from the device capabilities:
+    //   every device is cc 8.6 / 8.7 / 8.9 -> INT4/INT8 unless NVBLINK_DISABLE_INT8_KV=1
+    //   otherwise (and with INT8 disabled)  -> legacy selection: FP8 if all >= sm_89 and not disabled, else FP16
+    // Any device with major >= 9 (incl. all Blackwell sm_120a paths) keeps exactly the legacy selection.
+    const bool int8_disabled = [] { const char* v = std::getenv("NVBLINK_DISABLE_INT8_KV"); return v && std::strcmp(v, "1") == 0; }();
+    bool fp8_ok = std::getenv("NVBLINK_DISABLE_FP8_KV") == nullptr;
+    bool enable_dflash_fp8_kv = fp8_ok;
+    bool all_ge_89 = true, all_int8_cc = true;
     for (int dev : opts_.devices) {
         int major = 0, minor = 0;
         CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
         CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-        enable_fp8_kv = enable_fp8_kv && (major > 8 || (major == 8 && minor >= 9));
+        all_ge_89 = all_ge_89 && (major > 8 || (major == 8 && minor >= 9));
+        all_int8_cc = all_int8_cc && major == 8 && minor >= 6;   // sm_86 / sm_87 / sm_89 only
         enable_dflash_fp8_kv = enable_dflash_fp8_kv && (major >= 12);
     }
+    int kv_mode_sel = KV_FP16;
+    if (all_int8_cc && !int8_disabled) kv_mode_sel = KV_INT4_INT8;
+    else if (fp8_ok && all_ge_89) kv_mode_sel = KV_FP8;
 
     // Determine TP=2 rank0 split fraction (heterogeneous bandwidth-weighted when auto!)
     float rank0_frac = 0.5f;
@@ -1475,7 +1546,7 @@ void GlimmerEngine::init(const EngineOptions& opts) {
     if (tp_size_ == 1) {
         RankShard s = make_rank_shard(cfg_, 1, 0, 1.0f);
         workers_[0]->init(cfg_, s, opts_.model_dir, opts_.draft_model_dir, opts_.devices[0], opts_.max_batch, max_context_,
-                          opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, enable_dflash_fp8_kv, host_embed_.get());
+                          opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, kv_mode_sel, opts_.use_cuda_graphs, opts_.verbose, enable_dflash_fp8_kv, host_embed_.get());
         num_global_blocks_ = workers_[0]->num_global_blocks;
     } else {
         // Probe uniform global block count across both TP2 ranks (min of both cards' capacity)
@@ -1486,13 +1557,13 @@ void GlimmerEngine::init(const EngineOptions& opts) {
         std::thread t0([&] {
             try {
                 workers_[0]->init(cfg_, s0, opts_.model_dir, opts_.draft_model_dir, opts_.devices[0], opts_.max_batch, max_context_,
-                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, enable_dflash_fp8_kv, host_embed_.get());
+                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, kv_mode_sel, opts_.use_cuda_graphs, opts_.verbose, enable_dflash_fp8_kv, host_embed_.get());
             } catch (...) { e0 = std::current_exception(); }
         });
         std::thread t1([&] {
             try {
                 workers_[1]->init(cfg_, s1, opts_.model_dir, opts_.draft_model_dir, opts_.devices[1], opts_.max_batch, max_context_,
-                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, enable_fp8_kv, opts_.use_cuda_graphs, opts_.verbose, enable_dflash_fp8_kv, host_embed_.get());
+                                  opts_.prefill_chunk, 0, opts_.gpu_mem_util, opts_.gpu_reserve_gb, kv_mode_sel, opts_.use_cuda_graphs, opts_.verbose, enable_dflash_fp8_kv, host_embed_.get());
             } catch (...) { e1 = std::current_exception(); }
         });
         t0.join();
@@ -1669,13 +1740,18 @@ ForwardResult GlimmerEngine::forward_sample(const ForwardRequest& req, const std
 
 bool GlimmerEngine::all_sm120() const { for(const auto& w:workers_)if(w->cc_major<12)return false;return !workers_.empty(); }
 bool GlimmerEngine::use_fp8_kv() const { return !workers_.empty() && workers_[0]->use_fp8_kv; }
+int GlimmerEngine::kv_mode() const { return workers_.empty() ? int(KV_FP16) : workers_[0]->kv_mode; }
 size_t GlimmerEngine::global_block_bytes_active() const {
-    return use_fp8_kv() ? global_block_bytes_fp8(workers_[0]->shard.local_kv_heads)
-                        : global_block_bytes(workers_[0]->shard.local_kv_heads);
+    const int h = workers_[0]->shard.local_kv_heads;
+    return use_int8_kv() ? global_block_bytes_int8(h) : use_fp8_kv() ? global_block_bytes_fp8(h) : global_block_bytes(h);
 }
 size_t GlimmerEngine::local_slot_bytes_active() const {
-    return use_fp8_kv() ? local_slot_bytes_fp8(workers_[0]->shard.local_kv_heads)
-                        : local_slot_bytes(workers_[0]->shard.local_kv_heads);
+    const int h = workers_[0]->shard.local_kv_heads;
+    return use_int8_kv() ? local_slot_bytes_int8(h) : use_fp8_kv() ? local_slot_bytes_fp8(h) : local_slot_bytes(h);
+}
+size_t GlimmerEngine::local_tail_bytes_active(int len) const {
+    const int h = workers_[0]->shard.local_kv_heads;
+    return use_int8_kv() ? local_tail_bytes_int8(len, h) : use_fp8_kv() ? local_slot_bytes_fp8(h) : local_tail_elements(len, h) * sizeof(__half);
 }
 void GlimmerEngine::dflash2_set_ctx_len(int slot,int len) { if(has_dflash2())for(auto& w:workers_)w->dflash->set_ctx_len(slot,len); }
 void GlimmerEngine::dflash2_ingest_batch(const std::vector<DFlash2IngestItem>& items) {

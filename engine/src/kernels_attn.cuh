@@ -15,6 +15,12 @@ struct AttentionCache {
     int max_blocks_per_slot = 0;
     int local_kv_heads = 2;
     bool fp8_kv = false;
+    // KvMode (target_kv_layout.hpp): KV_FP16 / KV_FP8 / KV_INT4_INT8. fp8_kv mirrors kv_mode == KV_FP8.
+    // For KV_INT4_INT8 the pool/ring/chunk/Q/tree buffers use the byte contract of kv_int8_layout.hpp;
+    // q_rows_cap / chunk_rows_cap are the row capacities N of the planar Q and chunk planes.
+    int kv_mode = 0;
+    int q_rows_cap = 0;
+    int chunk_rows_cap = 0;
 };
 
 // Optional contiguous scratch for sliding-window prefill chunks so arbitrarily
@@ -82,6 +88,9 @@ void launch_commit_sliding_chunk_to_ring(
     bool fp8_kv = false);
 
 size_t attention_scratch_elements(int T, int q_heads, int num_splits);
+
+// Merges `splits` partials per (row, head) written by a split-KV attention launch into `out` (T rows).
+void launch_attn_merge(const float* scratch, bf16* out, int T, int q_heads, int splits, cudaStream_t stream);
 
 void launch_attention_gqa16(
     const __half* q,

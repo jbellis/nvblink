@@ -32,6 +32,7 @@ add_executable(nvblink_engine
     src/model.cu
     src/kernels_core.cu
     src/kernels_attn.cu
+    src/kernels_attn_int8.cu
     src/kernels_nvfp4.cu
     src/kernels_int4.cu
     src/comm.cu
@@ -69,6 +70,20 @@ target_include_directories(test_kv_cache PRIVATE
     "${CUDAToolkit_INCLUDE_DIRS}"
 )
 target_compile_options(test_kv_cache PRIVATE -UNDEBUG)
+
+add_executable(test_kv_int8 tests/test_kv_int8.cpp)
+target_include_directories(test_kv_int8 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CUDAToolkit_INCLUDE_DIRS}"
+)
+target_compile_options(test_kv_int8 PRIVATE -UNDEBUG)
+
+add_executable(test_attn_int8 tests/test_attn_int8.cu src/kernels_attn.cu src/kernels_attn_int8.cu)
+target_include_directories(test_attn_int8 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CUDAToolkit_INCLUDE_DIRS}"
+)
+target_link_libraries(test_attn_int8 PRIVATE CUDA::cudart)
 
 add_executable(test_sampling_math tests/test_sampling_math.cpp)
 target_include_directories(test_sampling_math PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

@@ -4,12 +4,14 @@
 #include <algorithm>
 #include <cstddef>
 #include <stdexcept>
+#include "kv_int8_layout.hpp"
 
 namespace nvb {
 inline constexpr int kNumLayers=52, kNumGlobalLayers=13, kNumLocalLayers=39;
 inline constexpr int kHeadDim=128, kSlidingWindow=2048, kLocalRingStride=2080;
 inline constexpr int kGlobalBlockTokens=32;
 inline constexpr int kDraftNumLayers=5;
+static_assert(kKvNumLayers==kNumLayers && kKvNumGlobalLayers==kNumGlobalLayers && kKvNumLocalLayers==kNumLocalLayers && kKvHeadDim==kHeadDim && kKvLocalRingStride==kLocalRingStride && kKvGlobalBlockTokens==kGlobalBlockTokens && kKvTailRows==kSlidingWindow, "INT8 KV layout constants must match the target layout");
 constexpr size_t draft_slot_elements(int heads) { return size_t(kDraftNumLayers)*2*kLocalRingStride*heads*kHeadDim; }
 constexpr size_t draft_slot_bytes(int heads) { return draft_slot_elements(heads)*sizeof(__half); }
 constexpr size_t draft_slot_bytes_fp8(int heads) { return draft_slot_elements(heads); }

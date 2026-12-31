@@ -6,6 +6,7 @@
 #include "cuda_utils.cuh"
 #include "dflash2.hpp"
 #include "kernels_attn.cuh"
+#include "kernels_attn_int8.cuh"
 #include "kernels_core.cuh"
 #include "kernels_nvfp4.cuh"
 #include "server.hpp"
@@ -120,6 +121,9 @@ struct DecodeGraphKey {
     bool custom_logit_idx = false;
     bool capture_feats = false;
     bool is_tree = false;
+    int kv_mode = 0;           // constant per worker; keeps keys distinct if a worker ever switches families
+    int global_bq = 1;
+    int global_groups = 0;
     bool operator==(const DecodeGraphKey&) const = default;
 };
 
@@ -130,9 +134,11 @@ struct DecodeGraphKeyHash {
         h ^= size_t(k.splits_sliding) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= size_t(k.splits_global) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= size_t(k.prop_global_tasks) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= size_t(k.global_bq * 256 + k.global_groups) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= size_t(k.attn_bq) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= size_t((k.sample_mode << 2) | (int(k.custom_logit_idx) << 1) | int(k.capture_feats));
         h ^= size_t(k.is_tree) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= size_t(k.kv_mode) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         return h;
     }
 };
@@ -147,7 +153,9 @@ struct GlimmerWorker {
     int sm_count = 0;
     int cc_major = 0;
     int cc_minor = 0;
-    bool use_fp8_kv = false;
+    int kv_mode = KV_FP16;        // KvMode: FP16 / FP8 / INT4_INT8 (SM86+ quantized KV)
+    bool use_fp8_kv = false;      // kv_mode == KV_FP8
+    bool use_int8_kv = false;     // kv_mode == KV_INT4_INT8
     GlimmerConfig cfg;
     RankShard shard;
     GlimmerWeights weights;
@@ -259,7 +267,7 @@ struct GlimmerWorker {
               int forced_global_blocks,
               float gpu_mem_util,
               float gpu_reserve_gb,
-              bool enable_fp8_kv,
+              int kv_mode_sel,
               bool enable_cuda_graphs,
               bool verbose,
               bool enable_dflash_fp8_kv = false,
@@ -312,8 +320,12 @@ public:
     void commit_tree_kv(const std::vector<TreeCommitItem>& items);
     bool all_sm120() const;
     bool use_fp8_kv() const;
+    int kv_mode() const;
+    bool use_int8_kv() const { return kv_mode() == KV_INT4_INT8; }
     size_t global_block_bytes_active() const;
     size_t local_slot_bytes_active() const;
+    // Bytes of the per-slot target tail snapshot for the active KV mode (compact for INT4/INT8).
+    size_t local_tail_bytes_active(int len) const;
     void dflash2_ingest(int slot, int start_pos, int T, int feat_row_offset = 0);
     std::vector<DFlash2DraftResult> dflash2_draft(const std::vector<DFlash2DraftRequest>& reqs);
 
