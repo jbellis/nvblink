@@ -213,6 +213,7 @@ class ReplicaEndpoint:
     sticky_work: float = 0.0
     sticky_agents: float = 0.0
     sticky_ts: float | None = None
+    ahead_hold_ts: float | None = None
 
     prior_prefill_weight: float = 1.0
     prior_decode_weight: float = 1.0
@@ -267,6 +268,7 @@ class _PendingCold:
     sys_hash: int | None
     arrived_ts: float
     fut: asyncio.Future
+    endpoint_idx: int | None = None
     committed_ts: float | None = None
     added_sticky_work: float = 0.0
     added_sticky_agent: float = 0.0
@@ -333,22 +335,35 @@ class ReplicaRouter:
             setattr(endpoint, busy_name, busy)
         setattr(endpoint, ts_name, now)
 
+    @staticmethod
+    def _sticky_decay_factor(dt):
+        return math.exp(-max(0.0, dt) / 180.0)
+
+    def _sticky_decay(self, endpoint, now):
+        if endpoint.sticky_ts is None:
+            return 0.0
+        return self._sticky_decay_factor(now - endpoint.sticky_ts)
+
     def _decay_sticky(self, endpoint, now):
+        decay = self._sticky_decay(endpoint, now)
         if endpoint.sticky_ts is not None:
-            decay = math.exp(-max(0.0, now - endpoint.sticky_ts) / 180.0)
             endpoint.sticky_work *= decay
             endpoint.sticky_agents *= decay
         endpoint.sticky_ts = now
 
     def _decayed_sticky_work(self, endpoint, now):
-        if endpoint.sticky_ts is None:
-            return 0.0
-        return endpoint.sticky_work * math.exp(-max(0.0, now - endpoint.sticky_ts) / 180.0)
+        return endpoint.sticky_work * self._sticky_decay(endpoint, now)
 
     def _decayed_sticky_agents(self, endpoint, now):
-        if endpoint.sticky_ts is None:
-            return 0.0
-        return endpoint.sticky_agents * math.exp(-max(0.0, now - endpoint.sticky_ts) / 180.0)
+        return endpoint.sticky_agents * self._sticky_decay(endpoint, now)
+
+    def on_prefill_abort(self, endpoint, work, now=None):
+        now = time.monotonic() if now is None else now
+        endpoint.in_flight_prefill_tokens -= work
+        self._advance(endpoint, 'prefill', now)
+        endpoint.in_flight_prefill_reqs = max(0, endpoint.in_flight_prefill_reqs - 1)
+        if endpoint.in_flight_prefill_reqs == 0:
+            endpoint.in_flight_prefill_tokens = 0.0
 
     def on_prefill_start(self, endpoint):
         self._advance(endpoint, 'prefill', time.monotonic())
@@ -528,7 +543,7 @@ class ReplicaRouter:
         length = len(tokens)
         uncached = max(32, length - match_len)
         prefill_work = uncached * (1.0 + length / 524288.0)
-        if hashes:
+        if pending_item is None and hashes:
             self._record_hash(hashes[-1], best_i)
             self._record_sys_hash(_find_system_checkpoint_hash(tokens, hashes), best_i)
         self._decay_sticky(best, now)
@@ -539,6 +554,7 @@ class ReplicaRouter:
         if is_new_resident:
             best.sticky_agents += 1.0
         if pending_item is not None:
+            pending_item.endpoint_idx = best_i
             pending_item.committed_ts = now
             pending_item.added_sticky_work = added_work
             pending_item.added_sticky_agent = 1.0 if is_new_resident else 0.0
@@ -569,9 +585,13 @@ class ReplicaRouter:
 
     def pump_cold_queue(self):
         if not self._cold_queue:
+            for r in self.endpoints:
+                r.ahead_hold_ts = None
             return
         self._cold_queue = [x for x in self._cold_queue if not x.fut.done()]
         if not self._cold_queue:
+            for r in self.endpoints:
+                r.ahead_hold_ts = None
             return
         connected = [(i, r) for i, r in enumerate(self.endpoints) if r.client.connected]
         if not connected:
@@ -579,31 +599,28 @@ class ReplicaRouter:
                 if not item.fut.done():
                     item.fut.set_exception(ConnectionError('Engine disconnected'))
             self._cold_queue.clear()
+            for r in self.endpoints:
+                r.ahead_hold_ts = None
             return
         now = time.monotonic()
+        fast = [(i, r) for i, r in connected if r.soft_prompt_cap is None]
+        slow = [(i, r) for i, r in connected if r.soft_prompt_cap is not None]
+        elig_cache: dict[int, set[int]] = {}
+
+        def item_elig(it):
+            key = id(it)
+            e = elig_cache.get(key)
+            if e is None:
+                e = {ei for ei, _ in self._eligible_for_item(it, connected)}
+                elig_cache[key] = e
+            return e
+
         while self._cold_queue:
-            prefill_rates = self._prefill_rates(connected)
-            fast = [(i, r) for i, r in connected if r.soft_prompt_cap is None]
-            slow = [(i, r) for i, r in connected if r.soft_prompt_cap is not None]
-            fast_rate = sum(prefill_rates[i] for i, _ in fast)
-            fast_backlog = sum(max(0.0, r.in_flight_prefill_tokens) for _, r in fast)
-            queued_cold = sum(len(x.tokens) for x in self._cold_queue)
             dispatched = False
 
-            eligible_by_item = [
-                {ei for ei, _ in self._eligible_for_item(it, connected)}
-                for it in self._cold_queue
-            ]
-
-            # 1. Fast replicas pull LARGEST cold prompts (LPT) when idle, or pack at most one
-            #    second short prompt (<4K in-flight prefill) when not ahead of a fast peer
-            #    eligible for that prompt in capacity-normalized resident agent count.
-            fast_max_prior = max((max(0.05, r.prior_prefill_weight) for _, r in fast), default=1.0)
-            norm_sa = {
-                i: max(self._decayed_sticky_agents(r, now), float(r.in_flight_reqs))
-                / (max(0.05, r.prior_prefill_weight) / fast_max_prior)
-                for i, r in fast
-            }
+            # 1. Fast replicas pull LARGEST cold prompts (LPT) whenever idle or backlog < 8K.
+            #    When ahead of a fast peer eligible for a prompt by > 1.0 normalized resident
+            #    agents, hold 1.0s per ahead pull so lagging peers absorb burst tails evenly.
             fast_avail = {
                 i for i, r in fast
                 if r.in_flight_reqs < max(1, int((r.client.ready or {}).get('max_batch') or 24))
@@ -611,43 +628,69 @@ class ReplicaRouter:
             fast_ready = []
             for i, r in fast:
                 if i not in fast_avail:
+                    r.ahead_hold_ts = None
                     continue
                 inflight_tok = max(0.0, r.in_flight_prefill_tokens) if r.in_flight_prefill_reqs > 0 else 0.0
-                if r.in_flight_prefill_reqs == 0 or (r.in_flight_prefill_reqs < 2 and inflight_tok < 4096.0):
+                if r.in_flight_prefill_reqs == 0 or inflight_tok < 8192.0:
                     fast_ready.append((i, r, inflight_tok))
-            fast_ready.sort(key=lambda item: (
-                item[2] / prefill_rates[item[0]],
-                norm_sa[item[0]],
-                self._decayed_sticky_work(item[1], now),
-                item[1].in_flight_reqs,
-                item[0],
-            ))
-            for i, r, _ in fast_ready:
-                cands = []
-                for idx, elig in enumerate(eligible_by_item):
-                    if i not in elig:
-                        continue
-                    if r.in_flight_prefill_reqs > 0:
-                        min_peer_sa = min((norm_sa[oi] for oi in elig & fast_avail if oi != i), default=float('inf'))
-                        if norm_sa[i] > min_peer_sa + 0.5:
+            if fast_ready:
+                prefill_rates = self._prefill_rates(connected)
+                fast_max_prior = max((max(0.05, r.prior_prefill_weight) for _, r in fast), default=1.0)
+                norm_sa = {
+                    i: max(self._decayed_sticky_agents(r, now), float(r.in_flight_reqs))
+                    / (max(0.05, r.prior_prefill_weight) / fast_max_prior)
+                    for i, r in fast
+                }
+                fast_ready.sort(key=lambda item: (
+                    item[2] / prefill_rates[item[0]],
+                    norm_sa[item[0]],
+                    self._decayed_sticky_work(item[1], now),
+                    item[1].in_flight_reqs,
+                    item[0],
+                ))
+                pick_target = None
+                deferred_gated = None
+                for i, r, _ in fast_ready:
+                    ungated, gated = [], []
+                    for idx, it in enumerate(self._cold_queue):
+                        elig = item_elig(it)
+                        if i not in elig:
                             continue
-                    cands.append(idx)
-                if not cands:
-                    continue
-                max_len = max(len(self._cold_queue[idx].tokens) for idx in cands)
-                # LPT with free system-prefix tie-break among prompts near the longest.
-                pick_idx = max(
-                    cands,
-                    key=lambda idx: (
-                        len(self._cold_queue[idx].tokens) + (1792 if (self._cold_queue[idx].sys_hash is not None and i in self.sys_hash_to_replicas.get(self._cold_queue[idx].sys_hash, set()) and len(self._cold_queue[idx].tokens) >= max_len - 2048) else 0),
-                        -self._cold_queue[idx].arrived_ts,
-                    ),
-                )
-                item = self._cold_queue.pop(pick_idx)
-                res = self._commit_selection(i, item.tokens, item.hashes, 0, 0, prefill_rates, now, pending_item=item)
-                item.fut.set_result(res)
-                dispatched = True
-                break
+                        min_peer_sa = min((norm_sa[oi] for oi in elig & fast_avail if oi != i), default=float('inf'))
+                        if norm_sa[i] > min_peer_sa + 1.0:
+                            gated.append(idx)
+                        else:
+                            ungated.append(idx)
+                    if ungated:
+                        r.ahead_hold_ts = None
+                        pick_target = (i, r, ungated, False)
+                        break
+                    if gated:
+                        if r.ahead_hold_ts is None:
+                            r.ahead_hold_ts = now
+                        elif now - r.ahead_hold_ts >= 1.0 and deferred_gated is None:
+                            deferred_gated = (i, r, gated, True)
+                    else:
+                        r.ahead_hold_ts = None
+                if pick_target is None:
+                    pick_target = deferred_gated
+                if pick_target is not None:
+                    i, r, cands, picked_gated = pick_target
+                    max_len = max(len(self._cold_queue[idx].tokens) for idx in cands)
+                    # LPT with free system-prefix tie-break among prompts near the longest.
+                    pick_idx = max(
+                        cands,
+                        key=lambda idx: (
+                            len(self._cold_queue[idx].tokens) + (1792 if (self._cold_queue[idx].sys_hash is not None and i in self.sys_hash_to_replicas.get(self._cold_queue[idx].sys_hash, set()) and len(self._cold_queue[idx].tokens) >= max_len - 2048) else 0),
+                            -self._cold_queue[idx].arrived_ts,
+                        ),
+                    )
+                    if picked_gated:
+                        r.ahead_hold_ts = now
+                    item = self._cold_queue.pop(pick_idx)
+                    res = self._commit_selection(i, item.tokens, item.hashes, 0, 0, prefill_rates, now, pending_item=item)
+                    item.fut.set_result(res)
+                    dispatched = True
             if dispatched:
                 continue
 
@@ -659,40 +702,45 @@ class ReplicaRouter:
                 if r.in_flight_reqs < min(12, max(1, int((r.client.ready or {}).get('max_batch') or 24)))
                 and r.in_flight_prefill_reqs == 0
             ]
-            slow_ready.sort(key=lambda ir: (ir[1].in_flight_reqs, ir[0]))
-            for i, r in slow_ready:
-                cap = r.soft_prompt_cap
-                cands = []
-                for idx, it in enumerate(self._cold_queue):
-                    length = len(it.tokens)
-                    if i not in eligible_by_item[idx]:
-                        continue
-                    if fast and cap is not None and length > cap:
-                        continue
-                    if fast and fast_rate > 0.0:
-                        est_work = length * (1.0 + length / 524288.0)
-                        est_slow_s = 1.25 * (est_work / prefill_rates[i]) + 9.5
-                        est_fast_s = 1.20 * (fast_backlog + queued_cold - length) / fast_rate
-                        cold_start_ok = (r.in_flight_reqs == 0 and length <= min(cap or 12288, 12288) and all(fr.in_flight_prefill_reqs > 0 for _, fr in fast))
-                        if est_slow_s > est_fast_s and not cold_start_ok:
+            if slow_ready:
+                prefill_rates = self._prefill_rates(connected)
+                fast_rate = sum(prefill_rates[i] for i, _ in fast)
+                fast_backlog = sum(max(0.0, r.in_flight_prefill_tokens) for _, r in fast)
+                queued_cold = sum(len(x.tokens) for x in self._cold_queue)
+                slow_ready.sort(key=lambda ir: (ir[1].in_flight_reqs, ir[0]))
+                for i, r in slow_ready:
+                    cap = r.soft_prompt_cap
+                    cands = []
+                    for idx, it in enumerate(self._cold_queue):
+                        length = len(it.tokens)
+                        if i not in item_elig(it):
                             continue
-                    cands.append(idx)
-                if not cands:
-                    continue
-                # Pick shortest eligible prompt (with sys-prefix affinity tie-break) so gpu-0,2
-                # builds a healthy 6-8 request decode batch quickly and never traps giant prompts.
-                pick_idx = min(
-                    cands,
-                    key=lambda idx: (
-                        len(self._cold_queue[idx].tokens) - (1792 if (self._cold_queue[idx].sys_hash is not None and i in self.sys_hash_to_replicas.get(self._cold_queue[idx].sys_hash, set())) else 0),
-                        self._cold_queue[idx].arrived_ts,
-                    ),
-                )
-                item = self._cold_queue.pop(pick_idx)
-                res = self._commit_selection(i, item.tokens, item.hashes, 0, 0, prefill_rates, now, pending_item=item)
-                item.fut.set_result(res)
-                dispatched = True
-                break
+                        if fast and cap is not None and length > cap:
+                            continue
+                        if fast and fast_rate > 0.0:
+                            est_work = length * (1.0 + length / 524288.0)
+                            est_slow_s = 1.25 * (est_work / prefill_rates[i]) + 9.5
+                            est_fast_s = 1.20 * (fast_backlog + queued_cold - length) / fast_rate
+                            cold_start_ok = (r.in_flight_reqs == 0 and length <= min(cap or 12288, 12288) and all(fr.in_flight_prefill_reqs > 0 for _, fr in fast))
+                            if est_slow_s > est_fast_s and not cold_start_ok:
+                                continue
+                        cands.append(idx)
+                    if not cands:
+                        continue
+                    # Pick shortest eligible prompt (with sys-prefix affinity tie-break) so gpu-0,2
+                    # builds a healthy 6-8 request decode batch quickly and never traps giant prompts.
+                    pick_idx = min(
+                        cands,
+                        key=lambda idx: (
+                            len(self._cold_queue[idx].tokens) - (1792 if (self._cold_queue[idx].sys_hash is not None and i in self.sys_hash_to_replicas.get(self._cold_queue[idx].sys_hash, set())) else 0),
+                            self._cold_queue[idx].arrived_ts,
+                        ),
+                    )
+                    item = self._cold_queue.pop(pick_idx)
+                    res = self._commit_selection(i, item.tokens, item.hashes, 0, 0, prefill_rates, now, pending_item=item)
+                    item.fut.set_result(res)
+                    dispatched = True
+                    break
             if dispatched:
                 continue
 
@@ -706,6 +754,9 @@ class ReplicaRouter:
                     item.fut.set_exception(exc)
                 continue
             break
+        if not self._cold_queue:
+            for r in self.endpoints:
+                r.ahead_hold_ts = None
 
     async def acquire(self, tokens, hashes, max_tokens=512, require_max_tokens=False, is_closing=None):
         connected = [(i, r) for i, r in enumerate(self.endpoints)
@@ -736,33 +787,35 @@ class ReplicaRouter:
         try:
             while not fut.done():
                 try:
-                    return await asyncio.wait_for(asyncio.shield(fut), timeout=0.25)
+                    await asyncio.wait_for(asyncio.shield(fut), timeout=0.25)
                 except asyncio.TimeoutError:
                     if is_closing and is_closing():
                         raise ConnectionResetError('Client disconnected')
-            return fut.result()
+                    self.pump_cold_queue()
+            res = fut.result()
         except BaseException:
             if item in self._cold_queue:
                 self._cold_queue.remove(item)
             if fut.done() and not fut.cancelled() and fut.exception() is None:
                 ep, work = fut.result()
                 now = time.monotonic()
-                ep.in_flight_prefill_tokens -= work
-                self._advance(ep, 'prefill', now)
-                ep.in_flight_prefill_reqs = max(0, ep.in_flight_prefill_reqs - 1)
-                if ep.in_flight_prefill_reqs == 0:
-                    ep.in_flight_prefill_tokens = 0.0
+                self.on_prefill_abort(ep, work, now)
                 ep.in_flight_reqs = max(0, ep.in_flight_reqs - 1)
                 ep.in_flight_tokens = max(0, ep.in_flight_tokens - len(tokens))
                 if item.committed_ts is not None:
                     self._decay_sticky(ep, now)
-                    decay = math.exp(-max(0.0, now - item.committed_ts) / 180.0)
+                    decay = self._sticky_decay_factor(now - item.committed_ts)
                     ep.sticky_work = max(0.0, ep.sticky_work - item.added_sticky_work * decay)
                     ep.sticky_agents = max(0.0, ep.sticky_agents - item.added_sticky_agent * decay)
             elif not fut.done():
                 fut.cancel()
             self.pump_cold_queue()
             raise
+        if item.endpoint_idx is not None:
+            if hashes:
+                self._record_hash(hashes[-1], item.endpoint_idx)
+            self._record_sys_hash(item.sys_hash, item.endpoint_idx)
+        return res
 
 
 class MultiReplicaManager:
@@ -1036,11 +1089,7 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
                 client.queues.pop(req_id, None)
             if endpoint:
                 if prefill_pending:
-                    endpoint.in_flight_prefill_tokens -= uncached
-                    state.router._advance(endpoint, 'prefill', time.monotonic())
-                    endpoint.in_flight_prefill_reqs = max(0, endpoint.in_flight_prefill_reqs - 1)
-                    if endpoint.in_flight_prefill_reqs == 0:
-                        endpoint.in_flight_prefill_tokens = 0.0
+                    state.router.on_prefill_abort(endpoint, uncached)
                 if decode_pending:
                     state.router.on_decode_done(endpoint, len(emitted_ids))
                 endpoint.in_flight_reqs -= 1
