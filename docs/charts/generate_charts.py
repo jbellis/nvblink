@@ -73,19 +73,19 @@ FULL_TRACE_ENGINES = [
     ("nvblink", "NVFP4 · FP8 KV · B=48", 194.99, "7.5m", "1,070 out/s", None, 0.82, 2.18, "12.1 ms ITL · 4.21s p99", "accent"),
     ("Infernix", "NVFP4 · INT8 KV · c=8", 118.97, "12.3m", "638 out/s", "1.64×", 12.10, 16.87, "8.8 ms ITL (lowest)", "peer"),
     ("Basalt", "NVFP4 · FP8 KV · r=32", 85.01, "17.2m", "466 out/s", "2.29×", 5.23, 9.42, "51.4 ms ITL · 33.7 GiB", "peer"),
-    ("kaiLLM 0.1", "Q3_K_S W4A8 · FP8 KV", 68.50, "21.3m", "380 out/s", "2.85×", 16.49, 24.83, "27.1 ms ITL", "peer"),
+    ("kaiLLM 0.1", "3b Q3_K_S · A8 · FP8 KV", 68.50, "21.3m", "380 out/s", "2.85×", 16.49, 24.83, "27.1 ms ITL", "peer"),
     ("Splash 1.9 *", "Apple M5 Max · Q4_K", 41.01, "35.6m", "222 out/s", "4.75×", 3.95, 103.41, "52.4 ms ITL", "apple"),
 ]
 
 FULL_TRACE_ARIA = (
-    "Full-length 1,462-turn coding-agent trace comparison across 45 concurrent agents up to 98K context "
-    "(39.5M prompt tokens, 94-95% cache hit, 2s nominal think pause, 0 failures, 100% non-truncated tools valid) "
+    "Full-length 1,462-turn coding-agent trace comparison across 45 concurrent agents up to 98.4K context "
+    "(39.5M prompt tokens, 94-95% cache hit, 2s nominal think pause, 0 failures, 100% of emitted non-truncated tool calls parsed as JSON-object args) "
     "on the same 1x RTX PRO 5000 Blackwell 48 GB plus an Apple M5 Max reference. "
     "Throughput (turns/min, wall time, output tok/s): "
     "nvblink 195.0 (7.5 min, 1,070 out/s, 45.5 GiB), "
     "Infernix 119.0 (12.3 min, 638 out/s, nvblink 1.64x, 45.3 GiB), "
     "Basalt 85.0 (17.2 min, 466 out/s, nvblink 2.29x, 33.7 GiB), "
-    "kaiLLM 0.1 68.5 (21.3 min, 380 out/s, nvblink 2.85x, 46.5 GiB), "
+    "kaiLLM 0.1 (3-bit Q3_K_S, INT8 act) 68.5 (21.3 min, 380 out/s, nvblink 2.85x, 46.5 GiB), "
     "Apple M5 Max Splash 1.9 41.0 (35.6 min, 222 out/s, nvblink 4.75x). "
     "Returning-agent warm TTFT (p50 to p90) and decode ITL p50: "
     "nvblink 0.82s to 2.18s (4.21s p99, 8.45s max, 12.1 ms ITL), "
@@ -101,15 +101,15 @@ SINGLE_GPU_ENGINES = [
     ("nvblink", "NVFP4 · FP8 KV · B=48", 79.18, "102s · 10.5K/s", 66.80, "32.3s · 8.7K/s", "accent"),
     ("Infernix", "NVFP4 · INT8 KV · c=8", 54.70, "1.45×", 54.36, "1.23×", "peer"),
     ("Basalt", "NVFP4 · FP8 KV · r=16", 46.88, "1.69×", 44.34, "1.51×", "peer"),
-    ("kaiLLM 0.1", "Q3_K_S W4A8 · FP8 KV", 25.152, "3.15×", 23.87, "2.80×", "peer"),
+    ("kaiLLM 0.1", "3b Q3_K_S · A8 · FP8 KV", 25.152, "3.15×", 23.87, "2.80×", "peer"),
     ("Splash 1.9 *", "Apple M5 Max · Q4_K", 11.18, "7.08×", 10.98, "6.08×", "apple"),
 ]
 
 SINGLE_GPU_ARIA = (
     "Short-burst 3-turn coding-agent replay throughput in turns/min on the same 1x RTX PRO 5000 Blackwell 48 GB "
-    "plus Apple M5 Max Splash reference (0 failures, 100% non-truncated tools valid). "
+    "plus Apple M5 Max Splash reference (0 failures, 100% of emitted non-truncated tool calls parsed as JSON-object args). "
     "45-agent saturated (135 turns, 100 ms nominal pause): nvblink 79.2 (102.3s, 10,528 uncached/s), "
-    "Infernix 54.7 (nvblink 1.45x), Basalt 46.9 (nvblink 1.69x), kaiLLM 0.1 25.2 (nvblink 3.15x), "
+    "Infernix 54.7 (nvblink 1.45x), Basalt 46.9 (nvblink 1.69x), kaiLLM 0.1 (3-bit Q3_K_S, INT8 act) 25.2 (nvblink 3.15x), "
     "Apple M5 Max Splash 1.9 11.2 (nvblink 7.08x). "
     "12-agent interactive (36 turns, 2s nominal pause): nvblink 66.8 (32.3s, 8,727 uncached/s), "
     "Infernix 54.4 (nvblink 1.23x), Basalt 44.3 (nvblink 1.51x), kaiLLM 0.1 23.9 (nvblink 2.80x), "
@@ -365,7 +365,7 @@ def chart_full_trace(theme: str) -> str:
         text(
             28,
             58,
-            "45 concurrent agents up to 98K context (39.5M prompt tok, 94–95% cache hit, 2 s nom. pause; 0 failures, 100% non-truncated tools valid)",
+            "45 concurrent agents up to 98.4K ctx (39.5M prompt tok, 94–95% cache hit, 2 s nom. pause; 0 failures, 100% non-trunc. JSON tool args)",
             fill=t["text2"],
             size=12.5,
         )
@@ -707,7 +707,7 @@ def chart_single_gpu_engines(theme: str) -> str:
         text(
             28,
             58,
-            "Concurrent coding-agent replay in turns/min (same 1× B5000 48 GB; * M5 Max; 0 failures, 100% non-truncated tools valid)",
+            "Concurrent coding-agent replay in turns/min (same 1× B5000 48 GB; * M5 Max; 0 failures, 100% non-trunc. JSON tool args)",
             fill=t["text2"],
             size=12.5,
         )
@@ -1340,7 +1340,7 @@ def chart_multi_gpu_scaling(theme: str) -> str:
         text(
             28,
             H - 15,
-            "4-GPU Hetero Auto: 18.3K uncached/s, 371.6 out/s, TTFT p50 1.55 s; 0 failures, 100% non-truncated tools valid. Ratios vs. 2× muse-inference.",
+            "4-GPU Hetero Auto: 18.3K uncached/s, 371.6 out/s, TTFT p50 1.55 s; 0 failures, 100% non-trunc. JSON tool args. Ratios vs. 2× muse-inference.",
             fill=t["text3"],
             size=11.0,
             family=SANS,
