@@ -401,7 +401,7 @@ def chart_latency_footprint(theme: str) -> str:
     )
     out = svg_open(W, H, t["bg"], aria, "Warm TTFT tail latency and memory footprint across engines")
 
-    out.append(text(28, 36, "nvblink keeps returning-agent TTFT under 5 seconds at 45-agent saturation", fill=t["text1"], size=19))
+    out.append(text(28, 36, "nvblink keeps returning-agent p90 TTFT under 5 seconds at 45-agent saturation", fill=t["text1"], size=19))
     out.append(
         text(
             28,
@@ -586,7 +586,7 @@ def chart_full_trace(theme: str) -> str:
         text(
             28,
             36,
-            "Full 1,462-turn traces (up to 98K context): 4.5× over M5 Max, 2.8× lower tail TTFT",
+            "Full 1,462-turn traces: 4.5× over M5 Max; C7 cuts max warm TTFT 2.8× vs. pre-C7",
             fill=t["text1"],
             size=19,
         )
@@ -595,7 +595,7 @@ def chart_full_trace(theme: str) -> str:
         text(
             28,
             57,
-            "45 unclipped multi-turn coding agents (39.5M prompt tokens, 95% cache hit, 2 s think pause, max 1,024 tok, 0 failures, 100% valid tools)",
+            "45 unclipped agents up to 98K context (39.5M prompt tokens, 95% cache hit, 2 s think pause, max 1,024 tok, 0 failures, 100% valid tools)",
             fill=t["text2"],
             size=12.2,
         )
