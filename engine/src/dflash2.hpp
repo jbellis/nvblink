@@ -63,7 +63,9 @@ public:
     void init(const std::string& draft_dir, const GlimmerConfig& target_cfg,
               const RankShard& target_shard, int dev, int max_batch,
               cudaStream_t stream, CublasLtRunner* cublas_ptr, bool verbose,
-              bool enable_fp8_kv = false);
+              bool enable_fp8_kv = false,
+              const Nvfp4Matrix* target_lm_head = nullptr,
+              bf16* screen_scratch = nullptr, size_t screen_scratch_elems = 0);
     void destroy();
     const DFlash2Config& config() const { return config_; }
     void ingest_context(int slot, const bf16* d_feats_cat, int start_pos, int T,
@@ -81,6 +83,7 @@ public:
                      std::vector<DFlash2DraftResult>& out_results);
     size_t total_bytes() const;
 private:
+    void build_screen(const Nvfp4Matrix& lm_head, bf16* d_dequant_scratch, size_t scratch_elems, bool verbose);
     struct Impl;
     Impl* impl_ = nullptr;
     DFlash2Config config_;

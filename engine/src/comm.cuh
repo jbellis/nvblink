@@ -2,6 +2,7 @@
 
 #include "cuda_utils.cuh"
 
+#include <cuda.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <vector>
+#include <unordered_map>
 
 namespace nvb {
 
@@ -22,6 +24,44 @@ struct DualGpuComm {
 
     int devices[2] = {0, 1};
     bool p2p_enabled = false;
+    static constexpr int kCeSlots = 6;
+    bool ce_enabled = false;
+    size_t ce_slot_bytes = 0;
+    int ce_max_pieces = 10;
+    uint8_t* ce_buf[2][kCeSlots] = {};
+    uint32_t* ce_flags_host = nullptr;
+    CUdeviceptr ce_flag_mine[2] = {}, ce_flag_peer[2] = {};
+    cudaStream_t ce_send_stream[2] = {}, ce_recv_stream[2] = {};
+    cudaEvent_t ce_ready_ev[2][kCeSlots] = {};
+    cudaEvent_t ce_send_done_ev[2][kCeSlots] = {};
+    cudaEvent_t ce_recv_done_ev[2][kCeSlots] = {};
+    struct alignas(64) CeRankState {
+        uint64_t calls = 0;
+        uint32_t sent = 0, received = 0;
+    } ce_state[2];
+    void init_ce();
+    void destroy_ce();
+
+    static constexpr int kP7MaxSizes = 64;
+    static constexpr int kP7MaxBlocks = 32;
+    static constexpr int kP7MaxElems = 128 * 6656;
+    static constexpr size_t kP7Bytes = 64ULL << 20;
+    struct P7Region {
+        size_t offset;
+        size_t slot_bytes;
+        int seq_idx;
+    };
+    bool p7_enabled = false;
+    uint8_t* p7_arena = nullptr;
+    uint8_t* p7_mapped[2] = {};
+    unsigned* p7_seq[2] = {};
+    mutable std::mutex p7_mutex;
+    mutable std::unordered_map<int, P7Region> p7_regions;
+    mutable size_t p7_used = 0;
+    void init_p7();
+    void destroy_p7();
+    bool p7_region(int n, P7Region& region) const;
+
     int ar_blocks = 24;
     size_t max_bytes = 0;
 
@@ -63,7 +103,8 @@ struct DualGpuComm {
         barrier();
     }
 
-    void init(int dev0, int dev1, size_t max_tensor_bytes) {
+    // enable_ce = false defers the copy-engine staging buffers; call init_ce() later if a replica needs them.
+    void init(int dev0, int dev1, size_t max_tensor_bytes, bool enable_ce = true) {
         devices[0] = dev0;
         devices[1] = dev1;
         max_bytes = align_up(max_tensor_bytes, 256);
@@ -123,9 +164,13 @@ struct DualGpuComm {
                 }
             }
         }
+        if (enable_ce) init_ce();
+        init_p7();
     }
 
     void destroy() {
+        destroy_p7();
+        destroy_ce();
         for (int r = 0; r < 2; ++r) {
             cudaSetDevice(devices[r]);
             if (barrier_seq[r]) cudaFree(barrier_seq[r]);
@@ -152,6 +197,18 @@ struct DualGpuComm {
         }
     }
 };
+
+struct CeArHandle {
+    int slot = -1;
+    cudaEvent_t recv_done = nullptr;
+    cudaEvent_t send_done = nullptr;
+};
+
+// Both ranks issue matching sizes and finish the oldest exchange before a
+// third start. The six-slot ring covers both ranks' maximum pipeline skew.
+CeArHandle launch_ce_allreduce_start(DualGpuComm& comm, int rank, const void* local_src,
+                                     void* peer_dst, size_t nbytes, cudaStream_t compute);
+void finish_ce_allreduce_parts(const CeArHandle& h, cudaStream_t compute);
 
 // Both ranks must enqueue barriers in the same order on their respective streams.
 void launch_p2p_barrier_2gpu(DualGpuComm& comm, int rank, cudaStream_t stream);

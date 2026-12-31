@@ -262,7 +262,8 @@ struct GlimmerWorker {
               bool enable_fp8_kv,
               bool enable_cuda_graphs,
               bool verbose,
-              bool enable_dflash_fp8_kv = false);
+              bool enable_dflash_fp8_kv = false,
+              const HostEmbedTable* host_embed = nullptr);
 
     void destroy();
 
@@ -337,6 +338,8 @@ private:
 
     std::vector<std::unique_ptr<GlimmerWorker>> workers_;
     std::unique_ptr<DualGpuComm> comm_;
+    // INT4 replicas: one shared mapped-pinned host copy of embed_tokens (null on NVFP4 / when disabled)
+    std::unique_ptr<HostEmbedTable> host_embed_;
 
     // Simple offline block pool
     std::vector<int32_t> free_blocks_;

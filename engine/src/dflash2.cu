@@ -1,7 +1,11 @@
+#include "kernels_int4.cuh"
 #include "dflash2.hpp"
+#include "drafter_basis.h"
 
 #include <stdexcept>
+#include <chrono>
 #include <climits>
+#include <cmath>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -1286,7 +1290,7 @@ __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* su
     const int warp = t >> 5, lane = t & 31;
     __shared__ float warp_sums[16][8], scores[16];
     __shared__ int chosen;
-    if (req[b].use_tree && req[b].temperature > 0.0f) {
+    if (req[b].use_tree) {
         __shared__ float f_score[256], t_logp[16], r_vals[8];
         __shared__ int32_t f_tok[256], t_tok[16], r_ids[8];
         __shared__ int8_t f_parent[256], f_depth[256], t_par[16], t_dep[16];
@@ -1327,7 +1331,8 @@ __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* su
                     float tot = vals[row * 64 + c];
                     #pragma unroll
                     for (int w = 0; w < 8; ++w) tot += warp_sums[c][w];
-                    const float scaled = tot / req[b].temperature;
+                    const bool stochastic = req[b].temperature > 0.0f;
+                    const float scaled = stochastic ? tot / req[b].temperature : tot;
                     float mx = scaled;
                     #pragma unroll
                     for (int d = 8; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffu, mx, d));
@@ -1336,23 +1341,32 @@ __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* su
                     #pragma unroll
                     for (int d = 8; d > 0; d >>= 1) z += __shfl_xor_sync(0xffffu, z, d);
                     const int cid = ids[row * 64 + c];
-                    const double q = double(ex / z);
-                    const uint64_t pos = uint64_t(req[b].start_pos + exp_depth + 1);
-                    const bool valid = (cid >= 0 && q > 1e-8);
-                    const double a = valid ? double(req[b].ze_beta) * log(rng_u01(req[b].seed, pos, uint64_t(cid) + 1ULL)) / q : -1e300;
-                    double amax = a;
-                    #pragma unroll
-                    for (int d = 8; d > 0; d >>= 1) amax = fmax(amax, __shfl_xor_sync(0xffffu, amax, d));
-                    const double phi = valid ? exp(a - amax) : 0.0;
-                    double z_phi = phi;
-                    #pragma unroll
-                    for (int d = 8; d > 0; d >>= 1) z_phi += __shfl_xor_sync(0xffffu, z_phi, d);
+                    bool valid = cid >= 0;
+                    float score;
+                    if (stochastic) {
+                        const double q = double(ex / z);
+                        const uint64_t pos = uint64_t(req[b].start_pos + exp_depth + 1);
+                        valid = valid && q > 1e-8;
+                        const double a = valid ? double(req[b].ze_beta) * log(rng_u01(req[b].seed, pos, uint64_t(cid) + 1ULL)) / q : -1e300;
+                        double amax = a;
+                        #pragma unroll
+                        for (int d = 8; d > 0; d >>= 1) amax = fmax(amax, __shfl_xor_sync(0xffffu, amax, d));
+                        const double phi = valid ? exp(a - amax) : 0.0;
+                        double z_phi = phi;
+                        #pragma unroll
+                        for (int d = 8; d > 0; d >>= 1) z_phi += __shfl_xor_sync(0xffffu, z_phi, d);
+                        valid = valid && z_phi > 0.0;
+                        const double log_z = amax + log(z_phi);
+                        score = float(double(t_logp[parent]) + a - log_z);
+                    } else {
+                        const float log_p = (tot - mx) - logf(z);
+                        score = t_logp[parent] + log_p;
+                    }
                     const int base_f = f_count;
                     const int f = base_f + c;
                     if (f < 256) {
-                        if (valid && z_phi > 0.0) {
-                            const double log_z = amax + log(z_phi);
-                            f_score[f] = float(double(t_logp[parent]) + a - log_z);
+                        if (valid) {
+                            f_score[f] = score;
                             f_tok[f] = cid;
                             f_parent[f] = int8_t(parent);
                             f_depth[f] = int8_t(exp_depth + 1);
@@ -1498,6 +1512,46 @@ __global__ void selector_kernel(const bf16* hp, const bf16* pred, const bf16* su
     }
 }
 
+// NVBLINK_SCREEN_AUDIT=1: compares the screened head's local top-16 with the full-vocab head's (same logits).
+// counters: [0] rows, [1] top-1 id equal, [2] sum of |top16 ∩ full top16|, [3] rows with all 16, [4] matched
+// pairs, [5] matched pairs with bit-identical BF16 logits.
+__global__ void screen_audit_kernel(const float* sv, const int32_t* si, const float* fv, const int32_t* fi,
+                                    unsigned long long* c) {
+    const int row = blockIdx.x, t = threadIdx.x;  // 16 threads
+    const int id = si[row * 64 + t];
+    int hit = 0, eq = 0;
+    for (int j = 0; j < 16; ++j) {
+        if (fi[row * 64 + j] == id && id >= 0) {
+            hit = 1;
+            eq = __float_as_uint(fv[row * 64 + j]) == __float_as_uint(sv[row * 64 + t]);
+        }
+    }
+    // Softmax mass of the full head's top-16 that the screened list also holds (probability-weighted recall).
+    float mass_hit = 0.f, mass_all = 0.f;
+    {
+        const float top = fv[row * 64];
+        const float p = __expf(fv[row * 64 + t] - top);
+        mass_all = p;
+        bool found = false;
+        for (int j = 0; j < 16; ++j) found |= si[row * 64 + j] == fi[row * 64 + t];
+        mass_hit = found ? p : 0.f;
+        for (int d = 8; d > 0; d >>= 1) {
+            mass_hit += __shfl_xor_sync(0xffffu, mass_hit, d);
+            mass_all += __shfl_xor_sync(0xffffu, mass_all, d);
+        }
+    }
+    const unsigned m = __ballot_sync(0xffffu, hit), me = __ballot_sync(0xffffu, eq);
+    if (t == 0) {
+        atomicAdd(c + 0, 1ull);
+        atomicAdd(c + 1, si[row * 64] == fi[row * 64] ? 1ull : 0ull);
+        atomicAdd(c + 2, (unsigned long long)__popc(m));
+        atomicAdd(c + 3, __popc(m) == 16 ? 1ull : 0ull);
+        atomicAdd(c + 4, (unsigned long long)__popc(m));
+        atomicAdd(c + 5, (unsigned long long)__popc(me));
+        atomicAdd(c + 6, (unsigned long long)(1e6f * mass_hit / mass_all));
+    }
+}
+
 struct DraftGraphKey {
     int b;
     int stride_s;
@@ -1522,7 +1576,8 @@ struct DraftGraphEntry {
 struct DFlash2Worker::Impl {
     struct Layer {
         bf16 *in = nullptr, *post = nullptr, *qn = nullptr, *kn = nullptr;
-        bf16 *ab = nullptr, *ak = nullptr, *mb = nullptr, *mk = nullptr;
+        bf16 *ab = nullptr, *ak = nullptr, *mb = nullptr, *mk = nullptr;  // ak/mk: BF16 conv_proj (null when INT4)
+        Nvfp4Matrix akq, mkq;                                             // INT4-g256 QE-layout conv_proj (INT4 drafters)
         Nvfp4Matrix qkv, kv, o, gu, down;
     };
     DeviceArena arena;
@@ -1550,9 +1605,53 @@ struct DFlash2Worker::Impl {
     bool ing_pending = false;
     std::map<DraftGraphKey, DraftGraphEntry> graphs;
     std::vector<int> ctx_len;
+
+    // Tier 2B (INT4-g256 drafters on INT4 targets only)
+    bool conv_i4 = false;                 // ak/mk as INT4 (opt-in via NVBLINK_ENABLE_INT4_CONV_PROJ=1; BF16 default preserves accept len)
+    bool mark_valid = false;              // drafter checkpoint mark computed
+    uint64_t mark = 0;
+    bool screen_on = false;               // rank-768 screened draft head ready (build_screen)
+    bool audit = false;                   // NVBLINK_SCREEN_AUDIT=1
+    int want = 224;                       // candidates per place
+    void* basis_block = nullptr;          // cudaMalloc'd INT4 basis (raw -> QE layout in place)
+    void* screen_block = nullptr;         // cudaMalloc'd INT4 screen matrix [lv, 768]
+    Nvfp4Matrix basis, screen;
+    bf16* low = nullptr;                  // [nr, 768]
+    Int4ScreenBuffers scr;                // arena-owned work buffers of the screened head
+    float* aud_vals = nullptr;            // audit: full-head local top-16 [nr, 64]
+    int32_t* aud_ids = nullptr;
+    float* aud_gvals = nullptr;           // audit: full-head merged top-16 (TP=2, rank 0)
+    int32_t* aud_gids = nullptr;
+    unsigned long long* aud_cnt = nullptr;  // [16], device: local counters [0..5], merged-global counters [8..13]
+    long long aud_calls = 0;
+    void print_audit(const char* tag) {
+        if (!aud_cnt) return;
+        unsigned long long c[16] = {};
+        cudaSetDevice(dev);
+        if (cudaMemcpy(c, aud_cnt, sizeof(c), cudaMemcpyDeviceToHost) != cudaSuccess || !c[0]) return;
+        std::fprintf(stderr,
+                     "[screen-audit %s] rank %d dev %d LOCAL slice top-16: rows=%llu top1_exact=%.4f%% recall@16=%.4f%% prob_mass_recall=%.4f%% rows_all16=%.4f%% logit_bit_equal=%.4f%% (of %llu matched ids)\n",
+                     tag, rank, dev, c[0], 100.0 * c[1] / c[0], 100.0 * c[2] / (16.0 * c[0]), 1e-4 * c[6] / c[0], 100.0 * c[3] / c[0],
+                     c[4] ? 100.0 * c[5] / c[4] : 0.0, c[4]);
+        if (c[8])
+            std::fprintf(stderr,
+                         "[screen-audit %s] rank %d dev %d MERGED global top-16: rows=%llu top1_exact=%.4f%% recall@16=%.4f%% prob_mass_recall=%.4f%% rows_all16=%.4f%% logit_bit_equal=%.4f%% (of %llu matched ids)\n",
+                         tag, rank, dev, c[8], 100.0 * c[9] / c[8], 100.0 * c[10] / (16.0 * c[8]), 1e-4 * c[14] / c[8], 100.0 * c[11] / c[8],
+                         c[12] ? 100.0 * c[13] / c[12] : 0.0, c[12]);
+    }
 };
 
 namespace {
+// Scoped cudaMalloc buffer: freed on every exit path (build_screen may throw part-way).
+template <class T> struct DevBuf {
+    T* p = nullptr;
+    DevBuf() = default;
+    explicit DevBuf(size_t count) { CUDA_CHECK(cudaMalloc(&p, count * sizeof(T))); }
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+    ~DevBuf() { if (p) cudaFree(p); }
+};
+
 struct Part { std::string p; int first, count; };
 struct Layout {
     DeviceArena* a;
@@ -1560,6 +1659,49 @@ struct Layout {
     bool loading;
     const ShardedSafetensors* st;
     bool swizzle_nvfp4;
+    bool audit = false;           // NVBLINK_SCREEN_AUDIT=1: weight-level cosine of INT4 vs BF16 conv_proj
+    bf16* stage = nullptr;        // BF16 staging of one conv_proj matrix (load only)
+    bf16* stage2 = nullptr;
+    double min_cos = 1.0, max_rel = 0.0;
+    ~Layout() {
+        if (stage) cudaFree(stage);
+        if (stage2) cudaFree(stage2);
+    }
+    // INT4-g256 drafter conv_proj [DELTA, H] (QEngine KP4): RTN-quantised from the BF16 checkpoint tensor at load,
+    // repacked to the QE layout in place (scale/offset allocations adjacent, as pack_int4_arena_matrix requires).
+    void int4_conv(Nvfp4Matrix& m, const std::string& name) {
+        m = Nvfp4Matrix{};
+        m.quant = WeightQuant::INT4_G256;
+        m.N = DELTA;
+        m.K = H;
+        m.num_segments = 1;
+        m.seg_ends[0] = DELTA;
+        m.weight = alloc<uint8_t>(size_t(DELTA) * H / 2);
+        m.scale = alloc<uint8_t>(size_t(DELTA) * (H / 256) * sizeof(__half));
+        m.offset = alloc<__half>(size_t(DELTA) * (H / 256));
+        if (!loading) return;
+        const auto& t = st->info(name);
+        if (t.dtype != "BF16" || size_t(t.numel()) != size_t(DELTA) * H)
+            throw std::runtime_error(name + ": invalid BF16 tensor");
+        if (!stage) CUDA_CHECK(cudaMalloc(&stage, size_t(DELTA) * H * sizeof(bf16)));
+        CUDA_CHECK(cudaMemcpy(stage, t.ptr, size_t(DELTA) * H * sizeof(bf16), cudaMemcpyHostToDevice));
+        launch_int4_quantize_bf16_rows(stage, DELTA, H, m.weight, reinterpret_cast<__half*>(m.scale), m.offset, 0);
+        if (audit) {
+            if (!stage2) CUDA_CHECK(cudaMalloc(&stage2, size_t(DELTA) * H * sizeof(bf16)));
+            launch_int4_dequant_rows_bf16(m, 0, DELTA, stage2, 0);
+            std::vector<bf16> a(size_t(DELTA) * H), b(a.size());
+            CUDA_CHECK(cudaMemcpy(a.data(), stage, a.size() * sizeof(bf16), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(b.data(), stage2, b.size() * sizeof(bf16), cudaMemcpyDeviceToHost));
+            double dot = 0, na = 0, nb = 0, err = 0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                const double x = __bfloat162float(a[i]), y = __bfloat162float(b[i]);
+                dot += x * y, na += x * x, nb += y * y, err += (x - y) * (x - y);
+            }
+            min_cos = std::min(min_cos, dot / std::sqrt(na * nb));
+            max_rel = std::max(max_rel, std::sqrt(err / na));
+        }
+        pack_int4_arena_matrix(m, 0);
+    }
     template<class T> T* alloc(size_t count) {
         n = align_up(n);
         const size_t off = n;
@@ -1634,6 +1776,7 @@ struct Layout {
                 m.seg_scale2[i] = st->read_f32_scalar(p.p + ".weight_scale_2");
             }
         }
+        if (loading && is_int4) pack_int4_arena_matrix(m, 0);
         if (loading && m.scale_swizzled)
             launch_nvfp4_swizzle_scales(m.scale, m.scale_swizzled, m.N, klen, 0);
         return m;
@@ -1665,6 +1808,10 @@ void DFlash2Worker::destroy() {
     w.h_req = nullptr;
     w.h_out = nullptr;
     w.h_ing_src = w.h_ing_slot = w.h_ing_pos = nullptr;
+    if (w.audit && w.screen_on) w.print_audit("final");
+    if (w.basis_block) cudaFree(w.basis_block);
+    if (w.screen_block) cudaFree(w.screen_block);
+    w.basis_block = w.screen_block = nullptr;
     w.arena.destroy();
     delete impl_;
     impl_ = nullptr;
@@ -1672,7 +1819,8 @@ void DFlash2Worker::destroy() {
 
 void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, const RankShard& shard,
                          int dev, int max_batch, cudaStream_t stream, CublasLtRunner* blas, bool verbose,
-                         bool enable_fp8_kv) {
+                         bool enable_fp8_kv, const Nvfp4Matrix* target_lm_head, bf16* screen_scratch,
+                         size_t screen_scratch_elems) {
     destroy();
     config_ = DFlash2Config::load(dir);
     if (!blas || max_batch <= 0 || target.hidden_size != H || target.vocab_size != config_.vocab_size ||
@@ -1704,14 +1852,59 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
         w.fp8_kv = enable_fp8_kv && cc_major >= 12 && !(fp8_off && fp8_off[0] == '1');
         const bool swizzle_nvfp4 = (cc_major >= 12);
         ShardedSafetensors st(dir);
+        // Tier 2B is gated on the INT4-g256 checkpoint pair (Ada/Ampere); NVFP4 (Blackwell) never enters these branches.
+        auto env_enabled = [](const char* name) {
+            const char* v = std::getenv(name);
+            return v && std::strcmp(v, "1") == 0;
+        };
+        constexpr size_t kMinScreenScratch = size_t(1) << 22;
+        const bool d_int4 = st.has("fc.weight_packed");
+        const bool int4_pair = d_int4 && target_lm_head && target_lm_head->quant == WeightQuant::INT4_G256;
+        const bool want_audit = int4_pair && env_enabled("NVBLINK_SCREEN_AUDIT");
+        w.audit = want_audit;
+        w.conv_i4 = int4_pair && env_enabled("NVBLINK_ENABLE_INT4_CONV_PROJ");
+        if (int4_pair) {
+            uint64_t mark = 0, at = 0;
+            bool ok = true;
+            for (const char* name : kMarkTensors) {
+                if (!st.has(name)) { ok = false; break; }
+                const auto& ti = st.info(name);
+                mark = mark_add(mark, at, ti.ptr, ti.nbytes);
+            }
+            w.mark_valid = ok;
+            w.mark = mark;
+        }
+        const DraftBasis* basis = int4_pair ? draft_basis() : nullptr;
+        const bool screen_disabled = env_enabled("NVBLINK_DISABLE_SCREENED_DRAFT");
+        const bool basis_matches = basis && std::memcmp(basis->magic, "GLBASIS1", 8) == 0 &&
+                                   basis->rank == kScreenRank && basis->width == H &&
+                                   w.mark_valid && basis->drafter == w.mark;
+        const bool lm_screen_ok = target_lm_head && int4_screen_supported(*target_lm_head) &&
+                                  target_lm_head->K == H && target_lm_head->N == w.lv &&
+                                  screen_scratch && screen_scratch_elems >= kMinScreenScratch;
+        const bool alloc_screen = int4_pair && !screen_disabled && basis_matches && lm_screen_ok;
+        auto say_head = [&](const char* msg) {
+            if (verbose) std::fprintf(stderr, "[dflash2] rank %d dev %d draft head: %s\n", w.rank, w.dev, msg);
+        };
+        if (int4_pair && !alloc_screen) {
+            if (screen_disabled) say_head("full vocabulary (NVBLINK_DISABLE_SCREENED_DRAFT=1)");
+            else if (!basis_matches) say_head("full vocabulary (the static basis does not belong to this drafter checkpoint)");
+            else say_head("full vocabulary (unsupported lm_head slice or scratch)");
+        }
+        w.want = w.tp == 1 ? 256 : 224;  // QEngine pick_of(cards): scaled to the card count, not the slice
+        if (const char* e = std::getenv("NVBLINK_SCREEN_CANDS")) w.want = std::clamp(std::atoi(e), 16, kInt4ScreenList);  // diagnostic
+        double conv_cos = 1.0, conv_rel = 0.0;
         auto layout = [&](bool load) {
-            Layout a{&w.arena, 0, load, &st, swizzle_nvfp4};
+            Layout a{&w.arena, 0, load, &st, swizzle_nvfp4, w.audit};
             w.fc = a.matrix({{"fc", 0, H}}, 5 * H, 0, 5 * H);
             w.hn = a.tensor("hidden_norm.weight", H);
             w.fn = a.tensor("norm.weight", H);
-            w.hp = a.tensor("candidate_selector.hidden_projection.weight", size_t(256) * H);
-            w.pred = a.tensor("candidate_selector.predecessor_codebook", size_t(config_.vocab_size) * 256);
-            w.succ = a.tensor("candidate_selector.successor_codebook", size_t(config_.vocab_size) * 256);
+            // The candidate selector only runs on rank 0 (TP=2) / the sole rank (TP=1).
+            if (w.tp == 1 || w.rank == 0) {
+                w.hp = a.tensor("candidate_selector.hidden_projection.weight", size_t(256) * H);
+                w.pred = a.tensor("candidate_selector.predecessor_codebook", size_t(config_.vocab_size) * 256);
+                w.succ = a.tensor("candidate_selector.successor_codebook", size_t(config_.vocab_size) * 256);
+            }
             for (int i = 0; i < 5; ++i) {
                 auto& l = w.layer[i];
                 const std::string p = "layers." + std::to_string(i) + ".";
@@ -1720,31 +1913,18 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
                 l.qn = a.tensor(p + "self_attn.q_norm.weight", 128);
                 l.kn = a.tensor(p + "self_attn.k_norm.weight", 128);
                 l.ab = a.tensor(p + "attention_conv.base_kernel", 4 * H);
-                l.ak = a.tensor(p + "attention_conv.kernel_projection.weight", size_t(DELTA) * H);
                 l.mb = a.tensor(p + "mlp_conv.base_kernel", 4 * H);
-                l.mk = a.tensor(p + "mlp_conv.kernel_projection.weight", size_t(DELTA) * H);
+                if (w.conv_i4) {
+                    a.int4_conv(l.akq, p + "attention_conv.kernel_projection.weight");
+                    a.int4_conv(l.mkq, p + "mlp_conv.kernel_projection.weight");
+                } else {
+                    l.ak = a.tensor(p + "attention_conv.kernel_projection.weight", size_t(DELTA) * H);
+                    l.mk = a.tensor(p + "mlp_conv.kernel_projection.weight", size_t(DELTA) * H);
+                }
                 std::string x = p + "self_attn.";
                 const int q0 = w.rank * w.qd, k0 = w.rank * w.kd;
                 l.qkv = a.matrix({{x + "q_proj", q0, w.qd}, {x + "k_proj", k0, w.kd}, {x + "v_proj", k0, w.kd}}, H, 0, H);
-                l.kv = l.qkv;
-                l.kv.N = 2 * w.kd;
-                l.kv.num_segments = 2;
-                l.kv.seg_ends[0] = w.kd;
-                l.kv.seg_ends[1] = 2 * w.kd;
-                l.kv.seg_scale2[0] = l.qkv.seg_scale2[1];
-                l.kv.seg_scale2[1] = l.qkv.seg_scale2[2];
-                if (load) {
-                    l.kv.weight = l.qkv.weight + size_t(w.qd) * H / 2;
-                    const bool is_int4 = l.qkv.quant == WeightQuant::INT4_G256;
-                    l.kv.scale = l.qkv.scale + size_t(w.qd) * H / (is_int4 ? 256 : 16) * (is_int4 ? 2 : 1);
-                    if (l.kv.offset) l.kv.offset = l.qkv.offset + size_t(w.qd) * H / 256;
-                }
-                if (l.qkv.scale_swizzled && (w.qd % 128 == 0)) {
-                    const size_t k_tiles = ((size_t(H) / 16) + 3) / 4;
-                    l.kv.scale_swizzled = l.qkv.scale_swizzled + (size_t(w.qd) / 128) * k_tiles * 512;
-                } else {
-                    l.kv.scale_swizzled = nullptr;
-                }
+                if (load) l.kv = slice_qkvg_to_kv(l.qkv, w.qd, w.kd);
                 l.o = a.matrix({{x + "o_proj", 0, H}}, 4096, q0, w.qd);
                 x = p + "mlp.";
                 l.gu = a.matrix({{x + "gate_proj", shard.inter_start, w.li}, {x + "up_proj", shard.inter_start, w.li}}, H, 0, H);
@@ -1782,7 +1962,24 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
             w.mid = a.alloc<bf16>(n * w.li);
             w.slots = a.alloc<bf16>(nr * H);
             w.logits = a.alloc<bf16>(nr * w.lv);
-            w.hproj = a.alloc<bf16>(nr * 256);
+            if (alloc_screen) {
+                const size_t pad = (nr + 7) & ~size_t(7);
+                w.low = a.alloc<bf16>(nr * kScreenRank);
+                w.scr.q = a.alloc<uint4>(pad * H / 16);
+                w.scr.sums = a.alloc<float>(pad * (H / 256));
+                w.scr.scales = a.alloc<float>(pad);
+                w.scr.gmx = a.alloc<float>(nr * kInt4ScreenMaxGroups);
+                w.scr.list = a.alloc<int>(nr * kInt4ScreenList);
+                w.scr.count = a.alloc<int>(nr);
+                if (want_audit) {
+                    w.aud_vals = a.alloc<float>(nr * 64);
+                    w.aud_ids = a.alloc<int32_t>(nr * 64);
+                    w.aud_gvals = a.alloc<float>(nr * 64);
+                    w.aud_gids = a.alloc<int32_t>(nr * 64);
+                    w.aud_cnt = a.alloc<unsigned long long>(16);
+                }
+            }
+            if (w.tp == 1 || w.rank == 0) w.hproj = a.alloc<bf16>(nr * 256);
             w.ids = a.alloc<int32_t>(n);
             w.req = a.alloc<DFlash2DraftRequest>(max_batch);
             w.d_out = a.alloc<DFlash2DraftResult>(max_batch);
@@ -1790,12 +1987,17 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
             w.globalids = a.alloc<int32_t>(nr * 64);
             w.localvals = a.alloc<float>(nr * 64);
             w.globalvals = a.alloc<float>(nr * 64);
+            if (load) conv_cos = a.min_cos, conv_rel = a.max_rel;
             return a.n;
         };
         const size_t bytes = layout(false);
         w.arena.init(dev, bytes);
         layout(true);
         CUDA_CHECK(cudaDeviceSynchronize());
+        if (w.audit && w.conv_i4 && verbose)
+            std::fprintf(stderr, "[dflash2] rank %d conv_proj INT4 audit: min weight cosine vs BF16 = %.6f, max relative RMS error = %.4f\n",
+                         w.rank, conv_cos, conv_rel);
+        if (w.aud_cnt) CUDA_CHECK(cudaMemset(w.aud_cnt, 0, 16 * sizeof(unsigned long long)));
         w.arena.offset = bytes;
         CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&w.h_req), sizeof(DFlash2DraftRequest) * max_batch,
                                  cudaHostAllocPortable));
@@ -1810,9 +2012,113 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
         CUDA_CHECK(cudaEventCreateWithFlags(&w.ing_done, cudaEventDisableTiming));
         if (verbose) std::fprintf(stderr, "[dflash2] rank %d dev %d allocated %zu bytes (KV ring %s)\n", w.rank, w.dev, bytes,
                                      w.fp8_kv ? "FP8 E4M3" : "FP16");
+        if (alloc_screen) {
+            build_screen(*target_lm_head, screen_scratch, screen_scratch_elems, verbose);
+        }
     } catch (...) {
         destroy();
         throw;
+    }
+}
+
+// Builds the rank-768 screen of this rank's lm_head slice (QEngine load_screen, MIT): screen[t][b] = lm[t] . basis[b],
+// as an INT4-g256 [lv, 768] matrix in the QE layout. Each rank screens only its own vocabulary slice.
+void DFlash2Worker::build_screen(const Nvfp4Matrix& lm, bf16* scratch, size_t scratch_n, bool verbose) {
+    auto& w = *impl_;
+    w.screen_on = false;
+    const DraftBasis* b = draft_basis();
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
+    CUDA_CHECK(cudaSetDevice(w.dev));
+    if (w.blas->stream != w.stream) {
+        w.blas->stream = w.stream;
+        CUBLAS_CHECK(cublasSetStream(w.blas->handle, w.stream));
+    }
+    const int hn = lm.N, G = H / 256, R = kScreenRank;
+    // 1. the basis: raw INT4 (dequantised to BF16 once for the build), then QE layout in place
+    const size_t bwb = size_t(R) * H / 2, bsb = size_t(R) * G * 2;
+    CUDA_CHECK(cudaMalloc(&w.basis_block, align_up(bwb) + 2 * align_up(bsb)));
+    auto* bp = static_cast<uint8_t*>(w.basis_block);
+    w.basis = Nvfp4Matrix{};
+    w.basis.quant = WeightQuant::INT4_G256;
+    w.basis.N = R, w.basis.K = H, w.basis.num_segments = 1, w.basis.seg_ends[0] = R;
+    w.basis.weight = bp;
+    w.basis.scale = bp + align_up(bwb);
+    w.basis.offset = reinterpret_cast<__half*>(bp + align_up(bwb) + align_up(bsb));
+    CUDA_CHECK(cudaMemcpyAsync(w.basis.weight, b->codes(), bwb, cudaMemcpyHostToDevice, w.stream));
+    CUDA_CHECK(cudaMemcpyAsync(w.basis.scale, b->scales(), bsb, cudaMemcpyHostToDevice, w.stream));
+    CUDA_CHECK(cudaMemcpyAsync(w.basis.offset, b->offsets(), bsb, cudaMemcpyHostToDevice, w.stream));
+    DevBuf<bf16> basis_buf(size_t(R) * H);
+    bf16* const basis_bf16 = basis_buf.p;
+    launch_int4_dequant_rows_bf16(w.basis, 0, R, basis_bf16, w.stream);
+    pack_int4_arena_matrix(w.basis, w.stream);
+    // 2. the screen: [lv, 768] = lm_head slice x basis^T. Vocabulary rows are processed in tiles of kTile through the
+    // INT8-MMA product, 128 basis rows at a time, so the temporaries stay a few MB (not [lv, 768] BF16).
+    const size_t swb = size_t(hn) * R / 2, ssb = size_t(hn) * (R / 256) * 2;
+    CUDA_CHECK(cudaMalloc(&w.screen_block, align_up(swb) + 2 * align_up(ssb)));
+    auto* sp = static_cast<uint8_t*>(w.screen_block);
+    w.screen = Nvfp4Matrix{};
+    w.screen.quant = WeightQuant::INT4_G256;
+    w.screen.N = hn, w.screen.K = R, w.screen.num_segments = 1, w.screen.seg_ends[0] = hn;
+    w.screen.weight = sp;
+    w.screen.scale = sp + align_up(swb);
+    w.screen.offset = reinterpret_cast<__half*>(sp + align_up(swb) + align_up(ssb));
+    constexpr int kTile = 4096;  // multiple of the 16-row QE tile
+    DevBuf<bf16> slab(size_t(128) * kTile), proj(size_t(kTile) * R);
+    for (int r0 = 0; r0 < hn; r0 += kTile) {
+        const int tn = std::min(kTile, hn - r0);
+        // Zero-copy row view of the packed QE-layout lm_head (as slice_qkvg_to_kv does for K/V rows).
+        Nvfp4Matrix view{};
+        view.quant = WeightQuant::INT4_G256;
+        view.N = tn, view.K = lm.K, view.num_segments = 1, view.seg_ends[0] = tn;
+        view.weight = lm.weight + size_t(r0) * (size_t(lm.K) >> 1);
+        view.int4_so = lm.int4_so + size_t(r0 / 16) * (lm.K / 256) * 8;
+        for (int i = 0; i < R / 128; ++i) {
+            launch_int4_linear(view, basis_bf16 + size_t(i) * 128 * H, slab.p, 128, scratch, scratch_n, *w.blas, w.stream);
+            launch_transpose_slab_bf16(slab.p, 128, tn, proj.p, R, i * 128, w.stream);
+        }
+        launch_int4_quantize_bf16_rows(proj.p, tn, R, w.screen.weight + size_t(r0) * R / 2,
+                                       reinterpret_cast<__half*>(w.screen.scale) + size_t(r0) * (R / 256),
+                                       w.screen.offset + size_t(r0) * (R / 256), w.stream);
+    }
+    double cos_min = 1.0, rel_max = 0.0;
+    if (w.audit) {
+        // G1: dequantised screen rows vs the host dot products lm_row . basis_row (sampled tokens)
+        constexpr int kRows = 16;
+        DevBuf<bf16> d_lm_buf(size_t(kRows) * H), d_sc_buf(size_t(kRows) * R);
+        bf16* const d_lm = d_lm_buf.p;
+        bf16* const d_sc = d_sc_buf.p;
+        std::vector<bf16> hb(size_t(R) * H), hl(size_t(kRows) * H), hs(size_t(kRows) * R);
+        CUDA_CHECK(cudaMemcpyAsync(hb.data(), basis_bf16, hb.size() * sizeof(bf16), cudaMemcpyDeviceToHost, w.stream));
+        for (int part = 0; part < 3; ++part) {
+            const int row0 = std::min(hn - kRows, (hn / 2) * part);
+            launch_int4_dequant_rows_bf16(lm, row0, kRows, d_lm, w.stream);
+            // dequantise the raw screen rows before they are packed (raw layout)
+            launch_int4_dequant_rows_bf16(w.screen, row0, kRows, d_sc, w.stream);
+            CUDA_CHECK(cudaMemcpyAsync(hl.data(), d_lm, hl.size() * sizeof(bf16), cudaMemcpyDeviceToHost, w.stream));
+            CUDA_CHECK(cudaMemcpyAsync(hs.data(), d_sc, hs.size() * sizeof(bf16), cudaMemcpyDeviceToHost, w.stream));
+            CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            double dot = 0, na = 0, nb = 0, err = 0;
+            for (int t = 0; t < kRows; ++t)
+                for (int j = 0; j < R; ++j) {
+                    double ref = 0;
+                    for (int k = 0; k < H; ++k) ref += double(__bfloat162float(hl[size_t(t) * H + k])) * __bfloat162float(hb[size_t(j) * H + k]);
+                    const double got = __bfloat162float(hs[size_t(t) * R + j]);
+                    dot += ref * got, na += ref * ref, nb += got * got, err += (ref - got) * (ref - got);
+                }
+            cos_min = std::min(cos_min, dot / std::sqrt(na * nb));
+            rel_max = std::max(rel_max, std::sqrt(err / na));
+        }
+    }
+    pack_int4_arena_matrix(w.screen, w.stream);
+    CUDA_CHECK(cudaStreamSynchronize(w.stream));
+    w.screen_on = true;
+    if (verbose) {
+        std::fprintf(stderr, "[dflash2] rank %d dev %d draft head: rank-%d screen over %d tokens (%.1f MB + %.1f MB basis), %d candidates/place, built in %.2f s",
+                     w.rank, w.dev, R, hn, (align_up(swb) + 2 * align_up(ssb)) / 1e6, (align_up(bwb) + 2 * align_up(bsb)) / 1e6, w.want,
+                     std::chrono::duration<double>(clock::now() - t0).count());
+        if (w.audit) std::fprintf(stderr, "; screen audit: cosine(screen, lm.basis)=%.5f relRMS=%.4f", cos_min, rel_max);
+        std::fprintf(stderr, "\n");
     }
 }
 
@@ -1977,9 +2283,13 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
         const char* v = std::getenv("NVBLINK_DISABLE_DFLASH_SHORT_BLOCK");
         return v != nullptr && v[0] == '1';
     }();
-    const int block_n = (!short_block_disabled && stride_s <= 7) ? 8 : 16;
+    // Width-specific block: anchor + stride_s proposal slots. The FP8-KV (sm_120) kernels keep the 8-row minimum;
+    // the FP16-KV path (INT4 / pre-Blackwell) runs exactly stride_s + 1 rows (4, 8 or 16) per request.
+    const int block_n = short_block_disabled ? 16 : (w.fp8_kv ? (stride_s <= 7 ? 8 : 16) : stride_s + 1);
     const int N = B * block_n, S = B * stride_s, qh = w.qd / 128, kh = w.kd / 128;
     const int splits = B == 1 ? 8 : B <= 8 ? 4 : B <= 16 ? 2 : 1;
+    const bool screened = w.screen_on && lm.N == w.lv && lm.K == H && int4_screen_supported(lm) && scratch &&
+                          scratch_n >= (size_t(1) << 22);
     std::memcpy(w.h_req, reqs.data(), sizeof(DFlash2DraftRequest) * B);
     CUDA_CHECK(cudaMemcpyAsync(w.req, w.h_req, sizeof(DFlash2DraftRequest) * B, cudaMemcpyHostToDevice, w.stream));
 
@@ -2006,7 +2316,8 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
             const size_t nh = size_t(N) * H;
             if (l) add_norm_kernel<<<N, 256, 0, w.stream>>>(w.x, w.res, a.in, w.x, H, config_.rms_norm_eps);
             else launch_rmsnorm(w.res, a.in, w.x, N, H, config_.rms_norm_eps, false, w.stream);
-            w.blas->gemm_bf16_nt(N, DELTA, H, w.x, H, a.ak, H, w.delta, DELTA);
+            if (w.conv_i4) launch_int4_linear(a.akq, w.x, w.delta, N, scratch, scratch_n, *w.blas, w.stream);
+            else w.blas->gemm_bf16_nt(N, DELTA, H, w.x, H, a.ak, H, w.delta, DELTA);
             uint32_t* amax_qkv = amax_for(a.qkv, N);
             conv_kernel<<<(nh / 8 + 255) / 256, 256, 0, w.stream>>>(
                 w.x, w.tmp, a.ab, w.delta, 0, N, block_n, amax_qkv);
@@ -2031,7 +2342,8 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
             if (w.tp == 2) launch_allreduce_bf16_2gpu(*comm, w.rank, w.tmp, w.tmp, int(nh), w.stream);
             conv_kernel<<<(nh / 8 + 255) / 256, 256, 0, w.stream>>>(w.tmp, w.x, a.ab, w.delta, 1, N, block_n);
             add_norm_kernel<<<N, 256, 0, w.stream>>>(w.x, w.res, a.post, w.x, H, config_.rms_norm_eps);
-            w.blas->gemm_bf16_nt(N, DELTA, H, w.x, H, a.mk, H, w.delta, DELTA);
+            if (w.conv_i4) launch_int4_linear(a.mkq, w.x, w.delta, N, scratch, scratch_n, *w.blas, w.stream);
+            else w.blas->gemm_bf16_nt(N, DELTA, H, w.x, H, a.mk, H, w.delta, DELTA);
             uint32_t* amax_gu = amax_for(a.gu, N);
             conv_kernel<<<(nh / 8 + 255) / 256, 256, 0, w.stream>>>(
                 w.x, w.tmp, a.mb, w.delta, 0, N, block_n, amax_gu);
@@ -2048,8 +2360,15 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
         const size_t extract_items = size_t(S) * (H / 8);
         extract_kernel<<<(extract_items + 255) / 256, 256, 0, w.stream>>>(
             w.x, w.slots, S, stride_s, block_n);
-        launch_nvfp4_linear(lm, w.slots, w.logits, S, scratch, scratch_n, *w.blas, w.stream);
-        top64_kernel<<<S, 512, 0, w.stream>>>(w.logits, w.localvals, w.localids, w.lv, w.vstart);
+        if (screened) {
+            // slots @ basis^T -> [S, 768]; low @ screen^T -> [S, lv] scores; candidates -> exact INT4 logits -> top-16
+            launch_int4_linear(w.basis, w.slots, w.low, S, scratch, scratch_n, *w.blas, w.stream);
+            launch_int4_linear(w.screen, w.low, w.logits, S, scratch, scratch_n, *w.blas, w.stream);
+            launch_int4_screen_head(lm, w.slots, w.logits, S, w.vstart, w.want, w.scr, w.localvals, w.localids, w.stream);
+        } else {
+            launch_nvfp4_linear(lm, w.slots, w.logits, S, scratch, scratch_n, *w.blas, w.stream);
+            top64_kernel<<<S, 512, 0, w.stream>>>(w.logits, w.localvals, w.localids, w.lv, w.vstart);
+        }
         const float* vals = w.localvals;
         const int32_t* ids = w.localids;
         if (w.tp == 2) {
@@ -2057,13 +2376,25 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
             vals = w.globalvals;
             ids = w.globalids;
         }
+        if (screened && w.audit) {
+            // Audit: the same step through the full-vocabulary head (same slots), compared per rank (local top-16)
+            // and, after the same exchange, for the merged global top-16 on rank 0.
+            launch_nvfp4_linear(lm, w.slots, w.logits, S, scratch, scratch_n, *w.blas, w.stream);
+            top64_kernel<<<S, 512, 0, w.stream>>>(w.logits, w.aud_vals, w.aud_ids, w.lv, w.vstart);
+            screen_audit_kernel<<<S, 16, 0, w.stream>>>(w.localvals, w.localids, w.aud_vals, w.aud_ids, w.aud_cnt);
+            if (w.tp == 2) {
+                launch_top16_reduce_rank0_2gpu(*comm, w.rank, w.aud_vals, w.aud_ids, w.aud_gvals, w.aud_gids, S, w.stream);
+                if (w.rank == 0)
+                    screen_audit_kernel<<<S, 16, 0, w.stream>>>(w.globalvals, w.globalids, w.aud_gvals, w.aud_gids, w.aud_cnt + 8);
+            }
+        }
         if (w.tp == 1 || w.rank == 0) {
             w.blas->gemm_bf16_nt(S, 256, H, w.slots, H, w.hp, H, w.hproj, 256);
             selector_kernel<<<B, 256, 0, w.stream>>>(w.hproj, w.pred, w.succ, vals, ids, w.req, w.d_out, stride_s);
         }
     };
 
-    const bool graphs_enabled = std::getenv("NVBLINK_DISABLE_DRAFT_GRAPHS") == nullptr;
+    const bool graphs_enabled = std::getenv("NVBLINK_DISABLE_DRAFT_GRAPHS") == nullptr && !(screened && w.audit);
     if (graphs_enabled) {
         const DraftGraphKey key{B, stride_s, block_n, embed.weight, lm.weight, scratch, comm, scratch_n};
         auto& entry = w.graphs[key];
@@ -2093,5 +2424,6 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
     CUDA_CHECK(cudaStreamSynchronize(w.stream));
     if (w.tp == 1 || w.rank == 0)
         std::memcpy(results.data(), w.h_out, sizeof(DFlash2DraftResult) * B);
+    if (screened && w.audit && (++w.aud_calls % 200) == 0) w.print_audit("running");
 }
 } // namespace nvb

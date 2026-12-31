@@ -1000,7 +1000,7 @@ int run_serve_daemon(const ServeConfig& sc) {
         vb.group=group;
         vb.dreqs.reserve(group.size());
         vb.any_stoch = std::any_of(group.begin(), group.end(), [](const Req& r) { return r->cmd.temperature > 0.0f; });
-        vb.ze_tree = vb.any_stoch && !ze_disabled;
+        vb.ze_tree = !ze_disabled;
         vb.tree = vb.ze_tree || force_tree;
         for(auto& r:group){
             // Uniform nd across the batch keeps tree node counts equal so batched verify graphs stay valid;
@@ -1017,7 +1017,7 @@ int run_serve_daemon(const ServeConfig& sc) {
             dr.temperature = r->cmd.temperature;
             dr.seed = r->cmd.seed;
             dr.ze_beta = ze_beta;
-            dr.use_tree = vb.ze_tree && r->cmd.temperature > 0.0f;
+            dr.use_tree = vb.ze_tree;
             vb.dreqs.push_back(dr);
         }
         vb.t0 = Clock::now();
@@ -1198,12 +1198,17 @@ int run_serve_daemon(const ServeConfig& sc) {
                 path.push_back(0);
                 int u = 0;
                 while (true) {
-                    const float* row_v = vres.topk64_vals.data() + size_t(lo + off + u) * 64;
-                    const int32_t* row_i = vres.topk64_ids.data() + size_t(lo + off + u) * 64;
-                    TargetTopProbs tp = build_target_probs(row_v, row_i, r->cmd.temperature,
-                                                           r->cmd.top_p, r->cmd.top_k);
-                    const int32_t z = sample_exp_race(tp.ids, tp.probs, tp.count, r->cmd.seed,
-                                                      uint64_t(p0 + dr.node_depth[u] + 1));
+                    int32_t z;
+                    if (r->cmd.temperature <= 0.0f) {
+                        z = vres.argmax_ids[lo + off + u];
+                    } else {
+                        const float* row_v = vres.topk64_vals.data() + size_t(lo + off + u) * 64;
+                        const int32_t* row_i = vres.topk64_ids.data() + size_t(lo + off + u) * 64;
+                        TargetTopProbs tp = build_target_probs(row_v, row_i, r->cmd.temperature,
+                                                               r->cmd.top_p, r->cmd.top_k);
+                        z = sample_exp_race(tp.ids, tp.probs, tp.count, r->cmd.seed,
+                                            uint64_t(p0 + dr.node_depth[u] + 1));
+                    }
                     batch_emit.push_back(z);
                     ++r->emitted;
                     ++generated;

@@ -1092,7 +1092,7 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
         pw = 1.0 if c >= 12 else 1.35 if c >= 10 else 0.45 if c >= 9 else .10 if c >= 8.9 else .08 if c >= 8.6 else .20 if c >= 8 else .08
         dw = 1.0 if c >= 12 else 1.40 if c >= 10 else 1.15 if c >= 9 else .28 if c >= 8.9 else .25 if c >= 8.6 else .55 if c >= 8 else .25
         if use_int4 and 8.6 <= c < 12:
-            pw = .135 if c >= 8.9 else .115
+            pw = .175 if c >= 8.9 else .115
             dw = .28 if c >= 8.9 else .25
         if g.mem_clock_mhz > 0 and c not in (8.0, 9.0, 10.0) and g.mem_mib < 70000:
             ref_clk = 14000.0 if c >= 12 else 9500.0 if c >= 8.9 else 7500.0
@@ -1121,7 +1121,7 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
         if use_int4:
             specs[-1]['use_int4'] = True
             if tp == 2 and (group[0].compute_cap != group[1].compute_cap or group[0].mem_mib != group[1].mem_mib):
-                balance = [math.sqrt(scores[i][0]) * (usable_mib(group[i]) / 1024) for i in range(2)]
+                balance = [scores[i][0] * math.sqrt(usable_mib(group[i]) / 1024) for i in range(2)]
                 fraction = balance[0] / sum(balance)
                 specs[-1]['tp_split'] = round(max(.35, min(.65, fraction)), 2)
     if not specs:
