@@ -103,3 +103,178 @@ async def test_router_pull_queue_and_cancel():
     with pytest.raises(asyncio.CancelledError):
         await task4
     assert len(router._cold_queue) == 0
+
+
+async def test_router_no_short_prompt_vacuuming():
+    from nvblink.serve import ReplicaEndpoint, ReplicaRouter, block_hashes
+    class Client:
+        connected = True
+        ready = {'max_context': 131072, 'gpu_kv_tokens': 200000, 'max_batch': 48}
+    g1 = ReplicaEndpoint('gpu-1', Client(), prefill_weight=1.0, decode_weight=1.0)
+    g3 = ReplicaEndpoint('gpu-3', Client(), prefill_weight=1.0, decode_weight=1.0)
+    router = ReplicaRouter([g1, g3])
+
+    # gpu-1 takes a large 50K prompt; 12 short 2.1K prompts arrive while gpu-1 is busy.
+    big = list(range(50000))
+    ep_big, w_big = await router.acquire(big, block_hashes(big))
+    assert ep_big is g1
+
+    shorts = [list(range(100000 + k * 3000, 100000 + k * 3000 + 2100)) for k in range(12)]
+    tasks = [asyncio.create_task(router.acquire(t, block_hashes(t))) for t in shorts]
+    await asyncio.sleep(0.01)
+
+    # gpu-3 packs at most 2 short prompts (<4K prefill), leaving 10 queued rather than vacuuming 4.
+    done_initial = [t for t in tasks if t.done()]
+    assert len(done_initial) == 2
+    assert g3.in_flight_prefill_reqs == 2
+    assert len(router._cold_queue) == 10
+
+    # Finishing 1 of gpu-3's two short prompts while ahead of gpu-1 does not pack another.
+    ep_s0, w_s0 = done_initial[0].result()
+    assert ep_s0 is g3
+    g3.in_flight_prefill_tokens -= w_s0
+    router.on_prefill_done(g3, w_s0, 2100, 10000.0)
+    await asyncio.sleep(0.01)
+    assert g3.in_flight_prefill_reqs == 1
+    assert len(router._cold_queue) == 10
+
+    # Finishing gpu-3's second short prompt lets idle gpu-3 pull exactly 1 prompt (no starvation, no packing while ahead).
+    ep_s1, w_s1 = done_initial[1].result()
+    assert ep_s1 is g3
+    g3.in_flight_prefill_tokens -= w_s1
+    router.on_prefill_done(g3, w_s1, 2100, 10000.0)
+    await asyncio.sleep(0.01)
+    assert g3.in_flight_prefill_reqs == 1
+    assert len(router._cold_queue) == 9
+
+    # Once gpu-1 finishes its 50K prompt, trailing gpu-1 packs 2 short prompts (catching up to 3 agents),
+    # which removes gpu-3's lead so gpu-3 also packs its 2nd prompt (both GPUs now running 2 packed prompts).
+    g1.in_flight_prefill_tokens -= w_big
+    router.on_prefill_done(g1, w_big, 50000, 10000.0)
+    await asyncio.sleep(0.01)
+    assert g1.in_flight_prefill_reqs == 2
+    assert g3.in_flight_prefill_reqs == 2
+    assert len(router._cold_queue) == 6
+
+    for t in tasks:
+        if not t.done():
+            t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_router_staggered_turn0_and_hetero_fast_balance():
+    from nvblink.serve import ReplicaEndpoint, ReplicaRouter, block_hashes
+    class Client:
+        connected = True
+        ready = {'max_context': 131072, 'gpu_kv_tokens': 200000, 'max_batch': 48}
+
+    # Identical fast GPUs with staggered arrivals (all prior agents in client think-time): exact 23/22 split.
+    g1 = ReplicaEndpoint('gpu-1', Client(), prefill_weight=1.0, decode_weight=1.0)
+    g3 = ReplicaEndpoint('gpu-3', Client(), prefill_weight=1.0, decode_weight=1.0)
+    router = ReplicaRouter([g1, g3])
+    counts = {'gpu-1': 0, 'gpu-3': 0}
+    for k in range(45):
+        toks = list(range(200000 + k * 3000, 200000 + k * 3000 + 2100))
+        ep, w = await router.acquire(toks, block_hashes(toks))
+        counts[ep.name] += 1
+        # Simulate slight floating-point residue before prefill completion + full request completion.
+        ep.in_flight_prefill_tokens -= (w - 1e-12)
+        router.on_prefill_done(ep, w, len(toks), 10000.0)
+        assert ep.in_flight_prefill_tokens == 0.0
+        router.on_decode_done(ep, 64, 400.0)
+        ep.in_flight_reqs -= 1
+        ep.in_flight_tokens -= len(toks)
+    assert abs(counts['gpu-1'] - counts['gpu-3']) == 1
+
+    # Heterogeneous fast GPUs (2.0 vs 1.2 -> same 1.0:0.6 ratio, verifying scale invariance): 25/15 split.
+    fast_hi = ReplicaEndpoint('fast-hi', Client(), prefill_weight=2.0, decode_weight=2.0)
+    fast_lo = ReplicaEndpoint('fast-lo', Client(), prefill_weight=1.2, decode_weight=1.2)
+    hrouter = ReplicaRouter([fast_hi, fast_lo])
+    hcounts = {'fast-hi': 0, 'fast-lo': 0}
+    for k in range(40):
+        toks = list(range(500000 + k * 3000, 500000 + k * 3000 + 2100))
+        ep, w = await hrouter.acquire(toks, block_hashes(toks))
+        hcounts[ep.name] += 1
+        ep.in_flight_prefill_tokens -= w
+        hrouter.on_prefill_done(ep, w, len(toks), 10000.0)
+        hrouter.on_decode_done(ep, 64, 400.0)
+        ep.in_flight_reqs -= 1
+        ep.in_flight_tokens -= len(toks)
+    assert hcounts == {'fast-hi': 25, 'fast-lo': 15}
+
+
+async def test_router_cancel_after_dispatch_rolls_back_sticky():
+    from nvblink.serve import ReplicaEndpoint, ReplicaRouter, block_hashes
+    class Client:
+        connected = True
+        ready = {'max_context': 131072, 'gpu_kv_tokens': 200000, 'max_batch': 24}
+    g1 = ReplicaEndpoint('gpu-1', Client())
+    g3 = ReplicaEndpoint('gpu-3', Client())
+    router = ReplicaRouter([g1, g3])
+
+    t1 = list(range(10000))
+    t2 = list(range(10000, 20000))
+    ep1, w1 = await router.acquire(t1, block_hashes(t1))
+    ep2, w2 = await router.acquire(t2, block_hashes(t2))
+    assert ep1 is g1 and ep2 is g3
+
+    t3 = list(range(30000, 40000))
+    task3 = asyncio.create_task(router.acquire(t3, block_hashes(t3)))
+    await asyncio.sleep(0.01)
+    assert not task3.done()
+
+    sa_before = g1.sticky_agents
+    sw_before = g1.sticky_work
+    # Finishing ep1 resolves task3's inner future synchronously; cancelling task3 before it resumes rolls back sticky state.
+    g1.in_flight_prefill_tokens -= w1
+    router.on_prefill_done(g1, w1, len(t1), 10000.0)
+    assert g1.in_flight_prefill_reqs == 1
+    task3.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task3
+    assert g1.in_flight_prefill_reqs == 0
+    assert g1.in_flight_prefill_tokens == 0.0
+    assert g1.in_flight_reqs == 1
+    assert g1.sticky_agents == pytest.approx(sa_before, abs=1e-2)
+    assert g1.sticky_work == pytest.approx(sw_before, abs=1e-2)
+
+
+async def test_router_ineligible_peer_and_aged_active_load():
+    import time
+    from nvblink.serve import ReplicaEndpoint, ReplicaRouter, block_hashes
+    class SmallKvClient:
+        connected = True
+        ready = {'max_context': 131072, 'gpu_kv_tokens': 1000, 'max_batch': 24}
+    class BigClient:
+        connected = True
+        ready = {'max_context': 131072, 'gpu_kv_tokens': 200000, 'max_batch': 24}
+
+    # Peer ineligible for queued items (small KV pool) must not throttle big peer from packing 2 short prompts.
+    small = ReplicaEndpoint('small', SmallKvClient())
+    big = ReplicaEndpoint('big', BigClient())
+    big.sticky_agents = 5.0
+    big.sticky_ts = time.monotonic()
+    router = ReplicaRouter([small, big])
+    p1 = list(range(2048))
+    p2 = list(range(4096, 6144))
+    t1 = asyncio.create_task(router.acquire(p1, block_hashes(p1)))
+    t2 = asyncio.create_task(router.acquire(p2, block_hashes(p2)))
+    ep1, _ = await asyncio.wait_for(t1, timeout=1.0)
+    ep2, _ = await asyncio.wait_for(t2, timeout=1.0)
+    assert ep1 is big and ep2 is big
+    assert big.in_flight_prefill_reqs == 2
+
+    # Aged active decode conversations (high in_flight_reqs, decayed sticky_agents) still deflect new cold arrivals.
+    g1 = ReplicaEndpoint('gpu-1', BigClient())
+    g3 = ReplicaEndpoint('gpu-3', BigClient())
+    now = time.monotonic()
+    g1.in_flight_reqs = 8
+    g1.sticky_agents = 0.5
+    g1.sticky_ts = now
+    g3.in_flight_reqs = 2
+    g3.sticky_agents = 2.0
+    g3.sticky_ts = now
+    router2 = ReplicaRouter([g1, g3])
+    p3 = list(range(10000, 12048))
+    ep3, _ = await router2.acquire(p3, block_hashes(p3))
+    assert ep3 is g3
