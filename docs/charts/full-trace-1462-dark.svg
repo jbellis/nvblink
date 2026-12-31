@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 548" width="860" height="548" role="img" aria-label="Full-length 1,462-turn coding traces (prompts up to 98K tokens, 95% cache hit, 2s think pause). nvblink on 1x B5000 reaches 184.8 turns/min (7.9 min wall, 1,009 output tok/s, 12.5 ms ITL) — 4.51x faster than Splash 1.9 on Apple M5 Max (41.0 turns/min, 35.6 min wall, 222 output tok/s, 52.3 ms ITL). Campaign 7 improves over pre-C7 master: proxy10 +18.4% (210.4 to 249.2 turns/min), full45 warm TTFT max 2.8x lower (19.5s to 7.0s) and p99 1.8x lower (9.4s to 5.2s), agent completion span p75 -13.5% (373s to 323s) and p50 -10.8% (281s to 251s), and decode ITL p50 -17.3% on full45 (15.1 to 12.5 ms) and -20.6% on warm inter12 (9.7 to 7.7 ms).">
+  <title>Full-length 1,462-turn coding-agent traces and Campaign 7 gains</title>
+  <rect width="860" height="548" fill="#151515" />
+  <text x="28.0" y="36.0" fill="#e2e1d8" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="19">Full 1,462-turn traces (up to 98K context): 4.5× over M5 Max, 2.8× lower tail TTFT</text>
+  <text x="28.0" y="57.0" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12.2">45 unclipped multi-turn coding agents (39.5M prompt tokens, 95% cache hit, 2 s think pause, max 1,024 tok, 0 failures, 100% valid tools)</text>
+  <text x="28.0" y="89.0" fill="#e2e1d8" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="14" font-weight="600">Full-Trace Throughput (1,462 turns)</text>
+  <text x="192.0" y="118.0" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" font-weight="700" text-anchor="end">nvblink (Campaign 7)</text>
+  <text x="192.0" y="132.0" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="end">1× B5000 · B=48 · FP8 KV</text>
+  <rect x="205.0" y="110.0" width="300.3" height="19.0" fill="#fc8d62" />
+  <text x="515.3" y="123.5" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13"><tspan fill="#fc8d62" font-size="13.5" font-weight="700">184.8 turns/min</tspan><tspan fill="#a3a29a" font-size="12" dx="9">7.9 min wall · 1,009 out tok/s</tspan></text>
+  <text x="192.0" y="161.0" fill="#e2e1d8" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13.5" font-style="italic" text-anchor="end">Splash 1.9 *</text>
+  <text x="192.0" y="175.0" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="end">Apple M5 Max 48 GB · c=32</text>
+  <rect x="205.0" y="153.0" width="66.6" height="19.0" fill="#262623" stroke="#85857e" stroke-width="1.0" stroke-dasharray="3 2" />
+  <text x="281.6" y="166.5" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13"><tspan fill="#e2e1d8" font-size="13">41.0 turns/min</tspan><tspan fill="#a3a29a" font-size="12" dx="9">35.6 min wall · 222 out tok/s  (nvblink 4.51×)</tspan></text>
+  <line x1="271.6" y1="187.0" x2="505.3" y2="187.0" stroke="#4c4c47" stroke-width="0.85" />
+  <line x1="271.6" y1="187.0" x2="271.6" y2="191.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="271.6" y="202.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">41</text>
+  <line x1="367.5" y1="187.0" x2="367.5" y2="191.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="367.5" y="202.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">100</text>
+  <line x1="448.8" y1="187.0" x2="448.8" y2="191.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="448.8" y="202.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">150</text>
+  <line x1="505.3" y1="187.0" x2="505.3" y2="191.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="505.3" y="202.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">184.8 t/m</text>
+  <text x="832.0" y="202.5" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11.5" font-style="italic" text-anchor="end">Wall time floored by 70-turn Agent 0&#x27;s 138 s think pause</text>
+  <line x1="28.0" y1="224.0" x2="832.0" y2="224.0" stroke="#2a2a27" stroke-width="1.0" />
+  <text x="28.0" y="250.0" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13"><tspan fill="#e2e1d8" font-size="14" font-weight="600">Campaign 7 Impact vs. pre-C7 master (1× B5000)</tspan><tspan fill="#a3a29a" font-size="11.5" font-style="italic" dx="14">○ pre-C7 master (B=32, FP16 draft)  →  ● Campaign 7 (B=48, FP8 draft)</tspan></text>
+  <text x="28.0" y="280.0" fill="#e2e1d8" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13" font-weight="600">10-Turn Proxy Throughput (900t mean)</text>
+  <text x="416.0" y="280.0" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="end">higher is better →</text>
+  <text x="102.0" y="313.0" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12" text-anchor="end">raw t/m</text>
+  <line x1="136.1" y1="309.0" x2="322.0" y2="309.0" stroke="#fc8d62" stroke-width="2.2" />
+  <polygon points="317.5,309.0 311.5,305.8 311.5,312.2" fill="#fc8d62" />
+  <circle cx="136.1" cy="309.0" r="3.8" fill="#151515" stroke="#787872" stroke-width="1.6" />
+  <circle cx="322.0" cy="309.0" r="4.2" fill="#fc8d62" />
+  <text x="136.1" y="300.5" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11" text-anchor="middle">210.4</text>
+  <text x="322.0" y="300.5" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11.5" font-weight="700" text-anchor="middle">249.2</text>
+  <text x="416.0" y="313.0" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12" font-weight="700" text-anchor="end">+18.4%</text>
+  <text x="102.0" y="346.0" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12" text-anchor="end">norm t/m</text>
+  <line x1="136.1" y1="342.0" x2="316.0" y2="342.0" stroke="#fc8d62" stroke-width="2.2" />
+  <polygon points="311.5,342.0 305.5,338.8 305.5,345.2" fill="#fc8d62" />
+  <circle cx="136.1" cy="342.0" r="3.8" fill="#151515" stroke="#787872" stroke-width="1.6" />
+  <circle cx="316.0" cy="342.0" r="4.2" fill="#fc8d62" />
+  <text x="136.1" y="333.5" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11" text-anchor="middle">210.4</text>
+  <text x="316.0" y="333.5" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11.5" font-weight="700" text-anchor="middle">247.9</text>
+  <text x="416.0" y="346.0" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12" font-weight="700" text-anchor="end">+17.8%</text>
+  <line x1="136.1" y1="360.0" x2="322.0" y2="360.0" stroke="#4c4c47" stroke-width="0.85" />
+  <line x1="136.1" y1="360.0" x2="136.1" y2="364.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="136.1" y="375.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">210.4</text>
+  <line x1="230.0" y1="360.0" x2="230.0" y2="364.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="230.0" y="375.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">230</text>
+  <line x1="322.0" y1="360.0" x2="322.0" y2="364.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="322.0" y="375.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">249.2</text>
+  <text x="444.0" y="280.0" fill="#e2e1d8" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13" font-weight="600">Full-Trace Warm TTFT Tail</text>
+  <text x="832.0" y="280.0" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="end">← lower is better</text>
+  <text x="518.0" y="313.0" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12" text-anchor="end">max TTFT</text>
+  <line x1="745.1" y1="309.0" x2="568.2" y2="309.0" stroke="#fc8d62" stroke-width="2.2" />
+  <polygon points="572.7,309.0 578.7,305.8 578.7,312.2" fill="#fc8d62" />
+  <circle cx="745.1" cy="309.0" r="3.8" fill="#151515" stroke="#787872" stroke-width="1.6" />
+  <circle cx="568.2" cy="309.0" r="4.2" fill="#fc8d62" />
+  <text x="745.1" y="300.5" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11" text-anchor="middle">19.5s</text>
+  <text x="568.2" y="300.5" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11.5" font-weight="700" text-anchor="middle">7.0s</text>
+  <text x="832.0" y="313.0" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12" font-weight="700" text-anchor="end">2.8× lower</text>
+  <text x="518.0" y="346.0" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12" text-anchor="end">p99 TTFT</text>
+  <line x1="602.0" y1="342.0" x2="543.1" y2="342.0" stroke="#fc8d62" stroke-width="2.2" />
+  <polygon points="547.6,342.0 553.6,338.8 553.6,345.2" fill="#fc8d62" />
+  <circle cx="602.0" cy="342.0" r="3.8" fill="#151515" stroke="#787872" stroke-width="1.6" />
+  <circle cx="543.1" cy="342.0" r="4.2" fill="#fc8d62" />
+  <text x="602.0" y="333.5" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11" text-anchor="middle">9.4s</text>
+  <text x="543.1" y="333.5" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11.5" font-weight="700" text-anchor="middle">5.2s</text>
+  <text x="832.0" y="346.0" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12" font-weight="700" text-anchor="end">1.8× lower</text>
+  <line x1="543.1" y1="360.0" x2="745.1" y2="360.0" stroke="#4c4c47" stroke-width="0.85" />
+  <line x1="543.1" y1="360.0" x2="543.1" y2="364.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="543.1" y="375.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">5.2s</text>
+  <line x1="610.7" y1="360.0" x2="610.7" y2="364.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="610.7" y="375.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">10s</text>
+  <line x1="681.3" y1="360.0" x2="681.3" y2="364.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="681.3" y="375.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">15s</text>
+  <line x1="745.1" y1="360.0" x2="745.1" y2="364.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="745.1" y="375.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">19.5s</text>
+  <text x="28.0" y="406.0" fill="#e2e1d8" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13" font-weight="600">Full-Trace Agent Completion Span</text>
+  <text x="416.0" y="406.0" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="end">← lower is better</text>
+  <text x="102.0" y="439.0" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12" text-anchor="end">p75 agent</text>
+  <line x1="329.8" y1="435.0" x2="246.7" y2="435.0" stroke="#fc8d62" stroke-width="2.2" />
+  <polygon points="251.2,435.0 257.2,431.8 257.2,438.2" fill="#fc8d62" />
+  <circle cx="329.8" cy="435.0" r="3.8" fill="#151515" stroke="#787872" stroke-width="1.6" />
+  <circle cx="246.7" cy="435.0" r="4.2" fill="#fc8d62" />
+  <text x="329.8" y="426.5" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11" text-anchor="middle">373s</text>
+  <text x="246.7" y="426.5" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11.5" font-weight="700" text-anchor="middle">323s</text>
+  <text x="416.0" y="439.0" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12" font-weight="700" text-anchor="end">−13.5%</text>
+  <text x="102.0" y="472.0" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12" text-anchor="end">p50 agent</text>
+  <line x1="178.2" y1="468.0" x2="127.9" y2="468.0" stroke="#fc8d62" stroke-width="2.2" />
+  <polygon points="132.4,468.0 138.4,464.8 138.4,471.2" fill="#fc8d62" />
+  <circle cx="178.2" cy="468.0" r="3.8" fill="#151515" stroke="#787872" stroke-width="1.6" />
+  <circle cx="127.9" cy="468.0" r="4.2" fill="#fc8d62" />
+  <text x="178.2" y="459.5" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11" text-anchor="middle">281s</text>
+  <text x="127.9" y="459.5" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11.5" font-weight="700" text-anchor="middle">251s</text>
+  <text x="416.0" y="472.0" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12" font-weight="700" text-anchor="end">−10.8%</text>
+  <line x1="127.9" y1="486.0" x2="329.8" y2="486.0" stroke="#4c4c47" stroke-width="0.85" />
+  <line x1="127.9" y1="486.0" x2="127.9" y2="490.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="127.9" y="501.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">251s</text>
+  <line x1="209.3" y1="486.0" x2="209.3" y2="490.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="209.3" y="501.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">300s</text>
+  <line x1="329.8" y1="486.0" x2="329.8" y2="490.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="329.8" y="501.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">373s</text>
+  <text x="444.0" y="406.0" fill="#e2e1d8" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="13" font-weight="600">Decode Latency (ITL p50)</text>
+  <text x="832.0" y="406.0" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="end">← lower is better</text>
+  <text x="518.0" y="439.0" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12" text-anchor="end">full45 p50</text>
+  <line x1="741.2" y1="435.0" x2="671.9" y2="435.0" stroke="#fc8d62" stroke-width="2.2" />
+  <polygon points="676.4,435.0 682.4,431.8 682.4,438.2" fill="#fc8d62" />
+  <circle cx="741.2" cy="435.0" r="3.8" fill="#151515" stroke="#787872" stroke-width="1.6" />
+  <circle cx="671.9" cy="435.0" r="4.2" fill="#fc8d62" />
+  <text x="741.2" y="426.5" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11" text-anchor="middle">15.1 ms</text>
+  <text x="671.9" y="426.5" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11.5" font-weight="700" text-anchor="middle">12.5 ms</text>
+  <text x="832.0" y="439.0" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12" font-weight="700" text-anchor="end">−17.3%</text>
+  <text x="518.0" y="472.0" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12" text-anchor="end">inter12 warm</text>
+  <line x1="598.0" y1="468.0" x2="544.7" y2="468.0" stroke="#fc8d62" stroke-width="2.2" />
+  <polygon points="549.2,468.0 555.2,464.8 555.2,471.2" fill="#fc8d62" />
+  <circle cx="598.0" cy="468.0" r="3.8" fill="#151515" stroke="#787872" stroke-width="1.6" />
+  <circle cx="544.7" cy="468.0" r="4.2" fill="#fc8d62" />
+  <text x="598.0" y="459.5" fill="#a3a29a" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11" text-anchor="middle">9.7 ms</text>
+  <text x="544.7" y="459.5" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="11.5" font-weight="700" text-anchor="middle">7.7 ms</text>
+  <text x="832.0" y="472.0" fill="#fc8d62" font-family="'ET Book', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Liberation Serif', serif" font-size="12" font-weight="700" text-anchor="end">−20.6%</text>
+  <line x1="544.7" y1="486.0" x2="741.2" y2="486.0" stroke="#4c4c47" stroke-width="0.85" />
+  <line x1="544.7" y1="486.0" x2="544.7" y2="490.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="544.7" y="501.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">7.7</text>
+  <line x1="632.7" y1="486.0" x2="632.7" y2="490.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="632.7" y="501.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">11</text>
+  <line x1="741.2" y1="486.0" x2="741.2" y2="490.0" stroke="#4c4c47" stroke-width="0.8" />
+  <text x="741.2" y="501.5" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5" text-anchor="middle">15.1 ms</text>
+  <text x="28.0" y="534.0" fill="#888780" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', sans-serif" font-size="10.5">Campaign 7 also cuts full45 total per-request decode time −12.1% (8,454 → 7,431 s), GPU-active time 469.9 → 454.2 s, and global KV evictions to 0 (75.6K / 110.7K blocks).</text>
+</svg>

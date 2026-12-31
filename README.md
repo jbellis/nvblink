@@ -6,6 +6,64 @@ Zero PyTorch / vLLM / CUTLASS / NCCL runtime dependencies: links only `cudart`, 
 
 ---
 
+## Benchmarks
+
+Workstation hardware: **2× RTX PRO 5000 Blackwell 48 GB** (`sm_120`, P2P, 1,238 GB/s) + **1× RTX 4000 Ada 20 GB** (`sm_89`, 335 GB/s) + **1× RTX A4000 16 GB** (`sm_86`, 406 GB/s), Threadripper PRO 9985WX, CUDA 13.5, with an **Apple Mac Studio M5 Max** (40-core GPU, 48 GB unified memory) reference for `Splash`. Every run completed with **0 failed requests** and **100.0% valid non-truncated tool calls** under `T=1.0, top_p=0.95, top_k=64`.
+
+### Single-GPU Engine Comparison (`1× RTX PRO 5000 Blackwell`)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/single-gpu-engines-dark.svg">
+  <img src="docs/charts/single-gpu-engines-light.svg" alt="Paired horizontal bar charts comparing single-GPU coding-agent replay throughput in turns/min across nvblink, Infernix, Basalt v0.12, kaiLLM 0.1, muse-inference, and Apple M5 Max Splash 1.9 on 45-agent saturated and 12-agent interactive workloads. nvblink leads at 75.0 median (76.3 peak) saturated and 63.1 median (64.7 peak) interactive, 1.3x to 6.7x faster than peers.">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/latency-footprint-dark.svg">
+  <img src="docs/charts/latency-footprint-light.svg" alt="Three-panel small multiple comparing 45-agent warm Turn-1+ TTFT (p50 to p90 log scale), 12-agent interactive warm TTFT (same log scale), and 45-agent peak memory in GiB across engines. nvblink keeps returning-agent TTFT p90 under 5s at saturation (1.37s to 4.63s; Campaign 7 3.32s p90) and 3.68s max interactively, at 35.9 GiB VRAM.">
+</picture>
+
+Each engine presents distinct tradeoffs on a single device: **`nvblink`** leads sustained throughput on both saturated (**1.52×** med / **1.55×** peak vs `Infernix`, **1.64×** vs `Basalt`, **3.16×** vs `kaiLLM`, **5.67×** vs `muse-inference`, **6.71×** vs M5 Max `Splash`) and interactive (**1.31×** to **5.75×**) replays while capping interactive warm worst-case TTFT at **3.68 s** (`0.62 s` p50). **`Basalt v0.12`** stands out for minimal VRAM (**22.0–25.2 GiB**), batch-invariant outputs, and the lowest warm Turn-1+ p90 TTFT (`2.27 s` saturated, `1.29 s` interactive); **`Infernix`** leads 12-agent cold TTFT (`5.8 s`) with built-in n-gram + DFlash-2 speculation; **`kaiLLM`** brings broad GGUF/`kaiPTQ` support on vLLM V1 without requiring native NVFP4 checkpoints; and **`Splash`** sustains smooth **11.4–16.8 ms** decode ITL in `20.4–31.7 GiB` unified memory on Apple Silicon, limited primarily by prefill compute (`~1.48K tok/s`).
+
+### Full-Length 1,462-Turn Coding Traces (`2K–98K` Context) & Campaign 7 Gains
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/full-trace-1462-dark.svg">
+  <img src="docs/charts/full-trace-1462-light.svg" alt="Top: full-length 1,462-turn coding-agent trace throughput comparing nvblink Campaign 7 (184.8 turns/min, 7.9 min wall, 1,009 output tok/s) vs Splash 1.9 on Apple M5 Max (41.0 turns/min, 35.6 min wall, 222 output tok/s, 4.51x). Bottom: 2x2 small multiples of Campaign 7 improvements over pre-C7 master on proxy10 throughput (+18.4% raw, +17.8% norm), full45 warm TTFT tail (2.8x lower max, 1.8x lower p99), agent completion span (-13.5% p75, -10.8% p50), and decode ITL p50 (-17.3% full45, -20.6% warm inter12).">
+</picture>
+
+Unclipped 45-agent conversations span **39.5M prompt tokens** (`95.0%` cache hit, `1.95M` uncached prefill, `~480K` completion tokens, `2,000 ms` think pause, `max_completion_tokens=1024`), with the longest agent running 70 sequential turns up to `98.4K` context (`138 s` fixed think-pause floor). Campaign 7's SM120 FP8 DFlash-2 draft ring, cold-aware `cuBLASLt` NVFP4 autotune, `T <= 512` verify CUDA graphs, and `48`-slot concurrency cut full-trace worst-case warm TTFT **2.8×** (`19.52 s → 6.99 s`), per-request decode time **−12.1%** (`8,454 → 7,431 s`), and global KV evictions to **zero** (`75.6K / 110.7K` blocks).
+
+### Multi-GPU & Heterogeneous 4-GPU Workstation Scaling
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/multi-gpu-scaling-dark.svg">
+  <img src="docs/charts/multi-gpu-scaling-light.svg" alt="Horizontal bar chart of 45-agent x 3-turn saturated replay across 1 to 4 workstation GPUs: nvblink 4-GPU Hetero Auto reaches 135.0 turns/min median (143.8 peak, 60.0s, 5.18x baseline), 2x Blackwell DP 121.9 (4.68x), 1x Blackwell TP1 75.0 median (76.3 peak, 2.88x), 4-GPU Dual TP2 73.3 (2.81x), muse-inference 2x B5000 baseline 26.1 (1.00x), nvblink v0 initial port 19.3 (0.74x), and muse-inference 1x B5000 13.2 (0.51x).">
+</picture>
+
+Running independent TP=1 Blackwell replicas beats TP=2 by **+66%** (`121.9` vs `73.3 turns/min`) by eliminating 104 PCIe AllReduces per forward step, while late-binding pull dispatch over the heterogeneous Ada 4000 + Ampere A4000 INT4 TP=2 pair adds another **+10.7% median (+17.9% peak)** without creating straggler tails (`warm TTFT p50/p90 = 0.88–1.11 s / 2.61–4.38 s`).
+
+### Single-Stream Long-Context & Golden Parity
+
+- **29K Needle-in-a-Haystack (`bench/check_needle_32k.py`, Blackwell TP=1, `kv=FP8`)**: **11,609–11,701 tok/s** prefill, **305.7–325.8 tok/s** decode, **2.92–2.95 s** total wall time, **3/3 needles** (`128/128` exact golden prefix on `M=1`/`M=8`; `M=16` `UB=2` `down_proj` GEMV shifts a near-tie phrasing at token 5 while retrieving `3/3` needles).
+- **2.25K SWA Boundary (`long_swa_boundary`)**: Blackwell TP=1 **10,688 tok/s** prefill, **524.1 tok/s** greedy DFlash-2 decode (`accept=10.67`); Ada+A4000 TP=2 **2,029 tok/s** prefill, **198.5 tok/s** decode (`accept=8.00`).
+- **Golden Parity (`bench/reference_outputs.json`)**: **0 failures** across both Blackwell TP=1 (`kv=FP8`, default FP8 draft ring and FP16 fallback) and Ada+A4000 TP=2 (`kv=FP16`, `32/32` on short/code/math prompts and `11/32` on `long_swa_boundary`).
+
+<details>
+<summary><strong>Benchmark methodology, repeatability &amp; peer engine tuning notes</strong></summary>
+
+- **Trace workloads:** All single-GPU and multi-GPU comparisons run `bench/bench_agents_89.py` (`T=1.0, top_p=0.95, top_k=64`, seeded per `(agent, turn)`): **45-agent saturated** (`135` turns, `2K–70K` prompts, `think_pause=100 ms`, `stagger=20 ms`, `max_completion_tokens=256`), **12-agent interactive** (`36` turns, `think_pause=2000 ms`, `stagger=500 ms`, `max_completion_tokens=256`), and **`full45`** (`1,462` unclipped turns, `2K–98.4K` prompts, `think_pause=2000 ms`, `max_completion_tokens=1024`).
+- **Repeatability:** `nvblink` 4-GPU Hetero Auto (`6896c92`, pre-Campaign 4) was measured across 6 independent cold-server runs (`143.81, 137.46, 135.30, 134.70, 133.94, 133.01 turns/min`; median `135.00`, mean `136.37`, `18,300` uncached prefill tok/s, `371.6` out tok/s, `TTFT p50/p99 = 1.55 s / 46.8 s`, `accept=5.42`). Single-Blackwell (`campaign6`) was measured across 3 thermally-matched paired ABBAAB cold-server runs (`75.05, 74.97, 74.73 turns/min`; median `74.97` / `108.0 s`, cool-start peak `76.28` / `106.2 s`, `9,986` uncached tok/s, `199.1` out tok/s, `93.0%` Turn 2+ cache hit, `warm TTFT p50/p90/p95 = 1.37 / 4.63 / 5.50 s`, `accept=5.26`; Campaign 7 cold `sat45` reaches `76.12–76.34 turns/min` with `3.32 s` warm p90, and warm `inter12` reaches `71.24 turns/min` at `7.7 ms` ITL).
+- **`Infernix`** (`main @ 7fcd14346`, Release Linux build, CUDA 13.5 `120a-real`): served Meta's exact local NVFP4 + DFlash-2 checkpoints. Swept `--max-concurrency 4/8`, `--prefill-chunk 2048`, `--spec auto` vs `--spec dflash2 --draft-tokens auto --ngram-draft-tokens auto` (best), `--prefill-groups off`, and `--kv-dtype fp8` (`44.53 turns/min`, slower than default FP16 KV). Measured `49.54 / 48.99` (`49.27` mean, `164.4 s`, `6,705` uncached tok/s, `91.9%` Turn 2+ hit) on `sat45` and `48.28` (`44.7 s`, `93.6%` Turn 2+ hit, `5.8 s` cold TTFT p50) on `inter12`.
+- **`Basalt v0.12.0`** (`d9dec2364a`, Release `-DBASALT_MODELS=museglimmer`): converted directly from the exact same local Meta NVFP4 + DFlash-2 checkpoints. Swept `--max-running 8/15/16/32` (`44.31 / 45.64 / 45.73 / 45.71`), `--kv fp8/fp16/int8/nvfp4` (`45.73 / 44.38 / 44.40 / 44.94` — `--kv fp8` was fastest and most compact), and `--no-grammar` (`45.79`, identical). Passed `--answer-room 0` (matching `nvblink`/`Infernix` completion lengths at `~22K` tokens), `--prompt-cache-root 512` (matching `93.0% / 93.6%` Turn 2+ cache hit), and `--conversation-cache-mib 49152 --conversation-cache-slots 64 --checkpoint-pool-mib 8192`. Measured `45.73 / 45.85` (`45.79` mean, `176.9 s`) on `sat45` and `40.92 / 41.95` (`41.44` mean, `52.1 s`, `22.0 GiB`) on `inter12`.
+- **`kaiLLM 0.1.0rc6`** (`main @ 9637913`, vLLM V1 + GGUF/Humming/ITQ plugin, 23 verified `sm120` native assets): serves GGUF/`kaiPTQ` checkpoints rather than Meta's safetensors NVFP4 (and unpacks NVFP4 GGUFs to 5-bit dequant rather than native FP4 tensor cores). Swept documented flagship Glimmer checkpoints with Meta's `Muse-Glimmer-1.5-30B-NVFP4-assistant` DFlash-2 (`num_speculative_tokens=15, draft_sample_method=probabilistic`) and official `muse_glimmer` tool/reasoning parsers on `inter12`: `Dondon Q3_K_S` Humming WNA16 + BF16 KV (`18.33`) / FP8 KV (`19.27`), `VLLM_GGUF_BACKEND=compact` (`15.08` / `15.89`), `Chimachima IQ2_M` kaiPTQ ITQ (`11.40` BF16 / `15.36` INT8), and in-place Humming W4A8 `KAILLM_ACT_QUANT_DENSE=pres_fp8_tok` (`20.33`) vs `pres_i8_tok` (`22.80 / 23.28` best). Winning `pres_i8_tok` + `17 GB` FP8 KV (`23.76 GiB` weights, `990,661` KV tokens, `0` preemptions) scored `23.83 / 23.55` (`23.69` mean, `341.9 s`) at `c=16` vs `23.66` at `c=32`, matching `nvblink`'s `66.3%` / `66.6%` all-turn prefix hit rate via Prometheus metrics.
+- **`muse-inference 0.1.0rc5`** (`Muse-Glimmer-1.5-30B-ExecuTorch/cuda-nvfp4-text/model.pte`, native `sm120` CUDA AOTI + Helion prefill + captured CUDA graphs): run with `--dflash --dflash-n-draft 15 --concurrency 4 --prefix-cache-entries 8` (the max allowed by the `.pte`'s `--max-kv-seqs=16` cap) behind an async sticky-prefix queueing proxy (`26.05 turns/min` on `2× B5000`; `13.23` with DFlash / `13.51` without DFlash on `1× B5000`; `6.1%` all-turn cache hit under the 8-entry GPU cap; cannot run on Ada 4000 or Ampere A4000).
+- **`Splash 1.9.3`** (`incoai/splash` on Apple Mac Studio `Mac17,14`, M5 Max 18-core CPU / 40-core GPU / 48 GB unified memory, Metal 4, macOS 27.2): served `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` + `Muse-Glimmer-1.5-30B-INT4-assistant` DFlash-2 with `--language-only --idle-release off` (default INT8 KV with `2.87–2.92M` token capacity, INT8 activations, startup-calibrated Apple Neural Engine FFN split; `c=16` beat `c=32`'s `10.67` on `inter12`, `c=32` on `sat45`/`full45`). All non-truncated tool calls were `100.0%` valid (`101/101` `sat45`, `27/27` `inter12`, `1,457/1,457` `full45` with `89` length-truncated at 1,024 tokens).
+- **Full optimization ledger & chart source:** See [docs/autoresearch.md](docs/autoresearch.md) for the complete **95-experiment optimization record** (84 runs across Campaigns 1–6 plus 11 runs in Campaign 7, including all discarded experiments and failure postmortems). Regenerate all light/dark SVGs with `python3 docs/charts/generate_charts.py`.
+
+</details>
+
+---
+
 ## Architecture Highlights
 
 - **Exact Muse 1.5 Glimmer Forward Pass**
@@ -30,77 +88,6 @@ Zero PyTorch / vLLM / CUTLASS / NCCL runtime dependencies: links only `cudart`, 
   - **Shared Verify-Row Budget, SM120 48-Slot Concurrency & Piecewise `T=128/256` Verify (`--dflash-max-verify-rows`)**: dynamically quantizes uniform DFlash-2 draft widths `{16, 8, 4}` against a per-replica verify-row budget (`256` SM120 / `64` INT4) with fair round-robin rotation and sliced DFlash-2 `lm_head`/`top64`/`selector` (`stride_s ∈ {3, 7, 15}`), allocates up to `48` concurrent slots and `131,072` global KV blocks (`3.54M` tokens) on 48 GB Blackwell GPUs, captures verify CUDA Graphs up to `T <= 512`, and on SM120 shapes `N=9..15` verify batches into a `node_logp`-ranked mix of `16`- and `8`-node lanes totalling `T=128` (`N=17..19` stays on `16×8 = 128` standalone to avoid crossing the `M=128` GEMM tile cliff; `N >= 20` steps up to `32×8 = 256` in one graphed pass).
   - **Auto Replica Planner & Per-Replica Phase Accounting**: places `>=24 GB` GPUs as independent TP=1 replicas and pairs smaller mixed GPUs (`16–20 GB`) as TP=2 replicas, exposing zero-overhead per-replica wall-clock phase telemetry (`pre_fwd`, `draft`, `ver_fwd`, `tail_alloc`/`d2h`/`h2d`, `cublas_tune`, `idle`) via `/metrics`.
   - **Graph-Safe Custom 2-GPU AllReduce (`DualGpuComm`)**: direct PCIe posted-write spin P2P (`3.5 µs` at `T=1`, `8.6 µs` at `T=16` on Blackwell Gen5 P2P) with automatic zero-copy mapped-pinned-host fallback when P2P is unavailable.
-
----
-
-## Measured Benchmarks
-
-Hardware: **2× RTX PRO 5000 Blackwell 48 GB (`sm_120`, P2P=yes, 1238 GB/s) + 1× RTX 4000 Ada 20 GB (`sm_89`, 335 GB/s) + 1× RTX A4000 16 GB (`sm_86`, 406 GB/s)**, Threadripper PRO 9985WX, CUDA 13.5.
-
-### Concurrent Long-Context Coding-Agent Traces (45 agents × 3 turns = 135 turns, `2K–70K` prompts, `T=1.0, top_p=0.95, top_k=64`)
-
-Exact apples-to-apples comparison on `bench/bench_agents_89.py` (all runs: `0` failed requests, `100.0%` valid tool calls):
-
-| Configuration / Topology | GPUs Used | `turns/min` | Wall Time | Uncached Prefill | Output Tok/s | TTFT p50 / p99 | Mean Accept | vs Baseline |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **`muse-inference 0.1.0rc5` (2× TP=1 + sticky proxy, DFlash) — *Baseline*** | 2× B5000 | 26.05 | 310.9s | 9,704 tok/s | 74.7 tok/s | 85.4s / 108.4s | — | 1.00× |
-| *`nvblink` v0 (naive `i2engine` port, `1f43540`)* | 4 GPUs (`1\|3\|0,2`) | 19.34 | 418.9s | 3,204 tok/s | 51.9 tok/s | 48.3s / — | 5.29 | 0.74× |
-| **`nvblink` 1× Blackwell TP=1** (`--replicas 1`, `campaign6` 3-run med) | 1× B5000 | **74.97 med** *(peak **76.28**)* | **108.0s** *(peak **106.2s**)* | **9,986 tok/s** *(peak **10,161**)* | **199.1 tok/s** *(peak **214.8**)* | **1.63s** / 100.3s | **5.26** | 2.88× *(**5.67×** vs 1× m-i)* |
-| **`nvblink` Blackwell TP=2 + Ada/A4000 TP=2** (`1,3\|0,2`, `71ce634`) | 4 GPUs (2 replicas) | **73.26** | 110.6s | 10,389 tok/s | 204.4 tok/s | 15.0s / 88.4s | 6.04 | 2.81× |
-| **`nvblink` 2× Blackwell DP** (`--replicas "1\|3"`) | 2× B5000 | **121.94** | 66.4s | 16,350 tok/s | 345.1 tok/s | **1.52s** / 48.7s | 4.54 | **4.68×** |
-| **`nvblink` 4-GPU Hetero Auto (`--replicas auto`)** | **All 4 GPUs (`1\|3\|0,2`)** | **135.00 median** *(peak **143.81**)* | **60.0s** *(peak **56.3s**)* | **18,300 tok/s** *(peak **19,470**)* | **371.6 tok/s** *(peak **387.0**)* | **1.55s** / 46.8s | **5.42** | **5.18×** *(peak **5.52×**)* |
-
-- **`muse-inference` baseline details:** Meta's official `Muse-Glimmer-1.5-30B-ExecuTorch/cuda-nvfp4-text/model.pte` on `muse-inference==0.1.0rc5` (native `sm120` CUDA AOTI + Helion prefill + captured CUDA graphs, `--dflash --dflash-n-draft 15 --concurrency 4 --prefix-cache-entries 8`, the max allowed by the `.pte`'s `--max-kv-seqs=16` cap) behind an async sticky-prefix queueing proxy across both Blackwells (the published NVFP4 `.pte` cannot run on the Ada 4000 or Ampere A4000). On `1× B5000` alone, `muse-inference` scored `13.23 turns/min` with DFlash (`612.4s`, `4,935` uncached tok/s) and `13.51 turns/min` without DFlash (`599.4s`, `5,054` uncached tok/s). The `4.68×` per-GPU (`5.67×` med / `5.77×` peak on `1× B5000`, `5.18×` median / `5.52×` peak full-box) gain combines 3-tier + shared system-prompt prefix caching (`65.6%` hit / `92.8%` Turn 2+ vs `6.1%` under `muse-inference`'s 8-entry GPU cache cap), multi-request packed prefill + Mixed Forward v3, late-binding pull dispatch, and ~`1.7–2.1×` faster raw NVFP4+FP8 kernels.
-- **Repeatability:** 4-GPU Hetero Auto (`6896c92`, pre-Campaign 4) was measured across 6 independent cold-server runs (`143.81`, `137.46`, `135.30`, `134.70`, `133.94`, `133.01 turns/min`; 6-run median `135.00 turns/min` / `60.0s`, mean `136.37 turns/min`, `warm(T1+) TTFT p50/p90 = 0.88–1.11s / 2.61–4.38s`), adding **+10.7% median (+17.9% peak)** on top of 2× Blackwell DP (`121.94`). Single-Blackwell (`campaign6`) was measured across 3 thermally-matched paired ABBAAB cold-server runs (`75.05`, `74.97`, `74.73 turns/min`; median `74.97 turns/min` / `108.0s`, cool-start peak `76.28 turns/min` / `106.2s`, vs paired `campaign5 @ fb5e330` median `73.19` and `master @ 5916661` median `72.63`).
-- See [docs/autoresearch.md](docs/autoresearch.md) for the complete **84-experiment optimization record** (Campaigns 1–6 plus Campaign 7: 11 runs targeting full-length 1,462-turn multi-turn coding traces on 1× B5000, lifting 10-turn `proxy10` `210.43 → 249.17 turns/min` [`+18.4%` raw / `+17.8%` normalized], cutting full-length `full45` per-request decode time `-12.1%` to `-13.1%`, p75 agent span `-13.5%`, warm TTFT max `3.0×` [`21.2s → 6.99s`], and `inter12` `ver_fwd` `-23.7%`), including all discarded experiments and failure postmortems.
-
-### Single-GPU Engine Comparison (`nvblink` vs `Infernix` vs `Basalt` vs `kaiLLM` vs `muse-inference`, plus Apple M5 Max `Splash`)
-
-Apples-to-apples comparison on a **single RTX PRO 5000 Blackwell 48 GB** (`sm_120`, 110 SMs, 300W) via `bench/bench_agents_89.py` (`T=1.0, top_p=0.95, top_k=64`, `max_completion_tokens=256`, `0` failed requests and `100.0%` valid non-truncated tool calls across every run), plus an **Apple Mac Studio M5 Max** (40-core GPU, 48 GB unified memory) reference row running `Splash 1.9.3`. `nvblink`, `Infernix`, `Basalt`, and `muse-inference` serve Meta's `Muse-Glimmer-1.5-30B-NVFP4` + `NVFP4-assistant` DFlash-2 checkpoints; `kaiLLM` and `Splash` serve their native GGUF/`kaiPTQ` Muse Glimmer checkpoints (see methodology below).
-
-#### 45-Agent × 3-Turn Saturated Coding-Agent Replay (135 turns, `think_pause=100ms, stagger=20ms`)
-
-| Engine (Hardware) | Checkpoint & KV / Config | `turns/min` | Wall | Uncached Prefill | Output Tok/s | Turn 2+ Cache Hit | Warm TTFT p50 / p90 / p95 | ITL p50 | Peak Mem | vs `nvblink` |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`nvblink`** (1× B5000, `campaign6`, `B=32`, DFlash-2 + ZE) | NVFP4, **FP8 KV**, `c=4096` | **74.97 med** *(peak **76.28**)* | **108.0s** *(**106.2s**)* | **9,986 tok/s** *(**10,161**)* | **199.1 tok/s** *(**214.8**)* | **93.0%** | **1.37s / 4.63s / 5.50s** | 41.4 ms | 35.9 GiB | **1.00×** |
-| **`Infernix`** (1× B5000, `7fcd14346`, `c=8`, DFlash-2 + n-gram) | NVFP4, FP16 KV, host cache | **49.27** *(`49.54 / 48.99`)* | 164.4s | 6,705 tok/s | 135.3 tok/s | 91.9% | 18.6s / 97.8s / — | 19.4 ms | 47.0 GiB | 0.66× *(nvblink **1.52×**)* |
-| **`Basalt v0.12.0`** (1× B5000, `d9dec2364a`, `r=16`, `--spec 16`) | NVFP4, FP8 KV, 48G RAM cache | **45.79** *(`45.73 / 45.85`)* | 176.9s | 6,086 tok/s | 127.7 tok/s | **93.0%** | **0.86s / 2.27s** / — | 18.1 ms | **25.2 GiB** | 0.61× *(nvblink **1.64×**)* |
-| **`kaiLLM 0.1.0rc6`** (1× B5000, `9637913`, `c=16`, DFlash-2) | Dondon `Q3_K_S` W4A8, FP8 KV | **23.69** *(`23.83 / 23.55`)* | 341.9s | 3,148 tok/s | 67.4 tok/s | *(66.3% all)* | 26.0s / 131.1s / 187.8s | 60.2 ms | 46.1 GiB | 0.32× *(nvblink **3.16×**)* |
-| **`muse-inference 0.1.0rc5`** (1× B5000, `c=4`, DFlash-2 `.pte`) | NVFP4/BF16 `.pte` | 13.23 *(13.51 no-DF)* | 612.4s | 4,935 tok/s | 37.3 tok/s | *(6.1% all)* | — | — | — | 0.18× *(nvblink **5.67×**)* |
-| **`Splash 1.9.3`** *(Apple M5 Max 40-core, 48 GB, `c=32`, DFlash-2)* | `INT4-Q4_K` + ANE, INT8 KV | 11.18 | 724.6s | 1,484 tok/s | 30.9 tok/s | **93.0%** | 2.90s / 14.6s / 28.7s | **16.8 ms** | 31.7 GiB | 0.15× *(nvblink **6.71×**)* |
-
-#### 12-Agent × 3-Turn Interactive Think-Time Workload (36 turns, `think_pause=2000ms, stagger=500ms`)
-
-| Engine (Hardware) | Checkpoint & KV / Config | `turns/min` | Wall | Uncached Prefill | Output Tok/s | Turn 2+ Cache Hit | Warm TTFT p50 / p90 / max | Cold TTFT p50 | ITL p50 | Peak Mem | vs `nvblink` |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`nvblink`** (1× B5000, `campaign6`, default, DFlash-2 + ZE) | NVFP4, **FP8 KV** | **63.12 med** *(t2 **64.65**)* | **34.2s** *(**33.4s**)* | **8,245 tok/s** *(**8,446**)* | **174.7 tok/s** | **93.6%** | **0.62s / 3.24s / 3.68s** | 8.9s | 14.2 ms | 35.9 GiB | **1.00×** |
-| **`Infernix`** (1× B5000, `7fcd14346`, `c=8`, DFlash-2 + n-gram) | NVFP4, FP16 KV | **48.28** | 44.7s | 6,347 tok/s | 131.8 tok/s | **93.6%** | 1.03s / 18.4s / — | **5.8s** | 11.9 ms | 47.0 GiB | 0.76× *(nvblink **1.31×**)* |
-| **`Basalt v0.12.0`** (1× B5000, `d9dec2364a`, `r=16`, `--spec 16`) | NVFP4, FP8 KV | **41.44** *(`40.92 / 41.95`)* | 52.1s | 5,445 tok/s | 113.0 tok/s | **93.6%** | 0.64s / **1.29s** / — | 7.3s | 14.6 ms | 22.0 GiB | 0.66× *(nvblink **1.52×**)* |
-| **`kaiLLM 0.1.0rc6`** (1× B5000, `9637913`, `c=16`, DFlash-2) | Dondon `Q3_K_S` W4A8, FP8 KV | **23.04** *(`22.80 / 23.28`)* | 93.8s | 3,013 tok/s | 67.4 tok/s | *(66.6% all)* | 2.61s / 8.74s / 59.4s | 42.4s | 25.0 ms | 46.1 GiB | 0.37× *(nvblink **2.74×**)* |
-| **`Splash 1.9.3`** *(Apple M5 Max 40-core, 48 GB, `c=16`, DFlash-2)* | `INT4-Q4_K` + ANE, INT8 KV | 10.98 | 196.7s | 1,435 tok/s | 28.0 tok/s | 93.5% | 1.31s / 3.70s / 5.92s | 41.3s | **11.4 ms** | **20.4 GiB** | 0.17× *(nvblink **5.75×**)* |
-
-#### Full-Length 45-Agent Coding-Agent Replay (`full45`: 1,462 turns, `2K–98K` prompts, `think_pause=2000ms, max_completion_tokens=1024`)
-
-Full unclipped multi-turn conversations across all 45 coding agents (`39.5M` prompt tokens, `37.5M` cached = `95.0%` hit, `1.95M` uncached prefill, `~475K–493K` completion tokens; longest agent runs `70` sequential turns up to `98.4K` context, creating a fixed `138s` think-pause floor):
-
-| Engine (Hardware) | `turns/min` | Wall *(GPU Active)* | Output Tok/s | Agent Span p50 / p75 / max | Sum Req Decode | Warm TTFT p90 / p99 / max | ITL p50 | Valid Tool Calls (Non-Trunc) | vs `nvblink` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`nvblink`** (1× B5000, `campaign7`, `B=48`, FP8 target+draft KV) | **184.79** | **474.7s** *(**454.2s**)* | **1,009.4/s** | **250.8 / 322.6 / 476.6s** | **7,431s** | **2.42 / 5.21 / 6.99s** | **12.5 ms** | **1,435/1,435 (100.0%)** | **1.00×** |
-| *`nvblink` (1× B5000, `master @ e44a63e`, `B=32`, pre-C7 paired)* | 183.58 *(179.54 P3)* | 477.8s *(469.9s)* | 1,016.0/s | 281.2 / 372.8 / 477.4s | 8,454s | 2.84 / 9.38 / 19.52s | 15.1 ms | 1,464/1,464 (100.0%) | *(C7 **-12.1%** dec, **2.8×** max TTFT)* |
-| **`Splash 1.9.3`** *(Apple M5 Max 40-core, 48 GB, `c=32`, DFlash-2)* | **41.01** | 2,138.9s | 222.1/s | — | — | 103.2 / 193.4 / 279.5s | 52.3 ms | **1,457/1,457 (100.0%)** *(89 len-trunc)* | 0.22× *(nvblink **4.51×**)* |
-
-- **Benchmark methodology & tuning fairness:** Each engine was tuned to its fastest single-device configuration without relaxing sampling or quality constraints.
-  - **`Infernix`** (`main @ 7fcd14346`, Release Linux build, CUDA 13.5 `120a-real`): swept `--max-concurrency 4/8`, `--prefill-chunk 2048`, `--spec auto` vs `--spec dflash2 --draft-tokens auto --ngram-draft-tokens auto` (best), `--prefill-groups off`, and `--kv-dtype fp8` (`44.53 turns/min`, slower than default FP16 KV).
-  - **`Basalt v0.12.0`** (`d9dec2364a`, Release `-DBASALT_MODELS=museglimmer`): converted directly from the exact same local Meta NVFP4 + DFlash-2 checkpoints, swept `--max-running 8/15/16/32` (`44.31 / 45.64 / 45.73 / 45.71`), `--kv fp8/fp16/int8/nvfp4` (`45.73 / 44.38 / 44.40 / 44.94` — `--kv fp8` was fastest and most compact), and `--no-grammar` (`45.79`, identical). Passed `--answer-room 0` (disabling default synthetic thinking-budget truncation so completion lengths match `nvblink`/`Infernix` at ~`22K` tokens), `--prompt-cache-root 512` (so Basalt checkpoints the `1,824`-token shared system prompt and matches `nvblink`'s `93.0% / 93.6%` Turn 2+ cache hit rate), and `--conversation-cache-mib 49152 --conversation-cache-slots 64 --checkpoint-pool-mib 8192` so parked agents stay resident in host RAM.
-  - **`kaiLLM 0.1.0rc6`** (`main @ 9637913`, vLLM V1 + GGUF/Humming/ITQ plugin, 23 verified `sm120` native assets): `kaiLLM` serves GGUF/`kaiPTQ` checkpoints rather than Meta's safetensors NVFP4 (and unpacks NVFP4 GGUFs to 5-bit dequant rather than native FP4 tensor cores), so we swept its documented flagship Muse Glimmer checkpoints paired with Meta's `Muse-Glimmer-1.5-30B-NVFP4-assistant` DFlash-2 (`num_speculative_tokens=15, draft_sample_method=probabilistic`) and official `muse_glimmer` tool/reasoning parsers on `inter12`: `Dondon Q3_K_S` default Humming WNA16 + BF16 KV (`18.33 turns/min`, `32.0 GiB` weights) / FP8 KV (`19.27 turns/min`), `Dondon` `VLLM_GGUF_BACKEND=compact` + BF16 KV (`15.08`) / FP8 KV + GPU embed (`15.89`), `Chimachima IQ2_M` kaiPTQ ITQ (`13.1 GiB` weights, `1.28M` FP8 KV) with `ITQ_PREFILL=bf16` (`11.40`) / `ITQ_PREFILL=int8` (`15.36`), and `Dondon` in-place Humming W4A8 activation quantization `KAILLM_ACT_QUANT_DENSE=pres_fp8_tok` (`20.33`) vs `pres_i8_tok` (`22.80 / 23.28 turns/min`, best). The winning `pres_i8_tok` + `17 GB` FP8 KV config (`23.76 GiB` weights, `990,661` KV tokens, `0` preemptions) achieved `23.83 / 23.55 turns/min` at `--max-num-seqs 16` (`57.2 / 63.2 ms` ITL, `5.22 / 4.88` mean accept) vs `23.66 turns/min` at `c=32` (`117.6 ms` ITL), matching `nvblink`'s exact `66.3%` (`sat45`) / `66.6%` (`inter12`) all-turn prefix cache hit rate via vLLM Prometheus metrics (vLLM omits per-request `cached_tokens` in SSE).
-  - **`Splash 1.9.3`** (`incoai/splash` on Apple Mac Studio `Mac17,14`, M5 Max 18-core CPU / 40-core GPU / 48 GB unified memory, Metal 4, macOS 27.2): served `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` + `Muse-Glimmer-1.5-30B-INT4-assistant` DFlash-2 with `--language-only --idle-release off` (default INT8 KV cache with `2.87–2.92M` token capacity, INT8 activations, and startup-calibrated Apple Neural Engine FFN split; `c=16` beat `c=32`'s `10.67` on `inter12`). `INT4-Q4_K` was chosen because Splash's M5 INT8 acceleration targets GGUF `Q4_K`/MLX-g64 rather than NVFP4-g16. All non-truncated tool calls were `100.0%` valid (`101/101` `sat45`, `27/27` `inter12`; incremental tool streaming emits partial tool-call stubs on `finish_reason="length"` at 256 tokens).
-  - **Architectural tradeoffs:** `nvblink` leads total throughput on both saturated (**1.52×** med / **1.55×** peak vs Infernix, **1.64×** / **1.67×** vs Basalt, **3.16×** / **3.22×** vs kaiLLM, **5.67×** / **5.77×** vs `muse-inference`, **6.71×** vs M5 Max Splash) and interactive (**1.31×** vs Infernix, **1.52×** vs Basalt, **2.74×** vs kaiLLM, **5.75×** vs M5 Max Splash) workloads, plus caps interactive warm Turn-1+ worst-case TTFT at **3.68s** (`0.62s` p50), driven by native FP8 Tensor Core FlashAttention-2 (`FMA-softmax` + proportional global splits), L2-sliced cuBLASLt NVFP4 prefill, token-packed FP8 QK-RoPE, `M > 16` cuBLASLt verify/draft, Mixed Prefill+Verify v3 with sparse `L=51` preserved, `M=128` mixed `16/8` standalone verify, bounded returning-warm TTFT quanta, and 16-node Zero Entropy DFlash-2 trees with zero-spill pigeonhole top-16. `Basalt` stands out for minimal B5000 VRAM (`22.0–25.2 GiB`), deterministic batch-invariant outputs, and lowest warm Turn-1+ p90 TTFT (`2.27s` saturated, `1.29s` interactive); `Infernix` leads cold TTFT (`5.8s`) on 12-agent interactive with built-in n-gram + DFlash-2 speculation; `kaiLLM` brings broad GGUF/`kaiPTQ` support and strong DFlash-2 acceptance (`~5.0`) on vLLM V1 without requiring native NVFP4 checkpoints; and `Splash` achieves remarkably smooth **11.4–16.8 ms** decode ITL and `20.4–31.7 GiB` unified memory footprint on Apple Silicon (M5 Max), limited primarily by prefill compute (`~1.48K tok/s`).
-
-### Single-Stream Long-Context & Golden Parity
-
-- **29K Needle-in-a-Haystack (`bench/check_needle_32k.py`, Blackwell TP=1, `kv=FP8`)**: **11,609–11,701 tok/s** prefill, **305.7–325.8 tok/s** decode, **2.92–2.95s** total wall time, **3/3 needles** (`128/128` exact golden prefix on `M=1`/`M=8`; `M=16` `UB=2` `down_proj` GEMV shifts a near-tie phrasing at token 5 while retrieving `3/3` needles).
-- **2.25K SWA-Boundary (`long_swa_boundary`)**: Blackwell TP=1 **10,688 tok/s** prefill, **524.1 tok/s** greedy DFlash-2 decode (`accept=10.67`); Ada+A4000 TP=2 **2,029 tok/s** prefill, **198.5 tok/s** decode (`accept=8.00`).
-- **Golden Parity (`bench/reference_outputs.json`)**: `0` failures across both Blackwell TP=1 (`kv=FP8`) and Ada+A4000 TP=2 (`kv=FP16`, `32/32` on short/code/math prompts and `11/32` on `long_swa_boundary`).
 
 ---
 
@@ -139,6 +126,7 @@ Endpoints: `POST /v1/chat/completions` (streaming SSE & non-streaming, `reasonin
 # C++ unit tests
 ./engine/build/test_kv_cache
 ./engine/build/test_sampling_math
+./engine/build/test_verify_plan
 ./engine/build/test_disk_kv
 ./engine/build/test_server_ipc
 
