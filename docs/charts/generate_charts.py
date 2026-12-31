@@ -142,7 +142,7 @@ MULTI_GPU_CONFIGS = [
     ("nvblink 4-GPU Hetero Auto", "1|3|0,2 · 2× B5000 + Ada/A4000", 135.00, 143.81, "60.0s", "5.18×", "accent", "Ada+A4000 pull dispatch adds +10.7% med"),
     ("nvblink 2× Blackwell DP", "1|3 · 2× B5000 independent", 121.94, None, "66.4s", "4.68×", "nvb", None),
     ("nvblink 1× Blackwell TP1", "1× B5000 · local workstation", 74.97, 76.28, "108.0s", "2.88×", "nvb", "5.67× vs. 1× muse-inference"),
-    ("nvblink 4-GPU Dual TP2", "1,3|0,2 · B5000 TP2 + Ada/A4000 TP2", 73.26, None, "110.6s", "2.81×", "peer", "2× DP leads 4-GPU Dual TP2 by +66%"),
+    ("nvblink 4-GPU Dual TP2", "1,3|0,2 · earlier build · Dual TP2", 73.26, None, "110.6s", "2.81×", "peer", "2× DP leads +66% (newer build + topology)"),
     ("muse-inference 2× B5000", "2× B5000 + sticky proxy (baseline)", 26.05, None, "310.9s", "1.00×", "base", None),
     ("muse-inference 1× B5000", "1× B5000 · DFlash .pte", 13.23, None, "612.4s", "0.51×", "muted", None),
 ]
@@ -152,7 +152,7 @@ MULTI_GPU_ARIA = (
     "nvblink 4-GPU Hetero Auto (2x B5000 + Ada 4000 + A4000): 135.0 turns/min median (60.0s, 5.18x baseline; peak 143.8, 56.3s). "
     "nvblink 2x B5000 DP: 121.9 turns/min (66.4s, 4.68x). "
     "nvblink 1x B5000 TP1: 75.0 median (108.0s, 2.88x; peak 76.3; 5.67x vs 1x muse-inference). "
-    "nvblink 4-GPU Dual TP2: 73.3 turns/min (110.6s, 2.81x). "
+    "nvblink 4-GPU Dual TP2 (earlier build): 73.3 turns/min (110.6s, 2.81x). "
     "muse-inference 2x B5000 baseline: 26.1 turns/min (310.9s, 1.00x). "
     "muse-inference 1x B5000: 13.2 turns/min (612.4s, 0.51x)."
 )
