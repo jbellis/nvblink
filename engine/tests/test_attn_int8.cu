@@ -470,6 +470,11 @@ int main() {
     CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
     const int sm_count = prop.multiProcessorCount;
     std::printf("test_attn_int8 on %s (SM %d.%d, %d SMs)\n", prop.name, prop.major, prop.minor, sm_count);
+    if (!(prop.major == 8 && prop.minor >= 6)) {
+        std::printf("test_attn_int8: SKIP (INT4/INT8 KV kernels target sm_86/sm_87/sm_89 only; current device is SM %d.%d)\n",
+                    prop.major, prop.minor);
+        return 0;
+    }
     if (const char* e = std::getenv("NVB_QAMP")) g_qamp = std::atof(e);
     if (const char* e = std::getenv("NVB_VSIGMA")) g_vsigma = std::atof(e);
     if (const char* e = std::getenv("NVB_VOUT")) g_vout = std::atof(e);
