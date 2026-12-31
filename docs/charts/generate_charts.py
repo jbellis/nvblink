@@ -1415,7 +1415,7 @@ def chart_ada_ampere_qengine(theme: str) -> str:
         text(
             28,
             58,
-            "Muse-Glimmer-30B-INT4 + DFlash-2 · RTX 4000 Ada 20 GB + RTX A4000 16 GB (p2p=no; 0 failures, 100% valid tools)",
+            "Muse-Glimmer-30B-INT4 + DFlash-2 · Ada 20 GB + A4000 16 GB (p2p=no; 0 failures, 100% non-truncated tools valid)",
             fill=t["text2"],
             size=12.5,
         )
