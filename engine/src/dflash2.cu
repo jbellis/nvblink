@@ -1808,7 +1808,7 @@ void DFlash2Worker::destroy() {
     w.h_req = nullptr;
     w.h_out = nullptr;
     w.h_ing_src = w.h_ing_slot = w.h_ing_pos = nullptr;
-    if (w.audit) w.print_audit("final");
+    if (w.audit && w.screen_on) w.print_audit("final");
     if (w.basis_block) cudaFree(w.basis_block);
     if (w.screen_block) cudaFree(w.screen_block);
     w.basis_block = w.screen_block = nullptr;
@@ -1853,12 +1853,16 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
         const bool swizzle_nvfp4 = (cc_major >= 12);
         ShardedSafetensors st(dir);
         // Tier 2B is gated on the INT4-g256 checkpoint pair (Ada/Ampere); NVFP4 (Blackwell) never enters these branches.
+        auto env_enabled = [](const char* name) {
+            const char* v = std::getenv(name);
+            return v && std::strcmp(v, "1") == 0;
+        };
         constexpr size_t kMinScreenScratch = size_t(1) << 22;
         const bool d_int4 = st.has("fc.weight_packed");
         const bool int4_pair = d_int4 && target_lm_head && target_lm_head->quant == WeightQuant::INT4_G256;
-        const bool want_audit = int4_pair && std::getenv("NVBLINK_SCREEN_AUDIT") != nullptr;
+        const bool want_audit = int4_pair && env_enabled("NVBLINK_SCREEN_AUDIT");
         w.audit = want_audit;
-        w.conv_i4 = int4_pair && std::getenv("NVBLINK_ENABLE_INT4_CONV_PROJ") != nullptr;
+        w.conv_i4 = int4_pair && env_enabled("NVBLINK_ENABLE_INT4_CONV_PROJ");
         if (int4_pair) {
             uint64_t mark = 0, at = 0;
             bool ok = true;
@@ -1871,7 +1875,7 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
             w.mark = mark;
         }
         const DraftBasis* basis = int4_pair ? draft_basis() : nullptr;
-        const bool screen_disabled = std::getenv("NVBLINK_DISABLE_SCREENED_DRAFT") != nullptr;
+        const bool screen_disabled = env_enabled("NVBLINK_DISABLE_SCREENED_DRAFT");
         const bool basis_matches = basis && std::memcmp(basis->magic, "GLBASIS1", 8) == 0 &&
                                    basis->rank == kScreenRank && basis->width == H &&
                                    w.mark_valid && basis->drafter == w.mark;

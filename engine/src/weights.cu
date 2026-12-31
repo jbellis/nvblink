@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 
 namespace nvb {
@@ -339,7 +340,8 @@ HostEmbedTable::~HostEmbedTable() {
 
 std::unique_ptr<HostEmbedTable> HostEmbedTable::create(const std::string& model_dir, const GlimmerConfig& cfg,
                                                        const std::vector<int>& devices, bool verbose) {
-    if (devices.empty() || std::getenv("NVBLINK_DISABLE_HOST_EMBED")) return nullptr;
+    const char* host_off = std::getenv("NVBLINK_DISABLE_HOST_EMBED");
+    if (devices.empty() || (host_off && std::strcmp(host_off, "1") == 0)) return nullptr;
     using clock = std::chrono::steady_clock;
     const auto t0 = clock::now();
     ShardedSafetensors st(model_dir);
@@ -393,16 +395,26 @@ std::unique_ptr<HostEmbedTable> HostEmbedTable::create(const std::string& model_
     struct Job { uint8_t* dst; const uint8_t* src; size_t n; };
     const Job jobs[3] = {{t->weight, w.ptr, wb}, {t->scale, s.ptr, sb}, {t->offset, o.ptr, sb}};
     constexpr int kThreads = 8;
-    std::vector<std::thread> pool;
-    for (int i = 0; i < kThreads; ++i) {
-        pool.emplace_back([&, i] {
-            for (const Job& j : jobs) {
-                const size_t lo = j.n * i / kThreads, hi = j.n * (i + 1) / kThreads;
-                std::memcpy(j.dst + lo, j.src + lo, hi - lo);
+    auto copy_slice = [&](int i) {
+        for (const Job& j : jobs) {
+            const size_t lo = j.n * i / kThreads, hi = j.n * (i + 1) / kThreads;
+            std::memcpy(j.dst + lo, j.src + lo, hi - lo);
+        }
+    };
+    {
+        std::vector<std::jthread> pool;
+        pool.reserve(kThreads);
+        for (int i = 0; i < kThreads; ++i) {
+            try {
+                pool.emplace_back(copy_slice, i);
+            } catch (const std::system_error&) {
+                // If an OS/container thread limit rejects a worker, finish the remaining slices synchronously
+                // while std::jthread cleanly joins every already-started worker on scope exit.
+                for (; i < kThreads; ++i) copy_slice(i);
+                break;
             }
-        });
+        }
     }
-    for (auto& th : pool) th.join();
     if (verbose) {
         std::fprintf(stderr, "[weights] embed_tokens: %.1f MB INT4-g256 in mapped pinned host RAM (shared by all ranks), copied in %.2f s\n",
                      t->bytes / 1e6, std::chrono::duration<double>(clock::now() - t0).count());
