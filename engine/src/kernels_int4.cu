@@ -1757,9 +1757,11 @@ __device__ __forceinline__ float block_max_512(float v, float* sv) {
 
 // The first bin at which `want` entries are counted (or one more bin would exceed `most`), for all bins
 // at once: every thread owns a bin; a block prefix sum gives the counts up to it (QEngine reach_all).
-__device__ __forceinline__ int screen_reach_all(const int* bins, int want, int most, int* wsum, int* wmin) {
+__device__ __forceinline__ int screen_reach_all(const int* bins, int want, int most, int* wsum, int* wmin,
+                                                int* before_out = nullptr) {
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
-    int c = tid < kScrBins ? bins[tid] : 0;
+    const int own = tid < kScrBins ? bins[tid] : 0;
+    int c = own;
     const int nx = tid + 1 < kScrBins ? bins[tid + 1] : 0;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) { const int v = __shfl_up_sync(0xffffffffu, c, o); if (lane >= o) c += v; }
@@ -1767,6 +1769,7 @@ __device__ __forceinline__ int screen_reach_all(const int* bins, int want, int m
     __syncthreads();
 #pragma unroll
     for (int i = 0; i < kScrTh / 32; ++i) if (i < w) c += wsum[i];
+    const int excl = c - own;
     int b = tid < kScrBins - 1 && c < want && (c < kScrCands || c + nx <= most) ? 1 << 30 : tid;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) b = min(b, __shfl_xor_sync(0xffffffffu, b, o));
@@ -1774,6 +1777,7 @@ __device__ __forceinline__ int screen_reach_all(const int* bins, int want, int m
     __syncthreads();
 #pragma unroll
     for (int i = 0; i < kScrTh / 32; ++i) b = min(b, wmin[i]);
+    if (before_out && tid == b) *before_out = excl;
     __syncthreads();
     return b;
 }
@@ -1784,7 +1788,7 @@ __global__ void __launch_bounds__(kScrTh)
 screen_pick_list_kernel(const __nv_bfloat16* __restrict__ z, const float* __restrict__ gmx, int lv, int want,
                         int* __restrict__ list, int* __restrict__ count) {
     __shared__ float gm[kInt4ScreenMaxGroups], sv[kScrTh / 32];
-    __shared__ int bins[kScrBins], si[kScrTh / 32], sj[kScrTh / 32], near[kInt4ScreenMaxGroups], ci[kInt4ScreenMaxGroups], ln, n, kept;
+    __shared__ int bins[kScrBins], si[kScrTh / 32], sj[kScrTh / 32], near[kInt4ScreenMaxGroups], ci[kInt4ScreenMaxGroups], ln, n_hi, n_eq, kept;
     const int tid = threadIdx.x, q = blockIdx.x, ng = lv / kScrGrp;
     const __nv_bfloat16* r = z + static_cast<size_t>(q) * lv;
     list += static_cast<size_t>(q) * kInt4ScreenList;
@@ -1794,7 +1798,7 @@ screen_pick_list_kernel(const __nv_bfloat16* __restrict__ z, const float* __rest
         gm[g] = x, top = fmaxf(top, x), low = fminf(low, x);
     }
     if (tid < kScrBins) bins[tid] = 0;
-    if (tid == 0) ln = n = kept = 0;
+    if (tid == 0) ln = n_hi = n_eq = kept = 0;
     top = block_max_512(top, sv);
     low = -block_max_512(-low, sv);
     if (!(top - low < 1e30f)) { if (tid == 0) count[q] = 0; return; }   // not finite: the exact stage scores tokens 0..15
@@ -1839,12 +1843,24 @@ screen_pick_list_kernel(const __nv_bfloat16* __restrict__ z, const float* __rest
         if (k < kInt4ScreenMaxGroups) gm[k] = d, ci[k] = i;
     });
     __syncthreads();
-    const int last = screen_reach_all(bins, want, kInt4ScreenList, si, sj);
-    auto take = [&](int b, int i) { if (b <= last) { const int k = atomicAdd(&n, 1); if (k < kInt4ScreenList) list[k] = i; } };
+    const int last = screen_reach_all(bins, want, kInt4ScreenList, si, sj, &n_eq);
+    // Reserve [0, before) for bins strictly above `last` so an overflowing cutoff bin can only fill
+    // the remaining [before, kInt4ScreenList) slots without displacing higher-scoring candidates.
+    const int before = n_eq;
+    __syncthreads();
+    auto take = [&](int b, int i) {
+        if (b < last) {
+            const int k = atomicAdd(&n_hi, 1);
+            if (k < before) list[k] = i;
+        } else if (b == last) {
+            const int k = atomicAdd(&n_eq, 1);
+            if (k < kInt4ScreenList) list[k] = i;
+        }
+    };
     if (kept <= kInt4ScreenMaxGroups) { for (int e = tid; e < kept; e += kScrTh) take(min(kScrBins - 1, static_cast<int>(gm[e] / s2)), ci[e]); }
     else each([&](int b, int i, float) { take(b, i); });
     __syncthreads();
-    if (tid == 0) count[q] = min(n, kInt4ScreenList);
+    if (tid == 0) count[q] = min(n_eq, kInt4ScreenList);
 }
 
 __device__ __forceinline__ int screen_dp4a(uint32_t a, uint32_t b, int c) {
