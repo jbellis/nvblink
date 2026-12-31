@@ -43,6 +43,12 @@ void launch_post_norm_res_pre_norm_peer(
     int M, int H, float ep, float en, cudaStream_t stream);
 
 
+inline constexpr int kInt4HostEmbedMaxVec = 256;               // 256 threads x one 16-byte code vector
+inline constexpr int kInt4HostEmbedMaxK = kInt4HostEmbedMaxVec * 32;  // 8192
+inline constexpr bool int4_host_embed_supported(int K) {
+    return K > 0 && (K % 256) == 0 && K <= kInt4HostEmbedMaxK;
+}
+
 void launch_int4_embed(
     const Nvfp4Matrix& embed,
     const int32_t* token_ids,

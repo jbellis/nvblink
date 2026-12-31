@@ -63,7 +63,9 @@ public:
     void init(const std::string& draft_dir, const GlimmerConfig& target_cfg,
               const RankShard& target_shard, int dev, int max_batch,
               cudaStream_t stream, CublasLtRunner* cublas_ptr, bool verbose,
-              bool enable_fp8_kv = false);
+              bool enable_fp8_kv = false,
+              const Nvfp4Matrix* target_lm_head = nullptr,
+              bf16* screen_scratch = nullptr, size_t screen_scratch_elems = 0);
     void destroy();
     const DFlash2Config& config() const { return config_; }
     void ingest_context(int slot, const bf16* d_feats_cat, int start_pos, int T,
@@ -79,11 +81,9 @@ public:
                      const Nvfp4Matrix& target_embed, const Nvfp4Matrix& target_lm_head,
                      bf16* d_dequant_scratch, size_t scratch_elems, DualGpuComm* comm,
                      std::vector<DFlash2DraftResult>& out_results);
-    // Tier 2B (INT4-g256 targets only): builds this rank's rank-768 screened draft head from the target's
-    // `lm_head` slice. A no-op (full-vocabulary head) on NVFP4 or when NVBLINK_DISABLE_SCREENED_DRAFT=1.
-    void prepare_screen(const Nvfp4Matrix& lm_head, bf16* d_dequant_scratch, size_t scratch_elems, bool verbose);
     size_t total_bytes() const;
 private:
+    void build_screen(const Nvfp4Matrix& lm_head, bf16* d_dequant_scratch, size_t scratch_elems, bool verbose);
     struct Impl;
     Impl* impl_ = nullptr;
     DFlash2Config config_;

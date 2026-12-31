@@ -128,8 +128,10 @@ int4_embed_kernel(const Nvfp4Matrix w, const int32_t* __restrict__ token_ids,
 // Single pass: each row (K/2 code bytes + K/256 scales + K/256 offsets = 3,432 B at K=6656) is read exactly
 // once, 16 B per thread with all loads independent, and held in registers for the RMS pass and the decode.
 // Arithmetic per element is identical to int4_embed_kernel: ((nibble + offset) * scale) * inv.
-constexpr int kHostEmbedMaxVec = 256;  // 16-byte code vectors per row (K <= 8192)
-__global__ void __launch_bounds__(256)
+static_assert(kInt4HostEmbedMaxVec == 256 && int4_host_embed_supported(6656) && int4_host_embed_supported(8192) &&
+                  !int4_host_embed_supported(8448) && !int4_host_embed_supported(0) && !int4_host_embed_supported(128),
+              "int4_embed_host_kernel expects 8 warps (256 threads) covering up to K=8192");
+__global__ void __launch_bounds__(kInt4HostEmbedMaxVec)
 int4_embed_host_kernel(const Nvfp4Matrix w, const int32_t* __restrict__ token_ids,
                        __nv_bfloat16* __restrict__ out, bool rms, float eps) {
     __shared__ float warp_sums[8];
@@ -1570,8 +1572,8 @@ void launch_int4_embed(const Nvfp4Matrix& embed, const int32_t* token_ids, __nv_
         throw std::runtime_error("int4 embed: expected INT4-g256 with K a multiple of 256");
     }
     if (embed.host_resident) {
-        if (embed.K > kHostEmbedMaxVec * 32) throw std::runtime_error("int4 host embed: K too large");
-        int4_embed_host_kernel<<<T, 256, 0, stream>>>(embed, token_ids, out, apply_rms_norm, rms_eps);
+        if (!int4_host_embed_supported(embed.K)) throw std::runtime_error("int4 host embed: unsupported K");
+        int4_embed_host_kernel<<<T, kInt4HostEmbedMaxVec, 0, stream>>>(embed, token_ids, out, apply_rms_norm, rms_eps);
     } else {
         int4_embed_kernel<<<T, 256, 0, stream>>>(embed, token_ids, out, apply_rms_norm, rms_eps);
     }
@@ -1960,8 +1962,9 @@ void launch_transpose_slab_bf16(const __nv_bfloat16* src, int rows, int cols, __
 }
 
 bool int4_screen_supported(const Nvfp4Matrix& lm) {
-    return lm.quant == WeightQuant::INT4_G256 && lm.int4_so && !lm.int4_glu_packed && lm.K % 256 == 0 &&
-           lm.K <= 8192 && lm.N % 64 == 0 && lm.N / 64 <= kInt4ScreenMaxGroups && lm.N >= 64 * 16;
+    return lm.quant == WeightQuant::INT4_G256 && lm.weight && lm.int4_so && !lm.int4_glu_packed && lm.K > 0 &&
+           lm.K % 256 == 0 && lm.K <= 8192 && lm.N % 64 == 0 && lm.N / 64 <= kInt4ScreenMaxGroups &&
+           lm.N >= 64 * 16;
 }
 
 void launch_int4_screen_head(const Nvfp4Matrix& lm, const __nv_bfloat16* slots, const __nv_bfloat16* scores,

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nvb {
@@ -83,13 +84,27 @@ struct HostEmbedTable {
     uint8_t* scale = nullptr;
     uint8_t* offset = nullptr;
     int N = 0, K = 0;
+    std::vector<std::pair<int, uint8_t*>> dev_bases;  // per-rank mapped device pointer for each selected ordinal
 
     HostEmbedTable() = default;
     HostEmbedTable(const HostEmbedTable&) = delete;
     HostEmbedTable& operator=(const HostEmbedTable&) = delete;
     ~HostEmbedTable();
-    // Returns null when the checkpoint is not INT4-g256 or NVBLINK_DISABLE_HOST_EMBED is set.
-    static std::unique_ptr<HostEmbedTable> create(const std::string& model_dir, const GlimmerConfig& cfg, int dev, bool verbose);
+
+    uint8_t* device_base(int dev) const {
+        for (const auto& [d, ptr] : dev_bases) {
+            if (d == dev) return ptr;
+        }
+        return nullptr;
+    }
+
+    // Optional optimization: returns null when the checkpoint is not INT4-g256, NVBLINK_DISABLE_HOST_EMBED
+    // is set, the hidden width is unsupported by the host embed kernel, devices is empty, or pinned
+    // allocation/mapping fails on any selected device (callers then load embed_tokens into VRAM as before).
+    // Throws only for malformed INT4 embed_tokens metadata/payloads or device-selection errors.
+    // Selects only ordinals in `devices` and leaves the last selected device current.
+    static std::unique_ptr<HostEmbedTable> create(const std::string& model_dir, const GlimmerConfig& cfg,
+                                                  const std::vector<int>& devices, bool verbose);
 };
 
 struct GlimmerWeights {

@@ -245,8 +245,8 @@ void GlimmerWorker::init(
     // Load optional DFlash-2 draft model BEFORE sizing global KV pool so VRAM budget accounts for it!
     if (!draft_model_dir.empty()) {
         dflash = std::make_unique<DFlash2Worker>();
-        dflash->init(draft_model_dir, cfg, shard, dev, max_batch, stream, &cublas, verbose, enable_dflash_fp8_kv);
-        dflash->prepare_screen(weights.lm_head, d_dequant_scratch, dequant_scratch_elems, verbose);
+        dflash->init(draft_model_dir, cfg, shard, dev, max_batch, stream, &cublas, verbose, enable_dflash_fp8_kv,
+                     &weights.lm_head, d_dequant_scratch, dequant_scratch_elems);
     }
 
     // Size global paged KV pool from remaining free VRAM
@@ -1414,6 +1414,9 @@ void GlimmerEngine::init(const EngineOptions& opts) {
     tp_size_ = static_cast<int>(opts_.devices.size());
     cfg_ = GlimmerConfig::load(opts_.model_dir);
     max_context_ = std::min(opts_.max_context, cfg_.max_position_embeddings);
+    // Bind this startup thread to a replica device before any CUDA call so helpers that query
+    // or restore the current device never initialize an unselected GPU (such as ordinal 0).
+    CUDA_CHECK(cudaSetDevice(opts_.devices.front()));
     bool enable_fp8_kv = std::getenv("NVBLINK_DISABLE_FP8_KV") == nullptr;
     bool enable_dflash_fp8_kv = enable_fp8_kv;
     for (int dev : opts_.devices) {
@@ -1460,12 +1463,13 @@ void GlimmerEngine::init(const EngineOptions& opts) {
         comm_->init(opts_.devices[0], opts_.devices[1], max_ar_bytes, /*enable_ce=*/false);
     }
 
-    // INT4 replicas: ONE mapped pinned host copy of embed_tokens shared by both ranks (before the init threads start).
-    host_embed_ = HostEmbedTable::create(opts_.model_dir, cfg_, opts_.devices[0], opts_.verbose);
+    // INT4 replicas: ONE mapped pinned host copy of embed_tokens shared by all ranks (before the init threads start).
+    host_embed_ = HostEmbedTable::create(opts_.model_dir, cfg_, opts_.devices, opts_.verbose);
 
     workers_.resize(tp_size_);
     for (int r = 0; r < tp_size_; ++r) {
         workers_[r] = std::make_unique<GlimmerWorker>();
+        workers_[r]->device_id = opts_.devices[r];
     }
 
     if (tp_size_ == 1) {
@@ -1512,12 +1516,7 @@ void GlimmerEngine::init(const EngineOptions& opts) {
                 first.mlp_gate_up.int4_glu_packed &&
                 2 * std::min(s0.local_inter, s1.local_inter) >= H && H <= 8192 && H % 256 == 0 &&
                 dims_ok(s0) && dims_ok(s1);
-            if (ce_eligible) {
-                int cur = 0;
-                CUDA_CHECK(cudaGetDevice(&cur));
-                comm_->init_ce();
-                CUDA_CHECK(cudaSetDevice(cur));
-            }
+            if (ce_eligible) comm_->init_ce();
             if (opts_.verbose) {
                 std::fprintf(stderr, "[nvblink] DualGpuComm(%d, %d): p2p=%s, ce=%s, max_ar_bytes=%.2f MB\n",
                              opts_.devices[0], opts_.devices[1], comm_->p2p_enabled ? "yes" : "no (mapped-host)",

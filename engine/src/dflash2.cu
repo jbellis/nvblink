@@ -1610,7 +1610,7 @@ struct DFlash2Worker::Impl {
     bool conv_i4 = false;                 // ak/mk as INT4 (opt-in via NVBLINK_ENABLE_INT4_CONV_PROJ=1; BF16 default preserves accept len)
     bool mark_valid = false;              // drafter checkpoint mark computed
     uint64_t mark = 0;
-    bool screen_on = false;               // rank-768 screened draft head ready (prepare_screen)
+    bool screen_on = false;               // rank-768 screened draft head ready (build_screen)
     bool audit = false;                   // NVBLINK_SCREEN_AUDIT=1
     int want = 224;                       // candidates per place
     void* basis_block = nullptr;          // cudaMalloc'd INT4 basis (raw -> QE layout in place)
@@ -1642,7 +1642,7 @@ struct DFlash2Worker::Impl {
 };
 
 namespace {
-// Scoped cudaMalloc buffer: freed on every exit path (prepare_screen may throw part-way).
+// Scoped cudaMalloc buffer: freed on every exit path (build_screen may throw part-way).
 template <class T> struct DevBuf {
     T* p = nullptr;
     DevBuf() = default;
@@ -1819,7 +1819,8 @@ void DFlash2Worker::destroy() {
 
 void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, const RankShard& shard,
                          int dev, int max_batch, cudaStream_t stream, CublasLtRunner* blas, bool verbose,
-                         bool enable_fp8_kv) {
+                         bool enable_fp8_kv, const Nvfp4Matrix* target_lm_head, bf16* screen_scratch,
+                         size_t screen_scratch_elems) {
     destroy();
     config_ = DFlash2Config::load(dir);
     if (!blas || max_batch <= 0 || target.hidden_size != H || target.vocab_size != config_.vocab_size ||
@@ -1852,11 +1853,13 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
         const bool swizzle_nvfp4 = (cc_major >= 12);
         ShardedSafetensors st(dir);
         // Tier 2B is gated on the INT4-g256 checkpoint pair (Ada/Ampere); NVFP4 (Blackwell) never enters these branches.
+        constexpr size_t kMinScreenScratch = size_t(1) << 22;
         const bool d_int4 = st.has("fc.weight_packed");
-        const bool want_audit = d_int4 && std::getenv("NVBLINK_SCREEN_AUDIT") != nullptr;
+        const bool int4_pair = d_int4 && target_lm_head && target_lm_head->quant == WeightQuant::INT4_G256;
+        const bool want_audit = int4_pair && std::getenv("NVBLINK_SCREEN_AUDIT") != nullptr;
         w.audit = want_audit;
-        w.conv_i4 = d_int4 && std::getenv("NVBLINK_ENABLE_INT4_CONV_PROJ") != nullptr;
-        if (d_int4) {
+        w.conv_i4 = int4_pair && std::getenv("NVBLINK_ENABLE_INT4_CONV_PROJ") != nullptr;
+        if (int4_pair) {
             uint64_t mark = 0, at = 0;
             bool ok = true;
             for (const char* name : kMarkTensors) {
@@ -1867,12 +1870,23 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
             w.mark_valid = ok;
             w.mark = mark;
         }
-        const DraftBasis* basis = d_int4 ? draft_basis() : nullptr;
-        const bool basis_matches = basis && basis->rank == kScreenRank && basis->width == H &&
+        const DraftBasis* basis = int4_pair ? draft_basis() : nullptr;
+        const bool screen_disabled = std::getenv("NVBLINK_DISABLE_SCREENED_DRAFT") != nullptr;
+        const bool basis_matches = basis && std::memcmp(basis->magic, "GLBASIS1", 8) == 0 &&
+                                   basis->rank == kScreenRank && basis->width == H &&
                                    w.mark_valid && basis->drafter == w.mark;
-        const bool alloc_screen = d_int4 && basis_matches &&
-                                  std::getenv("NVBLINK_DISABLE_SCREENED_DRAFT") == nullptr &&
-                                  w.lv % 64 == 0 && w.lv / 64 <= kInt4ScreenMaxGroups;
+        const bool lm_screen_ok = target_lm_head && int4_screen_supported(*target_lm_head) &&
+                                  target_lm_head->K == H && target_lm_head->N == w.lv &&
+                                  screen_scratch && screen_scratch_elems >= kMinScreenScratch;
+        const bool alloc_screen = int4_pair && !screen_disabled && basis_matches && lm_screen_ok;
+        auto say_head = [&](const char* msg) {
+            if (verbose) std::fprintf(stderr, "[dflash2] rank %d dev %d draft head: %s\n", w.rank, w.dev, msg);
+        };
+        if (int4_pair && !alloc_screen) {
+            if (screen_disabled) say_head("full vocabulary (NVBLINK_DISABLE_SCREENED_DRAFT=1)");
+            else if (!basis_matches) say_head("full vocabulary (the static basis does not belong to this drafter checkpoint)");
+            else say_head("full vocabulary (unsupported lm_head slice or scratch)");
+        }
         w.want = w.tp == 1 ? 256 : 224;  // QEngine pick_of(cards): scaled to the card count, not the slice
         if (const char* e = std::getenv("NVBLINK_SCREEN_CANDS")) w.want = std::clamp(std::atoi(e), 16, kInt4ScreenList);  // diagnostic
         double conv_cos = 1.0, conv_rel = 0.0;
@@ -1994,6 +2008,9 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
         CUDA_CHECK(cudaEventCreateWithFlags(&w.ing_done, cudaEventDisableTiming));
         if (verbose) std::fprintf(stderr, "[dflash2] rank %d dev %d allocated %zu bytes (KV ring %s)\n", w.rank, w.dev, bytes,
                                      w.fp8_kv ? "FP8 E4M3" : "FP16");
+        if (alloc_screen) {
+            build_screen(*target_lm_head, screen_scratch, screen_scratch_elems, verbose);
+        }
     } catch (...) {
         destroy();
         throw;
@@ -2002,25 +2019,10 @@ void DFlash2Worker::init(const std::string& dir, const GlimmerConfig& target, co
 
 // Builds the rank-768 screen of this rank's lm_head slice (QEngine load_screen, MIT): screen[t][b] = lm[t] . basis[b],
 // as an INT4-g256 [lv, 768] matrix in the QE layout. Each rank screens only its own vocabulary slice.
-void DFlash2Worker::prepare_screen(const Nvfp4Matrix& lm, bf16* scratch, size_t scratch_n, bool verbose) {
-    if (!impl_) throw std::runtime_error("DFlash2Worker: not initialized");
+void DFlash2Worker::build_screen(const Nvfp4Matrix& lm, bf16* scratch, size_t scratch_n, bool verbose) {
     auto& w = *impl_;
     w.screen_on = false;
-    auto say = [&](const char* msg) {
-        if (verbose) std::fprintf(stderr, "[dflash2] rank %d dev %d draft head: %s\n", w.rank, w.dev, msg);
-    };
-    if (lm.quant != WeightQuant::INT4_G256) return;  // NVFP4 (Blackwell): untouched, silent
-    if (std::getenv("NVBLINK_DISABLE_SCREENED_DRAFT")) { say("full vocabulary (NVBLINK_DISABLE_SCREENED_DRAFT=1)"); return; }
-    if (!w.scr.q) { say("full vocabulary (no screen buffers)"); return; }
     const DraftBasis* b = draft_basis();
-    if (memcmp(b->magic, "GLBASIS1", 8) || b->rank != kScreenRank || b->width != H || !w.mark_valid || b->drafter != w.mark) {
-        say("full vocabulary (the static basis does not belong to this drafter checkpoint)");
-        return;
-    }
-    if (!int4_screen_supported(lm) || lm.N != w.lv || !scratch || scratch_n < (size_t(1) << 22)) {
-        say("full vocabulary (unsupported lm_head slice or scratch)");
-        return;
-    }
     using clock = std::chrono::steady_clock;
     const auto t0 = clock::now();
     CUDA_CHECK(cudaSetDevice(w.dev));
@@ -2031,8 +2033,6 @@ void DFlash2Worker::prepare_screen(const Nvfp4Matrix& lm, bf16* scratch, size_t 
     const int hn = lm.N, G = H / 256, R = kScreenRank;
     // 1. the basis: raw INT4 (dequantised to BF16 once for the build), then QE layout in place
     const size_t bwb = size_t(R) * H / 2, bsb = size_t(R) * G * 2;
-    if (w.basis_block) { cudaFree(w.basis_block); w.basis_block = nullptr; }
-    if (w.screen_block) { cudaFree(w.screen_block); w.screen_block = nullptr; }
     CUDA_CHECK(cudaMalloc(&w.basis_block, align_up(bwb) + 2 * align_up(bsb)));
     auto* bp = static_cast<uint8_t*>(w.basis_block);
     w.basis = Nvfp4Matrix{};
@@ -2284,7 +2284,8 @@ void DFlash2Worker::draft_batch(const std::vector<DFlash2DraftRequest>& reqs, co
     const int block_n = short_block_disabled ? 16 : (w.fp8_kv ? (stride_s <= 7 ? 8 : 16) : stride_s + 1);
     const int N = B * block_n, S = B * stride_s, qh = w.qd / 128, kh = w.kd / 128;
     const int splits = B == 1 ? 8 : B <= 8 ? 4 : B <= 16 ? 2 : 1;
-    const bool screened = w.screen_on && lm.N == w.lv && int4_screen_supported(lm) && scratch && scratch_n >= (size_t(1) << 22);
+    const bool screened = w.screen_on && lm.N == w.lv && lm.K == H && int4_screen_supported(lm) && scratch &&
+                          scratch_n >= (size_t(1) << 22);
     std::memcpy(w.h_req, reqs.data(), sizeof(DFlash2DraftRequest) * B);
     CUDA_CHECK(cudaMemcpyAsync(w.req, w.h_req, sizeof(DFlash2DraftRequest) * B, cudaMemcpyHostToDevice, w.stream));
 
