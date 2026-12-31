@@ -334,13 +334,22 @@ async def test_router_ineligible_peer_and_aged_active_load(monkeypatch):
     t_shared = asyncio.create_task(router.acquire(p_shared, block_hashes(p_shared)))
     t_big = asyncio.create_task(router.acquire(p_big_only, block_hashes(p_big_only)))
     await asyncio.sleep(0.01)
-    # big must immediately pull the big-only prompt while holding the shared prompt for small.
+    # big must immediately pull the big-only prompt while holding the shared prompt for small,
+    # and a subsequent big-only arrival must NOT reset the hold deadline for the queued shared prompt.
     assert t_big.done() and not t_shared.done()
-    ep_big, _ = t_big.result()
+    ep_big, w_big = t_big.result()
     assert ep_big is big and big.in_flight_prefill_reqs == 1
-    t_shared.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await t_shared
+    first_hold_ts = big.ahead_hold_ts
+    assert first_hold_ts == clock[0]
+    clock[0] += 0.6
+    p_big_only_2 = list(range(12000, 14048))
+    ep_big2, _ = await router.acquire(p_big_only_2, block_hashes(p_big_only_2))
+    assert ep_big2 is big and not t_shared.done()
+    assert big.ahead_hold_ts == first_hold_ts
+    clock[0] += 0.45  # total 1.05s since first_hold_ts -> shared prompt releases on paced fallback
+    router.pump_cold_queue()
+    ep_shared, _ = await asyncio.wait_for(t_shared, timeout=1.0)
+    assert ep_shared is big
 
     # Ungated ready peer must take priority over an ahead peer whose hold timer has expired.
     a = ReplicaEndpoint('a', BigClient())

@@ -690,17 +690,16 @@ class ReplicaRouter:
                             gated.append(idx)
                         else:
                             ungated.append(idx)
-                    if ungated:
-                        r.ahead_hold_ts = None
-                        pick_target = (i, r, ungated, False)
-                        break
                     if gated:
                         if r.ahead_hold_ts is None:
                             r.ahead_hold_ts = now
-                        elif now - r.ahead_hold_ts >= 1.0 and deferred_gated is None:
-                            deferred_gated = (i, r, gated, True)
                     else:
                         r.ahead_hold_ts = None
+                    if ungated:
+                        pick_target = (i, r, ungated, False)
+                        break
+                    if gated and now - r.ahead_hold_ts >= 1.0 and deferred_gated is None:
+                        deferred_gated = (i, r, gated, True)
                 if pick_target is None:
                     pick_target = deferred_gated
                 if pick_target is not None:
