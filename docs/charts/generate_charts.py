@@ -159,9 +159,9 @@ MULTI_GPU_CONFIGS = [
 ADA_AMPERE_ENGINES = [
     # (name, meta, sat_t/m, sat_note, inter_t/m, inter_note, kind)
     ("nvblink (INT4/INT8)", "0.63/0.37 · B=24 · DFlash-2 ZE", 18.43, "+5.4% vs FP16", 17.74, "+4.4% vs FP16", "accent"),
-    ("nvblink (FP16 KV)", "disable INT8 KV · B=24", 17.49, "463s", 17.00, "127s", "nvb"),
-    ("QEngine v2.7.3", "4b/8b KV · s=16 · screened", 16.04, "1.15×", 15.19, "1.17×", "peer"),
-    ("QEngine (--kv-bits 16)", "4b global / FP16 local", None, None, 12.83, "1.38×", "muted"),
+    ("nvblink (FP16 KV)", "disable INT8 KV · B=24", 17.49, "463s wall", 17.00, "127s wall", "nvb"),
+    ("QEngine v2.7.3", "4b/8b KV · s=16 · screened", 16.04, "nvblink 1.15×", 15.19, "nvblink 1.17×", "peer"),
+    ("QEngine (--kv-bits 16)", "4b global / FP16 local", None, None, 12.83, "nvblink 1.38×", "muted"),
 ]
 
 ADA_AMPERE_TRADEOFFS = [
@@ -1386,21 +1386,28 @@ def chart_multi_gpu_scaling_narrow(theme: str) -> str:
 # Chart 5: Ada + Ampere TP=2 Comparison (nvblink vs QEngine, Wide & Narrow)
 # ---------------------------------------------------------------------------
 
+ADA_AMPERE_ARIA = (
+    "Ada 20 GB plus A4000 16 GB TP=2 engine comparison on Muse-Glimmer-1.5-30B-INT4 with DFlash-2. "
+    "On 45-agent saturated replay, nvblink INT4/INT8 achieved 18.43 turns/min (+5.4% vs nvblink FP16 at 17.49, "
+    "1.15x default QEngine v2.7.3 at 16.04). "
+    "On 12-agent interactive replay, nvblink INT4/INT8 achieved 17.74 turns/min (+4.4% vs nvblink FP16 at 17.00, "
+    "1.17x default QEngine v2.7.3 at 15.19, 1.38x QEngine --kv-bits 16 with 4-bit global and FP16 local KV at 12.83). "
+    "45-agent warm TTFT p50 to p90: nvblink INT4/INT8 5.48s to 13.5s, nvblink FP16 5.58s to 18.4s, QEngine 4.62s to 11.2s. "
+    "12-agent warm TTFT p50 to p90: nvblink INT4/INT8 3.79s to 5.45s (2.9x lower p90 than QEngine), "
+    "nvblink FP16 4.03s to 5.73s, QEngine 5.61s to 15.8s. "
+    "On 45-agent GPU KV capacity and peak VRAM: nvblink INT4/INT8 held 3.15M tokens in 32.3 GiB (1.77x QEngine), "
+    "nvblink FP16 held 1.06M tokens in 34.3 GiB, and default QEngine held 1.78M tokens in 34.7 GiB."
+)
+
+
+def fmt_ttft_exact(v: float) -> str:
+    return f"{v:.1f}" if v >= 10.0 else f"{v:.2f}"
+
+
 def chart_ada_ampere_qengine(theme: str) -> str:
     t = THEMES[theme]
     W, H = 860, 592
-    aria = (
-        "Ada 20 GB plus A4000 16 GB TP=2 engine comparison on Muse 1.5 Glimmer 30B INT4 with DFlash-2. "
-        "45-agent saturated turns/min: nvblink INT4/INT8 18.43 (+5.4% vs FP16, 1.15x QEngine), "
-        "nvblink FP16 17.49, QEngine v2.7.3 16.04. "
-        "12-agent interactive turns/min: nvblink INT4/INT8 17.74 (+4.4% vs FP16, 1.17x QEngine, 1.38x QEngine 16-bit), "
-        "nvblink FP16 17.00, QEngine v2.7.3 15.19, QEngine --kv-bits 16 12.83. "
-        "45-agent warm TTFT p50 to p90: nvblink INT4/INT8 5.48s to 13.5s, nvblink FP16 5.58s to 18.4s, QEngine 4.62s to 11.2s. "
-        "12-agent warm TTFT p50 to p90: nvblink INT4/INT8 3.79s to 5.45s (2.9x lower p90), nvblink FP16 4.03s to 5.73s, QEngine 5.61s to 15.8s. "
-        "GPU KV capacity and peak VRAM: nvblink INT4/INT8 3.15M tokens in 32.3 GiB (1.77x QEngine), "
-        "nvblink FP16 1.06M tokens in 34.3 GiB, QEngine 1.78M tokens in 34.7 GiB."
-    )
-    out = svg_open(W, H, t["bg"], aria, "Ada + Ampere TP=2 engine comparison: nvblink vs QEngine")
+    out = svg_open(W, H, t["bg"], ADA_AMPERE_ARIA, "Ada + Ampere TP=2 engine comparison: nvblink vs QEngine")
 
     out.append(
         text(
@@ -1415,7 +1422,7 @@ def chart_ada_ampere_qengine(theme: str) -> str:
         text(
             28,
             58,
-            "Muse-Glimmer-30B-INT4 + DFlash-2 · Ada 20 GB + A4000 16 GB (p2p=no; 0 failures, 100% non-truncated tools valid)",
+            "Muse-Glimmer-1.5-30B-INT4 + DFlash-2 · Ada 20G + A4000 16G (p2p=no; 0 failures, 100% non-truncated tools valid)",
             fill=t["text2"],
             size=12.5,
         )
@@ -1558,10 +1565,10 @@ def chart_ada_ampere_qengine(theme: str) -> str:
     yb_head = 330.0
     out.append(text(t1_x0, yb_head, "45-Agent Warm TTFT", fill=t["text1"], size=13.5, weight="600"))
     out.append(text(t2_x0, yb_head, "12-Agent Warm TTFT", fill=t["text1"], size=13.5, weight="600"))
-    out.append(text(k3_x0, yb_head, "GPU KV Capacity", fill=t["text1"], size=13.5, weight="600"))
+    out.append(text(k3_x0, yb_head, "45-Agent GPU KV Capacity", fill=t["text1"], size=13.5, weight="600"))
     out.append(text(t1_x0, yb_head + 15.0, "● p50   ○ p90  (linear s)", fill=t["text3"], size=11.0, family=SANS))
     out.append(text(t2_x0, yb_head + 15.0, "● p50   ○ p90  (same scale)", fill=t["text3"], size=11.0, family=SANS))
-    out.append(text(k3_x0, yb_head + 15.0, "M tokens (45-agent VRAM)", fill=t["text3"], size=11.0, family=SANS))
+    out.append(text(k3_x0, yb_head + 15.0, "M tokens · peak VRAM", fill=t["text3"], size=11.0, family=SANS))
 
     yb0 = 398.0
     b_step = 48.0
@@ -1602,7 +1609,7 @@ def chart_ada_ampere_qengine(theme: str) -> str:
                 text(
                     cx,
                     yc - 9.5,
-                    f"{v50:.1f}–{v90:.1f}s",
+                    f"{fmt_ttft_exact(v50)}–{fmt_ttft_exact(v90)}s",
                     fill=txt_col if is_acc else t["text2"],
                     size=12.0,
                     weight="600" if is_acc else "400",
@@ -1625,7 +1632,7 @@ def chart_ada_ampere_qengine(theme: str) -> str:
                 )
 
         draw_db(xt1, t1_x0, s50, s90, note_below="lowest sat. p90" if kind == "peer" else None)
-        draw_db(xt2, t2_x0, i50, i90, note_below="2.9× lower p90" if is_acc else None)
+        draw_db(xt2, t2_x0, i50, i90, note_below="2.9× lower p90 vs QEngine" if is_acc else None)
 
         xk = xk3(kv_m)
         out.append(line(k3_x0, yc, xk, yc, stroke=col, width=2.4 if is_acc else 1.8))
@@ -1652,15 +1659,15 @@ def chart_ada_ampere_qengine(theme: str) -> str:
                 )
             )
 
-    draw_range_axis(out, xt1, yb_bot, 4.62, 18.4, [(4.62, "4.6s"), (10.0, "10s"), (18.4, "18.4s")], t, tick_size=11.0)
-    draw_range_axis(out, xt2, yb_bot, 3.79, 15.8, [(3.79, "3.8s"), (10.0, "10s"), (15.8, "15.8s")], t, tick_size=11.0)
-    draw_range_axis(out, xk3, yb_bot, 1.06, 3.15, [(1.06, "1.1M"), (2.0, "2.0M"), (3.15, "3.15M")], t, tick_size=11.0)
+    draw_range_axis(out, xt1, yb_bot, 4.62, 18.4, [(4.62, "4.62s"), (10.0, "10s"), (18.4, "18.4s")], t, tick_size=11.0)
+    draw_range_axis(out, xt2, yb_bot, 3.79, 15.8, [(3.79, "3.79s"), (10.0, "10s"), (15.8, "15.8s")], t, tick_size=11.0)
+    draw_range_axis(out, xk3, yb_bot, 1.06, 3.15, [(1.06, "1.06M"), (2.0, "2.0M"), (3.15, "3.15M")], t, tick_size=11.0)
 
     out.append(
         text(
             28,
             H - 32,
-            "ITL p50 (sat45 / inter12): QEngine 46.7 / 23.4 ms · nvblink INT4/INT8 190.7 / 70.0 ms. 29K SSE: nvblink 10.95s vs QEngine 12.58s.",
+            "ITL p50 (sat45 / inter12): QEngine 46.7 / 23.4 ms · nvblink INT4/INT8 190.7 / 70.0 ms. 29K needle wall (SSE): nvblink 10.95s vs QEngine 12.58s.",
             fill=t["text3"],
             size=11.0,
             family=SANS,
@@ -1670,7 +1677,7 @@ def chart_ada_ampere_qengine(theme: str) -> str:
         text(
             28,
             H - 15,
-            "Parentheticals on QEngine show nvblink (INT4/INT8) speedup; QEngine tuned to fastest config (v2.7.3, --kv-bits 8 --max-seqs 16).",
+            "QEngine ratios show nvblink (INT4/INT8) speedup; QEngine v2.7.3 default (--kv-bits 8 --max-seqs 16, fastest in 12-agent sat. sweep).",
             fill=t["text3"],
             size=11.0,
             family=SANS,
@@ -1682,19 +1689,13 @@ def chart_ada_ampere_qengine(theme: str) -> str:
 
 def chart_ada_ampere_qengine_narrow(theme: str) -> str:
     t = THEMES[theme]
-    W, H = 360, 994
-    aria = (
-        "Ada 20 GB plus A4000 16 GB TP=2 engine comparison: nvblink vs QEngine v2.7.3. "
-        "45-agent saturated turns/min: nvblink INT4/INT8 18.4, nvblink FP16 17.5, QEngine 16.0 (nvblink 1.15x). "
-        "12-agent interactive turns/min: nvblink INT4/INT8 17.7, nvblink FP16 17.0, QEngine 15.2 (1.17x), QEngine 16-bit 12.8 (1.38x). "
-        "Warm TTFT p50 to p90: saturated nvblink 5.5 to 13.5s vs QEngine 4.6 to 11.2s; interactive nvblink 3.8 to 5.5s vs QEngine 5.6 to 15.8s. "
-        "GPU KV capacity and peak VRAM: nvblink INT4/INT8 3.15M tokens (32.3 GiB), nvblink FP16 1.06M (34.3 GiB), QEngine 1.78M (34.7 GiB)."
-    )
-    out = svg_open(W, H, t["bg"], aria, "Ada + Ampere TP=2 engine comparison: nvblink vs QEngine")
+    W, H = 360, 1028
+    out = svg_open(W, H, t["bg"], ADA_AMPERE_ARIA, "Ada + Ampere TP=2 engine comparison: nvblink vs QEngine")
 
     out.append(text(16, 28, "Ada + A4000 TP=2: nvblink leads", fill=t["text1"], size=16.5))
     out.append(text(16, 48, "QEngine 1.15×–1.17×, 1.8× KV cap.", fill=t["text1"], size=16.5))
-    out.append(text(16, 68, "Muse-Glimmer-30B-INT4 · Ada 20G + A4000 16G", fill=t["text2"], size=12.5))
+    out.append(text(16, 68, "Muse-Glimmer-1.5-30B-INT4 · Ada 20G + A4000", fill=t["text2"], size=12.5))
+    out.append(text(16, 86, "× ratios = nvblink (INT4/INT8) ÷ QEngine", fill=t["text3"], size=12.5, family=SANS))
 
     x0, bw = 16.0, 328.0
     xtpm = lambda v: x0 + (v / 20.0) * bw
@@ -1760,7 +1761,7 @@ def chart_ada_ampere_qengine_narrow(theme: str) -> str:
         )
         return y + 26.0
 
-    y_next = draw_tpm_panel(94.0, "45-Agent Saturated (135t, 100 ms nom.)", 0, 18.43, "18.4 t/m")
+    y_next = draw_tpm_panel(112.0, "45-Agent Saturated (135t, 100 ms nom.)", 0, 18.43, "18.4 t/m")
     out.append(line(16, y_next - 10, W - 16, y_next - 10, stroke=t["rule"], width=0.9))
     y_next = draw_tpm_panel(y_next + 10.0, "12-Agent Interactive (36t, 2 s nom.)", 1, 17.74, "17.7 t/m")
     out.append(line(16, y_next - 10, W - 16, y_next - 10, stroke=t["rule"], width=0.9))
@@ -1784,7 +1785,7 @@ def chart_ada_ampere_qengine_narrow(theme: str) -> str:
                 text(
                     W - 16,
                     y,
-                    f"{v50:.1f}–{v90:.1f}s",
+                    f"{fmt_ttft_exact(v50)}–{fmt_ttft_exact(v90)}s",
                     fill=txt_col if is_acc else t["text2"],
                     size=12.5,
                     weight="700" if is_acc else "400",
@@ -1799,9 +1800,9 @@ def chart_ada_ampere_qengine_narrow(theme: str) -> str:
             out.append(circle(xb, ly, 4.0 if is_acc else 3.5, fill=t["dot_open"], stroke=col, stroke_width=1.8))
             y += 36.0
         if sat:
-            draw_range_axis(out, xttft, y_end, 4.62, 18.4, [(4.62, "4.6s"), (10.0, "10s"), (18.4, "18.4s")], t, tick_size=12.5, clamp_bounds=(16.0, W - 16.0))
+            draw_range_axis(out, xttft, y_end, 4.62, 18.4, [(4.62, "4.62s"), (10.0, "10s"), (18.4, "18.4s")], t, tick_size=12.5, clamp_bounds=(16.0, W - 16.0))
         else:
-            draw_range_axis(out, xttft, y_end, 3.79, 15.8, [(3.79, "3.8s"), (10.0, "10s"), (15.8, "15.8s")], t, tick_size=12.5, clamp_bounds=(16.0, W - 16.0))
+            draw_range_axis(out, xttft, y_end, 3.79, 15.8, [(3.79, "3.79s"), (10.0, "10s"), (15.8, "15.8s")], t, tick_size=12.5, clamp_bounds=(16.0, W - 16.0))
         return y_end + 32.0
 
     y_next = draw_ttft_panel(y_next + 10.0, "45-Agent Warm TTFT (● p50 – ○ p90)", True)
@@ -1809,7 +1810,7 @@ def chart_ada_ampere_qengine_narrow(theme: str) -> str:
     y_next = draw_ttft_panel(y_next + 10.0, "12-Agent Warm TTFT (same 0–20s scale)", False)
     out.append(line(16, y_next - 10, W - 16, y_next - 10, stroke=t["rule"], width=0.9))
 
-    out.append(text(16, y_next + 10.0, "GPU KV Capacity & Peak VRAM", fill=t["text1"], size=14.0, weight="600"))
+    out.append(text(16, y_next + 10.0, "45-Agent GPU KV & Peak VRAM", fill=t["text1"], size=14.0, weight="600"))
     y = y_next + 34.0
     for name, _sub, _s50, _s90, _i50, _i90, kv_m, vram, kind in ADA_AMPERE_TRADEOFFS:
         is_acc = kind == "accent"
@@ -1824,8 +1825,9 @@ def chart_ada_ampere_qengine_narrow(theme: str) -> str:
         out.append(circle(xk, ly, 4.0 if is_acc else 3.5, fill=col))
         y += 34.0
 
-    draw_range_axis(out, xkv, y - 8.0, 1.06, 3.15, [(1.06, "1.1M"), (2.0, "2.0M"), (3.15, "3.15M tok")], t, tick_size=12.5, clamp_bounds=(16.0, W - 16.0))
-    out.append(text(16, H - 14, "ITL p50 (inter): QEngine 23 ms vs nvblink 70 ms.", fill=t["text3"], size=12.5, family=SANS))
+    draw_range_axis(out, xkv, y - 8.0, 1.06, 3.15, [(1.06, "1.06M"), (2.0, "2.0M"), (3.15, "3.15M tok")], t, tick_size=12.5, clamp_bounds=(16.0, W - 16.0))
+    out.append(text(16, H - 30, "ITL p50 (sat45 / inter12): QEngine 46.7 / 23.4 ms,", fill=t["text3"], size=12.5, family=SANS))
+    out.append(text(16, H - 12, "nvblink INT4/INT8 190.7 / 70.0 ms.", fill=t["text3"], size=12.5, family=SANS))
     out.append("</svg>")
     return "\n".join(out) + "\n"
 
