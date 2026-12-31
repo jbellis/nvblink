@@ -265,6 +265,11 @@ static void test_ring_tail() {
     }
 }
 
+static_assert(!kv_int8_device_ok(7, 5) && !kv_int8_device_ok(8, 0) &&
+              kv_int8_device_ok(8, 6) && kv_int8_device_ok(8, 7) && kv_int8_device_ok(8, 9) &&
+              !kv_int8_device_ok(9, 0) && !kv_int8_device_ok(10, 0) && !kv_int8_device_ok(12, 0),
+              "kv_int8_device_ok must enable only compute capability 8.6/8.7/8.9");
+
 int main() {
     test_codec();
     test_offsets();

@@ -9,8 +9,8 @@ constexpr int kStageKeys = 32768;
 template<bool Sliding>
 __global__ void stage_int8_tiles(Int8Tile* dst, AttentionCache cache, SlidingChunkBuffer chunk,
                                  const int32_t* slots, int row, int start, int layer, int first, int end) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 860 || __CUDA_ARCH__ >= 900)
-    // INT8 KV is only selected on sm_86/87/89 devices; keep other architectures free of dead code and spills.
+#if NVB_INT8_KV_STUB
+    // sm_90+ (or < sm_80) image: never selected on sm_90+ and never loadable on sm_8x; keep free of dead code/spills.
     __trap();
     return;
 #endif

@@ -1478,10 +1478,11 @@ void GlimmerEngine::init(const EngineOptions& opts) {
     // Bind this startup thread to a replica device before any CUDA call so helpers that query
     // or restore the current device never initialize an unselected GPU (such as ordinal 0).
     CUDA_CHECK(cudaSetDevice(opts_.devices.front()));
-    // KV mode, selected once per replica from the device capabilities:
+    // KV mode, selected once per replica from the device capabilities (see kv_int8_device_ok):
     //   every device is cc 8.6 / 8.7 / 8.9 -> INT4/INT8 unless NVBLINK_DISABLE_INT8_KV=1
     //   otherwise (and with INT8 disabled)  -> legacy selection: FP8 if all >= sm_89 and not disabled, else FP16
-    // Any device with major >= 9 (incl. all Blackwell sm_120a paths) keeps exactly the legacy selection.
+    // Real INT8 KV kernels are compiled for all sm_8x images (including sm_80), so any sm_8x image loaded
+    // on an sm_86/87/89 device executes real kernels, while sm_90+/Blackwell keep legacy selection untouched.
     const bool int8_disabled = [] { const char* v = std::getenv("NVBLINK_DISABLE_INT8_KV"); return v && std::strcmp(v, "1") == 0; }();
     bool fp8_ok = std::getenv("NVBLINK_DISABLE_FP8_KV") == nullptr;
     bool enable_dflash_fp8_kv = fp8_ok;
@@ -1491,7 +1492,7 @@ void GlimmerEngine::init(const EngineOptions& opts) {
         CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
         CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
         all_ge_89 = all_ge_89 && (major > 8 || (major == 8 && minor >= 9));
-        all_int8_cc = all_int8_cc && major == 8 && minor >= 6;   // sm_86 / sm_87 / sm_89 only
+        all_int8_cc = all_int8_cc && kv_int8_device_ok(major, minor);
         enable_dflash_fp8_kv = enable_dflash_fp8_kv && (major >= 12);
     }
     int kv_mode_sel = KV_FP16;

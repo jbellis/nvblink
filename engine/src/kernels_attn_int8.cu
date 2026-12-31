@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 namespace nvb {
 namespace {
@@ -77,8 +78,8 @@ __global__ void qk_norm_rope_kv_store_int8_kernel(
     const bf16* __restrict__ in, uint8_t* __restrict__ q_out, const int32_t* __restrict__ slots,
     const int32_t* __restrict__ positions, int qh, int kh, int layer, bool sliding, float theta, float eps,
     float q_scale, AttentionCache cache, SlidingChunkBuffer chunk, TreeVerifySpec tree) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 860 || __CUDA_ARCH__ >= 900)
-    // INT8 KV is only selected on sm_86/87/89 devices; keep other architectures free of dead code and spills.
+#if NVB_INT8_KV_STUB
+    // sm_90+ (or < sm_80) image: never selected on sm_90+ and never loadable on sm_8x; keep free of dead code/spills.
     __trap();
     return;
 #endif
@@ -191,8 +192,8 @@ __global__ void qk_norm_rope_kv_store_int8_kernel(
 __global__ void commit_sliding_chunk_int8_kernel(
     const uint8_t* __restrict__ chunk_k, const uint8_t* __restrict__ chunk_v, int chunk_rows, int row0,
     uint8_t* __restrict__ ring, int slot, int local_layer, int kv_heads, int start_pos, int t_begin, int count) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 860 || __CUDA_ARCH__ >= 900)
-    // INT8 KV is only selected on sm_86/87/89 devices; keep other architectures free of dead code and spills.
+#if NVB_INT8_KV_STUB
+    // sm_90+ (or < sm_80) image: never selected on sm_90+ and never loadable on sm_8x; keep free of dead code/spills.
     __trap();
     return;
 #endif
@@ -225,8 +226,8 @@ __global__ void commit_sliding_chunk_int8_kernel(
 __global__ void commit_tree_kv_int8_kernel(
     const uint8_t* __restrict__ tree_k, const uint8_t* __restrict__ tree_v, int max_tree_T,
     const TreeCommitItem* __restrict__ items, AttentionCache cache) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 860 || __CUDA_ARCH__ >= 900)
-    // INT8 KV is only selected on sm_86/87/89 devices; keep other architectures free of dead code and spills.
+#if NVB_INT8_KV_STUB
+    // sm_90+ (or < sm_80) image: never selected on sm_90+ and never loadable on sm_8x; keep free of dead code/spills.
     __trap();
     return;
 #endif
@@ -264,8 +265,8 @@ __global__ void commit_tree_kv_int8_kernel(
 // of the 128 B data; lane 0 copies the scale. The stage planes are only 4-byte aligned.
 __global__ void copy_ring_tail_int8_kernel(uint8_t* __restrict__ ring, uint8_t* __restrict__ stage, int slot, int n,
                                            int start, int heads, bool restore) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 860 || __CUDA_ARCH__ >= 900)
-    // INT8 KV is only selected on sm_86/87/89 devices; keep other architectures free of dead code and spills.
+#if NVB_INT8_KV_STUB
+    // sm_90+ (or < sm_80) image: never selected on sm_90+ and never loadable on sm_8x; keep free of dead code/spills.
     __trap();
     return;
 #endif
@@ -474,6 +475,17 @@ void launch_dispatch(const uint8_t* q, bf16* out, const int32_t* slots, const in
 #ifndef NVB_STAGE_FILL_Q
 #define NVB_STAGE_FILL_Q 3   // quarter-CTAs per SM
 #endif
+
+bool int8_kv_kernel_image_available() {
+    cudaFuncAttributes attr{};
+    const cudaError_t err = cudaFuncGetAttributes(&attr, qk_norm_rope_kv_store_int8_kernel);
+    if (err == cudaSuccess) return true;
+    if (err == cudaErrorNoKernelImageForDevice || err == cudaErrorInvalidDeviceFunction) {
+        cudaGetLastError();
+        return false;
+    }
+    throw std::runtime_error(std::string("int8_kv_kernel_image_available: ") + cudaGetErrorString(err));
+}
 
 size_t staged_int8_stage_bytes(int kv_heads) {
     return sizeof(Int8Tile) * size_t(kv_heads) * (kStageKeys / 32);

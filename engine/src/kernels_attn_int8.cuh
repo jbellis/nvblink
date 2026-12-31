@@ -13,6 +13,9 @@
 
 namespace nvb {
 
+// Returns true if this binary contains a loadable kernel image for the current CUDA device.
+bool int8_kv_kernel_image_available();
+
 // QK-norm + RoPE + Q scale + quantized KV write. q may be null when q_heads == 0 (KV-only layer).
 void launch_qk_norm_rope_kv_store_int8(
     const bf16* qkvg, uint8_t* q, const int32_t* slots, const int32_t* positions,

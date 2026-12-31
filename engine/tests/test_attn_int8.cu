@@ -470,9 +470,14 @@ int main() {
     CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
     const int sm_count = prop.multiProcessorCount;
     std::printf("test_attn_int8 on %s (SM %d.%d, %d SMs)\n", prop.name, prop.major, prop.minor, sm_count);
-    if (!(prop.major == 8 && prop.minor >= 6)) {
+    if (!kv_int8_device_ok(prop.major, prop.minor)) {
         std::printf("test_attn_int8: SKIP (INT4/INT8 KV kernels target sm_86/sm_87/sm_89 only; current device is SM %d.%d)\n",
                     prop.major, prop.minor);
+        return 0;
+    }
+    if (!int8_kv_kernel_image_available()) {
+        std::printf("test_attn_int8: SKIP (no compatible CUDA kernel image for SM %d.%d in this build; rebuild with CMAKE_CUDA_ARCHITECTURES including %d%d or 80)\n",
+                    prop.major, prop.minor, prop.major, prop.minor);
         return 0;
     }
     if (const char* e = std::getenv("NVB_QAMP")) g_qamp = std::atof(e);

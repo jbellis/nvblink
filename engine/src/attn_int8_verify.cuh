@@ -4,8 +4,8 @@ __global__ void __launch_bounds__((BQ > 8 ? 8 : BQ) * 32) attn_int8_tensor(
     const int32_t* __restrict__ positions, int T, int qh, int layer, AttentionCache cache,
     SlidingChunkBuffer chunk, int splits, float* __restrict__ scratch, TreeVerifySpec tree,
     const AttnGroup* __restrict__ groups, StageRange stage = {}) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 860 || __CUDA_ARCH__ >= 900)
-    // INT8 KV is only selected on sm_86/87/89 devices; keep other architectures free of dead code and spills.
+#if NVB_INT8_KV_STUB
+    // sm_90+ (or < sm_80) image: never selected on sm_90+ and never loadable on sm_8x; keep free of dead code/spills.
     __trap();
     return;
 #endif

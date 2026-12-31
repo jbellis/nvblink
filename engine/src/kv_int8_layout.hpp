@@ -46,6 +46,18 @@ inline constexpr int kKvGlobalRecordBytes = 80, kKvGlobalCodeBytes = 64, kKvLoca
 
 enum KvMode : int { KV_FP16 = 0, KV_FP8 = 1, KV_INT4_INT8 = 2 };
 
+// Physical GPU selection policy: INT4/INT8 KV is auto-selected only when every device in a replica is
+// compute capability 8.6/8.7/8.9 (sm_80 and sm_90+/Blackwell keep legacy FP8/FP16 selection).
+// Because the INT8 KV kernels require only sm_80 instructions (cp.async, ldmatrix, mma.m16n8k32.s8/u8),
+// real kernels are compiled into every sm_8x image (including compute_80/sm_80) and stubbed only in
+// sm_90+ images (never selected on sm_90+ and never loadable by a physical sm_8x GPU).
+constexpr bool kv_int8_device_ok(int cc_major, int cc_minor) { return cc_major == 8 && cc_minor >= 6; }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800 || __CUDA_ARCH__ >= 900)
+#define NVB_INT8_KV_STUB 1
+#else
+#define NVB_INT8_KV_STUB 0
+#endif
+
 // ---- sizes ---------------------------------------------------------------------------------
 NVB_KV_HD constexpr size_t kv_i8_plane_bytes(size_t rows, size_t heads) { return size_t(kKvLocalRecordBytes) * rows * heads; }
 NVB_KV_HD constexpr size_t kv_i8_scale_base(size_t rows, size_t heads) { return size_t(kKvHeadDim) * rows * heads; }
